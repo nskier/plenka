@@ -1,6 +1,6 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use adw::gio;
@@ -21,13 +21,80 @@ use crate::ui::preferences;
 use crate::ui::search::SearchView;
 use crate::ui::season::SeasonView;
 use crate::ui::series::SeriesView;
-use crate::ui::{runtime, Navigate, Play};
+use crate::ui::{runtime, spawn_blocking, Navigate, Play};
 
 type AppRef = Rc<RefCell<App>>;
+type AppWeak = Weak<RefCell<App>>;
 
 #[cfg(test)]
 #[path = "connection_contract_tests.rs"]
 mod connection_contract_tests;
+
+enum NavEntry {
+    Detail {
+        page: adw::NavigationPage,
+        view: DetailView,
+        item_id: String,
+        item_name: String,
+    },
+    Series {
+        page: adw::NavigationPage,
+        view: SeriesView,
+        item_id: String,
+        item_name: String,
+    },
+    Season {
+        page: adw::NavigationPage,
+        view: SeasonView,
+        item_id: String,
+        item_name: String,
+    },
+    Folder {
+        page: adw::NavigationPage,
+        view: LibraryView,
+        item_id: String,
+        item_name: String,
+    },
+}
+
+impl NavEntry {
+    fn page(&self) -> &adw::NavigationPage {
+        match self {
+            Self::Detail { page, .. }
+            | Self::Series { page, .. }
+            | Self::Season { page, .. }
+            | Self::Folder { page, .. } => page,
+        }
+    }
+}
+
+struct SuppressTabNotify(Rc<Cell<bool>>, bool);
+
+impl SuppressTabNotify {
+    fn enter(flag: &Rc<Cell<bool>>) -> Self {
+        Self(flag.clone(), flag.replace(true))
+    }
+}
+
+impl Drop for SuppressTabNotify {
+    fn drop(&mut self) {
+        self.0.set(self.1);
+    }
+}
+
+struct NavigationShell {
+    root_stack: adw::ViewStack,
+    nav: adw::NavigationView,
+    root_page: adw::NavigationPage,
+    switcher: adw::ViewSwitcher,
+    switcher_bar: adw::ViewSwitcherBar,
+    header: adw::HeaderBar,
+    back_button: gtk::Button,
+    search_button: gtk::Button,
+    menu_button: gtk::MenuButton,
+    resync_button: gtk::Button,
+    main_widget: gtk::Widget,
+}
 
 struct App {
     api: Api,
@@ -47,15 +114,9 @@ struct App {
     play: Play,
     search_view: SearchView,
     search_page: adw::NavigationPage,
-    detail_view: Option<DetailView>,
-    detail_page: Option<adw::NavigationPage>,
-    detail_target: Option<(String, String)>,
-    series_view: Option<SeriesView>,
-    series_page: Option<adw::NavigationPage>,
-    series_target: Option<(String, String)>,
-    season_view: Option<SeasonView>,
-    season_page: Option<adw::NavigationPage>,
-    season_target: Option<(String, String)>,
+    nav_entries: Vec<NavEntry>,
+    suppress_tab_notify: Rc<Cell<bool>>,
+    cache_debounce: Option<glib::SourceId>,
     local_content_change_until: Option<Instant>,
 }
 
@@ -65,20 +126,11 @@ pub fn register_views(app: &adw::Application) {
 
 fn build_views(app: &adw::Application) -> AppRef {
     let config = StoredConfig::load();
-    enforce_cache_limit(config.cache_size_mb);
+    let initial_cache_limit = config.cache_size_mb;
+    spawn_blocking(move || enforce_cache_limit(initial_cache_limit));
     apply_theme(&config.theme);
-    let device_id = config.device_id();
-    let base_url = config.server_url.clone().unwrap_or_default();
 
-    let client = Client::new(&base_url, device_id);
-    let (api, events) = Api::new(client);
-    {
-        let mut seeded = api.snapshot();
-        seeded.user_id = config.user_id.clone();
-        seeded.server_id = config.server_id.clone();
-        seeded.server_name = config.server_name.clone();
-        api.set_session(seeded);
-    }
+    let (api, events) = init_api(&config);
     let boot_generation = api.generation();
 
     let window = adw::ApplicationWindow::builder()
@@ -91,6 +143,69 @@ fn build_views(app: &adw::Application) -> AppRef {
     let toast = adw::ToastOverlay::new();
     window.set_content(Some(&toast));
 
+    let (login_page, selected) = init_login_page(&api, &config);
+    let home_view = init_home_view(&api, &config);
+    let search_view = SearchView::new(api.clone());
+    let search_page = adw::NavigationPage::builder()
+        .title("Search")
+        .child(&search_view.widget)
+        .build();
+
+    let shell = build_navigation_shell(&home_view);
+    let stack = gtk::Stack::new();
+    stack.add_named(&login_page.widget, Some("login"));
+    stack.add_named(&shell.main_widget, Some("main"));
+    stack.set_visible_child_name("login");
+    toast.set_child(Some(&stack));
+
+    let app_ref = create_app(
+        api.clone(),
+        config,
+        toast,
+        stack,
+        &shell,
+        home_view,
+        login_page,
+        selected.map(|server| server.url),
+        search_view,
+        search_page,
+    );
+
+    // Keep the controller alive with the window without creating an Rc cycle.
+    let window_keep = Rc::new(RefCell::new(Some(app_ref.clone())));
+    window.connect_destroy(move |_| {
+        window_keep.borrow_mut().take();
+    });
+
+    wire_window_actions(&app_ref, &window, &shell.menu_button);
+    wire_app(&app_ref);
+    wire_header_controls(&app_ref, &shell);
+
+    window.present();
+
+    spawn_event_loop(Rc::downgrade(&app_ref), events);
+    runtime().spawn(async move {
+        api.websocket_sync_loop().await;
+    });
+    schedule_auto_login(Rc::downgrade(&app_ref), boot_generation);
+
+    app_ref
+}
+
+fn init_api(config: &StoredConfig) -> (Api, tokio::sync::mpsc::UnboundedReceiver<ApiEvent>) {
+    let device_id = config.device_id();
+    let base_url = config.server_url.clone().unwrap_or_default();
+    let client = Client::new(&base_url, device_id);
+    let (api, events) = Api::new(client);
+    let mut seeded = api.snapshot();
+    seeded.user_id = config.user_id.clone();
+    seeded.server_id = config.server_id.clone();
+    seeded.server_name = config.server_name.clone();
+    api.set_session(seeded);
+    (api, events)
+}
+
+fn init_login_page(api: &Api, config: &StoredConfig) -> (LoginPage, Option<SavedServer>) {
     let login_page = LoginPage::new(api.clone(), config.clone());
     let selected = config
         .servers
@@ -106,18 +221,20 @@ fn build_views(app: &adw::Application) -> AppRef {
     if let Some(server) = &selected {
         login_page.show_accounts(server.clone());
     }
+    (login_page, selected)
+}
+
+fn init_home_view(api: &Api, config: &StoredConfig) -> HomeView {
     let home_view = HomeView::new(api.clone());
-    let search_view = SearchView::new(api.clone());
-    let search_page = adw::NavigationPage::builder()
-        .title("Search")
-        .child(&search_view.widget)
-        .build();
     home_view.set_section_preferences(
         config.home_section_order.clone(),
         config.hidden_home_sections.clone(),
     );
     home_view.set_use_episode_images(config.use_episode_images);
+    home_view
+}
 
+fn build_navigation_shell(home_view: &HomeView) -> NavigationShell {
     let root_stack = adw::ViewStack::new();
     root_stack.add_titled_with_icon(&home_view.widget, Some("home"), "Home", "go-home-symbolic");
     root_stack.set_visible_child_name("home");
@@ -132,57 +249,24 @@ fn build_views(app: &adw::Application) -> AppRef {
     let switcher = adw::ViewSwitcher::new();
     switcher.set_stack(Some(&root_stack));
     switcher.set_policy(adw::ViewSwitcherPolicy::Wide);
+
     let switcher_bar = adw::ViewSwitcherBar::new();
     switcher_bar.set_stack(Some(&root_stack));
     switcher_bar.set_reveal(false);
-    switcher.connect_policy_notify({
-        let switcher_bar = switcher_bar.clone();
-        move |switcher| {
-            switcher_bar.set_reveal(switcher.policy() == adw::ViewSwitcherPolicy::Narrow);
-        }
-    });
-    let tab_click = gtk::GestureClick::new();
-    tab_click.set_propagation_phase(gtk::PropagationPhase::Capture);
     {
-        let navigation = nav.clone();
-        let root_page = root_page.clone();
-        tab_click.connect_pressed(move |_, _, _, _| {
-            navigation.pop_to_page(&root_page);
+        let bar_weak = switcher_bar.downgrade();
+        switcher.connect_policy_notify(move |switcher| {
+            if let Some(bar) = bar_weak.upgrade() {
+                bar.set_reveal(switcher.policy() == adw::ViewSwitcherPolicy::Narrow);
+            }
         });
     }
-    switcher.add_controller(tab_click);
-    let tab_bar_click = gtk::GestureClick::new();
-    tab_bar_click.set_propagation_phase(gtk::PropagationPhase::Capture);
-    {
-        let navigation = nav.clone();
-        let root_page = root_page.clone();
-        tab_bar_click.connect_pressed(move |_, _, _, _| {
-            navigation.pop_to_page(&root_page);
-        });
-    }
-    switcher_bar.add_controller(tab_bar_click);
 
-    let header = adw::HeaderBar::new();
-    header.set_title_widget(Some(&switcher));
-    let back_button = gtk::Button::from_icon_name("go-previous-symbolic");
-    back_button.set_tooltip_text(Some("Back"));
-    header.pack_start(&back_button);
-    let search_button = gtk::Button::from_icon_name("system-search-symbolic");
-    search_button.set_tooltip_text(Some("Search"));
-    header.pack_start(&search_button);
-    let menu_button = gtk::MenuButton::new();
-    menu_button.set_icon_name("open-menu-symbolic");
-    menu_button.set_tooltip_text(Some("Application menu"));
-    let menu = gio::Menu::new();
-    menu.append(Some("Sign Out"), Some("win.sign-out"));
-    let preferences_section = gio::Menu::new();
-    preferences_section.append(Some("Preferences"), Some("win.preferences"));
-    menu.append_section(None, &preferences_section);
-    menu_button.set_menu_model(Some(&menu));
-    header.pack_end(&menu_button);
-    let resync_button = gtk::Button::from_icon_name("view-refresh-symbolic");
-    resync_button.set_tooltip_text(Some("Resync content"));
-    header.pack_end(&resync_button);
+    attach_tab_pop_gesture(&switcher, &nav, &root_page);
+    attach_tab_pop_gesture(&switcher_bar, &nav, &root_page);
+
+    let (header, back_button, search_button, menu_button, resync_button) =
+        build_header_bar(&switcher);
 
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&header);
@@ -202,74 +286,165 @@ fn build_views(app: &adw::Application) -> AppRef {
     narrow_main.add_setter(&switcher, "visible", Some(&false.to_value()));
     responsive_main.add_breakpoint(narrow_main);
 
-    let main_widget: gtk::Widget = responsive_main.upcast();
+    NavigationShell {
+        root_stack,
+        nav,
+        root_page,
+        switcher,
+        switcher_bar,
+        header,
+        back_button,
+        search_button,
+        menu_button,
+        resync_button,
+        main_widget: responsive_main.upcast(),
+    }
+}
 
-    let stack = gtk::Stack::new();
-    stack.add_named(&login_page.widget, Some("login"));
-    stack.add_named(&main_widget, Some("main"));
-    stack.set_visible_child_name("login");
-    toast.set_child(Some(&stack));
+fn attach_tab_pop_gesture(
+    widget: &impl IsA<gtk::Widget>,
+    nav: &adw::NavigationView,
+    root_page: &adw::NavigationPage,
+) {
+    let gesture = gtk::GestureClick::new();
+    gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let nav_weak = nav.downgrade();
+    let root_weak = root_page.downgrade();
+    gesture.connect_pressed(move |_, _, _, _| {
+        if let (Some(nav), Some(root_page)) = (nav_weak.upgrade(), root_weak.upgrade()) {
+            nav.pop_to_page(&root_page);
+        }
+    });
+    widget.add_controller(gesture);
+}
 
-    let app: AppRef = Rc::new(RefCell::new(App {
-        api: api.clone(),
-        config: config.clone(),
-        toast: toast.clone(),
-        stack: stack.clone(),
-        nav: nav.clone(),
-        root_page: root_page.clone(),
-        root_stack: root_stack.clone(),
+fn build_header_bar(
+    switcher: &adw::ViewSwitcher,
+) -> (
+    adw::HeaderBar,
+    gtk::Button,
+    gtk::Button,
+    gtk::MenuButton,
+    gtk::Button,
+) {
+    let header = adw::HeaderBar::new();
+    header.set_title_widget(Some(switcher));
+
+    let back_button = gtk::Button::from_icon_name("go-previous-symbolic");
+    back_button.set_tooltip_text(Some("Back"));
+    header.pack_start(&back_button);
+
+    let search_button = gtk::Button::from_icon_name("system-search-symbolic");
+    search_button.set_tooltip_text(Some("Search"));
+    header.pack_start(&search_button);
+
+    let menu_button = gtk::MenuButton::new();
+    menu_button.set_icon_name("open-menu-symbolic");
+    menu_button.set_tooltip_text(Some("Application menu"));
+    let menu = gio::Menu::new();
+    menu.append(Some("Sign Out"), Some("win.sign-out"));
+    let preferences_section = gio::Menu::new();
+    preferences_section.append(Some("Preferences"), Some("win.preferences"));
+    menu.append_section(None, &preferences_section);
+    menu_button.set_menu_model(Some(&menu));
+    header.pack_end(&menu_button);
+
+    let resync_button = gtk::Button::from_icon_name("view-refresh-symbolic");
+    resync_button.set_tooltip_text(Some("Resync content"));
+    header.pack_end(&resync_button);
+
+    (
+        header,
+        back_button,
+        search_button,
+        menu_button,
+        resync_button,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_app(
+    api: Api,
+    config: StoredConfig,
+    toast: adw::ToastOverlay,
+    stack: gtk::Stack,
+    shell: &NavigationShell,
+    home_view: HomeView,
+    login_page: LoginPage,
+    selected_server: Option<String>,
+    search_view: SearchView,
+    search_page: adw::NavigationPage,
+) -> AppRef {
+    let mut nav_targets = HashMap::new();
+    nav_targets.insert("home".to_string(), "Home".to_string());
+
+    let _ = (&shell.switcher, &shell.switcher_bar, &shell.header);
+
+    Rc::new(RefCell::new(App {
+        api,
+        config,
+        toast,
+        stack,
+        nav: shell.nav.clone(),
+        root_page: shell.root_page.clone(),
+        root_stack: shell.root_stack.clone(),
         home_view,
         libraries: Vec::new(),
         library_views: HashMap::new(),
-        nav_targets: HashMap::new(),
+        nav_targets,
         login_page,
-        selected_server: selected.map(|server| server.url),
+        selected_server,
         navigate: Rc::new(|_, _, _| {}),
         play: Rc::new(|_, _, _| {}),
         search_view,
         search_page,
-        detail_view: None,
-        detail_page: None,
-        detail_target: None,
-        series_view: None,
-        series_page: None,
-        series_target: None,
-        season_view: None,
-        season_page: None,
-        season_target: None,
+        nav_entries: Vec::new(),
+        suppress_tab_notify: Rc::new(Cell::new(false)),
+        cache_debounce: None,
         local_content_change_until: None,
-    }));
-    app.borrow_mut()
-        .nav_targets
-        .insert("home".to_string(), "Home".to_string());
+    }))
+}
 
+fn wire_window_actions(
+    app: &AppRef,
+    window: &adw::ApplicationWindow,
+    menu_button: &gtk::MenuButton,
+) {
     let actions = gio::SimpleActionGroup::new();
+
     let sign_out = gio::SimpleAction::new("sign-out", None);
     {
-        let rc = app.clone();
+        let weak = Rc::downgrade(app);
         sign_out.connect_activate(move |_, _| {
-            rc.borrow_mut().logout();
+            if let Some(rc) = weak.upgrade() {
+                rc.borrow_mut().logout();
+            }
         });
     }
     actions.add_action(&sign_out);
 
     let preferences = gio::SimpleAction::new("preferences", None);
     {
-        let rc = app.clone();
-        let parent = window.clone();
+        let weak = Rc::downgrade(app);
+        let parent_weak = window.downgrade();
         preferences.connect_activate(move |_, _| {
-            show_preferences(&rc, &parent);
+            if let (Some(rc), Some(parent)) = (weak.upgrade(), parent_weak.upgrade()) {
+                show_preferences(&rc, &parent);
+            }
         });
     }
     actions.add_action(&preferences);
+
     menu_button.insert_action_group("win", Some(&actions));
+}
 
-    wire_app(&app);
-
-    // Wire the header controls (created above).
+fn wire_header_controls(app: &AppRef, shell: &NavigationShell) {
     {
-        let rc = app.clone();
-        back_button.connect_clicked(move |_| {
+        let weak = Rc::downgrade(app);
+        shell.back_button.connect_clicked(move |_| {
+            let Some(rc) = weak.upgrade() else {
+                return;
+            };
             let nav = rc.borrow().nav.clone();
             if !nav.pop() {
                 rc.borrow_mut().open_accounts();
@@ -277,51 +452,69 @@ fn build_views(app: &adw::Application) -> AppRef {
         });
     }
     {
-        let rc = app.clone();
-        search_button.connect_clicked(move |_| {
-            rc.borrow_mut().open_search();
+        let weak = Rc::downgrade(app);
+        shell.search_button.connect_clicked(move |_| {
+            if let Some(rc) = weak.upgrade() {
+                rc.borrow_mut().open_search();
+            }
         });
     }
     {
-        let navigation = nav.clone();
-        let root_stack = root_stack.clone();
-        let back_button = back_button.clone();
-        let root_stack_signal = root_stack.clone();
-        let update: Rc<dyn Fn()> =
-            Rc::new(move || update_back_tooltip(&navigation, &root_stack, &back_button));
-        update();
-        let update_pushed = update.clone();
-        nav.connect_pushed(move |_| update_pushed());
-        let update_popped = update.clone();
-        nav.connect_popped(move |_, _| update_popped());
-        let update_visible = update.clone();
-        nav.connect_visible_page_notify(move |_| update_visible());
-        root_stack_signal.connect_notify_local(Some("visible-child-name"), move |_, _| update());
-    }
-    {
-        let rc = app.clone();
-        resync_button.connect_clicked(move |_| {
-            rc.borrow_mut().refresh_content(true);
+        let weak = Rc::downgrade(app);
+        shell.resync_button.connect_clicked(move |_| {
+            if let Some(rc) = weak.upgrade() {
+                rc.borrow_mut().refresh_content(true);
+            }
         });
     }
 
-    window.present();
+    let nav_weak = shell.nav.downgrade();
+    let back_weak = shell.back_button.downgrade();
+    let update: Rc<dyn Fn()> = Rc::new(move || {
+        if let (Some(nav), Some(back_button)) = (nav_weak.upgrade(), back_weak.upgrade()) {
+            update_back_tooltip(&nav, &back_button);
+        }
+    });
+    update();
 
-    // Process API events (e.g. session expiry) on the main loop.
-    let events_app = app.clone();
+    let update_pushed = update.clone();
+    shell.nav.connect_pushed(move |_| update_pushed());
+
+    let app_weak = Rc::downgrade(app);
+    let update_popped = update.clone();
+    shell.nav.connect_popped(move |_, page| {
+        update_popped();
+        let page = page.clone();
+        let weak = app_weak.clone();
+        glib::idle_add_local_once(move || {
+            if let Some(rc) = weak.upgrade() {
+                rc.borrow_mut().remove_nav_entry(&page);
+            }
+        });
+    });
+
+    shell.nav.connect_visible_page_notify(move |_| update());
+}
+
+fn spawn_event_loop(
+    events_app: AppWeak,
+    mut events: tokio::sync::mpsc::UnboundedReceiver<ApiEvent>,
+) {
     glib::spawn_future_local(async move {
-        let mut events = events;
         while let Some(ev) = events.recv().await {
+            let Some(rc) = events_app.upgrade() else {
+                break;
+            };
             match ev {
                 ApiEvent::AuthFailed(generation) => {
-                    let mut a = events_app.borrow_mut();
+                    let mut a = rc.borrow_mut();
                     if a.api.generation() == generation && a.api.is_authenticated() {
                         a.logout();
                         a.show_login("Session expired. Please log in again.");
                     }
                 }
                 ApiEvent::ContentChanged => {
-                    let mut app = events_app.borrow_mut();
+                    let mut app = rc.borrow_mut();
                     if !app.api.is_authenticated() {
                         continue;
                     }
@@ -331,7 +524,7 @@ fn build_views(app: &adw::Application) -> AppRef {
                     app.refresh_content(refresh_open_pages);
                 }
                 ApiEvent::LocalContentChanged => {
-                    let mut app = events_app.borrow_mut();
+                    let mut app = rc.borrow_mut();
                     if !app.api.is_authenticated() {
                         continue;
                     }
@@ -343,30 +536,21 @@ fn build_views(app: &adw::Application) -> AppRef {
             }
         }
     });
+}
 
-    let websocket_api = api.clone();
-    runtime().spawn(async move {
-        websocket_api.websocket_sync_loop().await;
-    });
-
-    // Try to restore a stored session after the first idle cycle.
-    let boot_app = app.clone();
+fn schedule_auto_login(boot_app: AppWeak, boot_generation: u64) {
     glib::idle_add_local(move || {
-        let rc = boot_app.clone();
-        let mut app = boot_app.borrow_mut();
-        if app.api.generation() == boot_generation {
-            app.attempt_auto_login(&rc);
+        if let Some(rc) = boot_app.upgrade() {
+            let mut app = rc.borrow_mut();
+            if app.api.generation() == boot_generation {
+                app.attempt_auto_login(&boot_app);
+            }
         }
         glib::ControlFlow::Break
     });
-    app
 }
 
-fn update_back_tooltip(
-    navigation: &adw::NavigationView,
-    _root_stack: &adw::ViewStack,
-    back_button: &gtk::Button,
-) {
+fn update_back_tooltip(navigation: &adw::NavigationView, back_button: &gtk::Button) {
     let tooltip = navigation
         .visible_page()
         .and_then(|page| navigation.previous_page(&page))
@@ -378,6 +562,19 @@ fn update_back_tooltip(
 impl App {
     fn navigate(&self) -> Navigate {
         self.navigate.clone()
+    }
+
+    fn play(&self) -> Play {
+        self.play.clone()
+    }
+
+    fn set_root_tab(&self, name: &str) {
+        let _guard = SuppressTabNotify::enter(&self.suppress_tab_notify);
+        self.root_stack.set_visible_child_name(name);
+    }
+
+    fn remove_nav_entry(&mut self, page: &adw::NavigationPage) {
+        self.nav_entries.retain(|entry| entry.page() != page);
     }
 
     fn show_login(&mut self, msg: &str) {
@@ -393,9 +590,9 @@ impl App {
         self.stack.set_visible_child_name("main");
     }
 
-    fn refresh_after_login(&mut self, self_rc: &AppRef) {
+    fn refresh_after_login(&mut self, self_weak: &AppWeak) {
         self.home_view.refresh();
-        self.build_topbar_libraries(self_rc);
+        self.build_topbar_libraries(self_weak);
         let api = self.api.clone();
         runtime().spawn(async move {
             crate::ui::series::refresh_cached_series(&api).await;
@@ -408,61 +605,64 @@ impl App {
         for view in self.library_views.values() {
             view.invalidate();
         }
-        let Some(id) = self
+        for entry in &self.nav_entries {
+            if let NavEntry::Folder { view, .. } = entry {
+                view.invalidate();
+            }
+        }
+        if let Some(id) = self
             .root_stack
             .visible_child_name()
             .map(|name| name.to_string())
-        else {
-            return;
-        };
-        let Some(name) = self.nav_targets.get(&id).cloned() else {
-            return;
-        };
-        if let Some(view) = self.library_views.get(&id) {
-            view.refresh(&id, &name);
-        }
-        if refresh_open_pages
-            && self
-                .nav
-                .visible_page()
-                .as_ref()
-                .zip(self.detail_page.as_ref())
-                .is_some_and(|(visible, page)| visible == page)
         {
-            if let (Some(view), Some((id, name))) = (&self.detail_view, self.detail_target.as_ref())
-            {
-                view.load(id, name);
+            if let Some(name) = self.nav_targets.get(&id).cloned() {
+                if let Some(view) = self.library_views.get(&id) {
+                    view.refresh(&id, &name);
+                }
             }
         }
-        if refresh_open_pages
-            && self
-                .nav
-                .visible_page()
-                .as_ref()
-                .zip(self.series_page.as_ref())
-                .is_some_and(|(visible, page)| visible == page)
-        {
-            if let (Some(view), Some((id, name))) = (&self.series_view, self.series_target.as_ref())
-            {
-                view.refresh(id, name);
-            }
+        if !refresh_open_pages {
+            return;
         }
-        if refresh_open_pages
-            && self
-                .nav
-                .visible_page()
-                .as_ref()
-                .zip(self.season_page.as_ref())
-                .is_some_and(|(visible, page)| visible == page)
+        let Some(visible) = self.nav.visible_page() else {
+            return;
+        };
+        if let Some(entry) = self
+            .nav_entries
+            .iter()
+            .find(|entry| entry.page() == &visible)
         {
-            if let (Some(view), Some((id, name))) = (&self.season_view, self.season_target.as_ref())
-            {
-                view.load(id, name);
+            match entry {
+                NavEntry::Detail {
+                    view,
+                    item_id,
+                    item_name,
+                    ..
+                } => view.load(item_id, item_name),
+                NavEntry::Series {
+                    view,
+                    item_id,
+                    item_name,
+                    ..
+                } => view.refresh(item_id, item_name),
+                NavEntry::Season {
+                    view,
+                    item_id,
+                    item_name,
+                    ..
+                } => view.load(item_id, item_name),
+                NavEntry::Folder {
+                    view,
+                    item_id,
+                    item_name,
+                    ..
+                } => view.refresh(item_id, item_name),
             }
         }
     }
 
     fn reset_topbar_libraries(&mut self) {
+        let _guard = SuppressTabNotify::enter(&self.suppress_tab_notify);
         for view in self.library_views.values() {
             let widget: gtk::Widget = view.widget.clone().upcast();
             self.root_stack.remove(&widget);
@@ -478,15 +678,7 @@ impl App {
     fn reset_authenticated_views(&mut self) {
         self.home_view.clear();
         self.search_view.clear();
-        self.detail_view = None;
-        self.detail_page = None;
-        self.detail_target = None;
-        self.series_view = None;
-        self.series_page = None;
-        self.series_target = None;
-        self.season_view = None;
-        self.season_page = None;
-        self.season_target = None;
+        self.nav_entries.clear();
         self.nav_to_root();
         self.reset_topbar_libraries();
         self.root_page.set_title("Home");
@@ -515,10 +707,21 @@ impl App {
         self.selected_server = Some(session.base_url.trim_end_matches('/').to_string());
 
         if let Some(token) = session.token.as_deref() {
-            if let Err(e) = self.config.store_token(token, false) {
-                self.toast
-                    .add_toast(adw::Toast::new(&format!("Token storage failed: {e}")));
-            }
+            let config_for_token = self.config.clone();
+            let token = token.to_string();
+            let (tx, rx) = bounded(1);
+            runtime().spawn_blocking(move || {
+                let res = config_for_token.store_token(&token, false);
+                let _ = tx.send_blocking(res);
+            });
+            let toast_weak = self.toast.downgrade();
+            glib::spawn_future_local(async move {
+                if let Ok(Err(e)) = rx.recv().await {
+                    if let Some(toast) = toast_weak.upgrade() {
+                        toast.add_toast(adw::Toast::new(&format!("Token storage failed: {e}")));
+                    }
+                }
+            });
         }
         if let Err(e) = self.config.save() {
             self.toast
@@ -528,11 +731,12 @@ impl App {
     }
 
     fn nav_to_root(&mut self) {
+        self.nav_entries.clear();
         while self.nav.pop() {}
     }
 
     fn select_home(&mut self) {
-        self.root_stack.set_visible_child_name("home");
+        self.set_root_tab("home");
         self.root_page.set_title("Home");
         self.nav_to_root();
     }
@@ -579,6 +783,7 @@ impl App {
     }
 
     fn apply_library_preferences(&mut self) {
+        let _guard = SuppressTabNotify::enter(&self.suppress_tab_notify);
         self.root_stack.set_visible_child_name("home");
         self.root_page.set_title("Home");
         for view in self.library_views.values() {
@@ -624,10 +829,27 @@ impl App {
         self.home_view.set_section_preferences(order, hidden);
     }
 
-    fn set_cache_size(&mut self, size_mb: u32) {
+    fn set_cache_size(&mut self, size_mb: u32, self_weak: &AppWeak) {
         self.config.cache_size_mb = size_mb;
-        let _ = self.config.save();
-        enforce_cache_limit(size_mb);
+        if let Some(source) = self.cache_debounce.take() {
+            source.remove();
+        }
+        let weak = self_weak.clone();
+        let source = glib::timeout_add_local_once(Duration::from_millis(400), move || {
+            let Some(rc) = weak.upgrade() else {
+                return;
+            };
+            let config = {
+                let mut app = rc.borrow_mut();
+                app.cache_debounce = None;
+                app.config.clone()
+            };
+            spawn_blocking(move || {
+                let _ = config.save();
+                enforce_cache_limit(config.cache_size_mb);
+            });
+        });
+        self.cache_debounce = Some(source);
     }
 
     fn set_theme(&mut self, theme: String) {
@@ -646,8 +868,10 @@ impl App {
     fn set_play_whole_series(&mut self, enabled: bool) {
         self.config.play_whole_series = enabled;
         let _ = self.config.save();
-        if let Some(view) = &self.detail_view {
-            view.set_play_whole_series(enabled);
+        for entry in &self.nav_entries {
+            if let NavEntry::Detail { view, .. } = entry {
+                view.set_play_whole_series(enabled);
+            }
         }
     }
 
@@ -656,7 +880,7 @@ impl App {
         if let Some(view) = self.library_views.get(id) {
             view.load(id, name);
         }
-        self.root_stack.set_visible_child_name(id);
+        self.set_root_tab(id);
         self.root_page.set_title(name);
         self.nav_to_root();
     }
@@ -667,112 +891,126 @@ impl App {
 
     fn open_item_with_play(&mut self, id: &str, name: &str, item_type: &str, play: bool) {
         if item_type == "Episode" {
-            let current_detail = self
-                .detail_page
-                .as_ref()
-                .zip(self.detail_view.as_ref())
-                .filter(|(page, _)| {
-                    self.nav
-                        .visible_page()
-                        .as_ref()
-                        .is_some_and(|visible| visible == *page)
-                });
-            if let Some((page, view)) = current_detail {
-                page.set_title(name);
-                view.set_play_whole_series(self.config.play_whole_series);
+            let play_whole_series = self.config.play_whole_series;
+            if let Some(visible) = self.nav.visible_page() {
+                if let Some(NavEntry::Detail {
+                    page,
+                    view,
+                    item_id,
+                    item_name,
+                }) = self
+                    .nav_entries
+                    .iter_mut()
+                    .find(|entry| entry.page() == &visible)
+                {
+                    page.set_title(name);
+                    view.set_play_whole_series(play_whole_series);
+                    if play {
+                        view.load_and_play(id, name);
+                    } else {
+                        view.load(id, name);
+                    }
+                    *item_id = id.to_string();
+                    *item_name = name.to_string();
+                    return;
+                }
+            }
+        }
+
+        match item_type {
+            "Series" => {
+                let view = SeriesView::new(self.api.clone());
+                view.set_open_item(self.navigate());
+                view.set_play_item(self.play());
+                let page = adw::NavigationPage::builder()
+                    .title(name)
+                    .child(&view.widget)
+                    .build();
+                self.nav.push(&page);
                 if play {
                     view.load_and_play(id, name);
                 } else {
                     view.load(id, name);
                 }
-                self.detail_target = Some((id.to_string(), name.to_string()));
-                return;
+                self.nav_entries.push(NavEntry::Series {
+                    page,
+                    view,
+                    item_id: id.to_string(),
+                    item_name: name.to_string(),
+                });
+            }
+            "Season" => {
+                let view = SeasonView::new(self.api.clone());
+                view.set_open_item(self.navigate());
+                let page = adw::NavigationPage::builder()
+                    .title(name)
+                    .child(&view.widget)
+                    .build();
+                self.nav.push(&page);
+                view.load(id, name);
+                self.nav_entries.push(NavEntry::Season {
+                    page,
+                    view,
+                    item_id: id.to_string(),
+                    item_name: name.to_string(),
+                });
+            }
+            "CollectionFolder" => {
+                self.select_library(id, name);
+            }
+            "Folder" | "BoxSet" => {
+                let view = LibraryView::new(self.api.clone());
+                view.set_open_item(self.navigate());
+                view.set_play_item(self.play());
+                let page = adw::NavigationPage::builder()
+                    .title(name)
+                    .child(&view.widget)
+                    .build();
+                self.nav.push(&page);
+                view.load(id, name);
+                self.nav_entries.push(NavEntry::Folder {
+                    page,
+                    view,
+                    item_id: id.to_string(),
+                    item_name: name.to_string(),
+                });
+            }
+            _ => {
+                let view = DetailView::new(self.api.clone());
+                view.set_open_item(self.navigate());
+                view.set_play_item(self.play());
+                view.set_play_whole_series(self.config.play_whole_series);
+                let toast_weak = self.toast.downgrade();
+                view.set_error_sink(move |msg| {
+                    if let Some(toast) = toast_weak.upgrade() {
+                        toast.add_toast(adw::Toast::new(&msg));
+                    }
+                });
+                let page = adw::NavigationPage::builder()
+                    .title(name)
+                    .child(&view.widget)
+                    .build();
+                self.nav.push(&page);
+                if play {
+                    view.load_and_play(id, name);
+                } else {
+                    view.load(id, name);
+                }
+                self.nav_entries.push(NavEntry::Detail {
+                    page,
+                    view,
+                    item_id: id.to_string(),
+                    item_name: name.to_string(),
+                });
             }
         }
-        if item_type == "Series" {
-            let view = SeriesView::new(self.api.clone());
-            view.set_open_item(self.navigate());
-            view.set_play_item(self.play());
-            let widget = view.widget.clone();
-            let page = adw::NavigationPage::builder()
-                .title(name)
-                .child(&widget)
-                .build();
-            let id = id.to_string();
-            let name = name.to_string();
-            self.nav.push(&page);
-            if play {
-                view.load_and_play(&id, &name);
-            } else {
-                view.load(&id, &name);
-            }
-            self.series_view = Some(view);
-            self.series_page = Some(page);
-            self.series_target = Some((id, name));
-        } else if item_type == "Season" {
-            let view = SeasonView::new(self.api.clone());
-            view.set_open_item(self.navigate());
-            let widget = view.widget.clone();
-            let page = adw::NavigationPage::builder()
-                .title(name)
-                .child(&widget)
-                .build();
-            let id = id.to_string();
-            let name = name.to_string();
-            self.nav.push(&page);
-            view.load(&id, &name);
-            self.season_view = Some(view);
-            self.season_page = Some(page);
-            self.season_target = Some((id, name));
-        } else if item_type == "CollectionFolder" {
-            self.select_library(id, name);
-        } else if matches!(item_type, "Folder" | "BoxSet") {
-            let view = LibraryView::new(self.api.clone());
-            view.set_open_item(self.navigate());
-            let widget = view.widget.clone();
-            let page = adw::NavigationPage::builder()
-                .title(name)
-                .child(&widget)
-                .build();
-            let id = id.to_string();
-            let name = name.to_string();
-            self.nav.push(&page);
-            view.load(&id, &name);
-        } else {
-            let view = DetailView::new(self.api.clone());
-            view.set_open_item(self.navigate());
-            view.set_play_item(self.play());
-            view.set_play_whole_series(self.config.play_whole_series);
-            let toast = self.toast.clone();
-            view.set_error_sink(move |msg| {
-                let t = adw::Toast::new(&msg);
-                toast.add_toast(t);
-            });
-            let widget = view.widget.clone();
-            let page = adw::NavigationPage::builder()
-                .title(name)
-                .child(&widget)
-                .build();
-            let id = id.to_string();
-            let name = name.to_string();
-            self.nav.push(&page);
-            if play {
-                view.load_and_play(&id, &name);
-            } else {
-                view.load(&id, &name);
-            }
-            self.detail_page = Some(page);
-            self.detail_view = Some(view);
-            self.detail_target = Some((id, name));
-        }
-    }
-
-    fn play(&self) -> Play {
-        self.play.clone()
     }
 
     fn logout(&mut self) {
-        self.config.clear_token(false);
+        let config_for_clear = self.config.clone();
+        spawn_blocking(move || {
+            config_for_clear.clear_token(false);
+        });
         self.config.username = None;
         self.config.user_id = None;
         let _ = self.config.save();
@@ -813,41 +1051,38 @@ impl App {
         self.show_login("");
     }
 
-    fn build_topbar_libraries(&mut self, self_rc: &AppRef) {
+    fn build_topbar_libraries(&mut self, self_weak: &AppWeak) {
         self.reset_topbar_libraries();
         let api = self.api.clone();
         let session = api.snapshot();
         let generation = api.generation();
-        let self_rc = self_rc.clone();
+        let weak = self_weak.clone();
         let (tx, rx) = bounded(1);
         runtime().spawn(async move {
             let result = api.views_with(&session).await;
             let _ = tx.send(result).await;
         });
         glib::spawn_future_local(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(Ok(views)) => {
-                        let mut a = self_rc.borrow_mut();
-                        if a.api.generation() == generation {
-                            a.libraries = views
-                                .into_iter()
-                                .filter(|view| {
-                                    view.is_video_library()
-                                        && view.id.as_deref().is_some_and(|id| !id.is_empty())
-                                })
-                                .collect();
-                            a.apply_library_preferences();
-                        }
-                        break;
-                    }
-                    _ => break,
+            if let Ok(Ok(views)) = rx.recv().await {
+                let Some(rc) = weak.upgrade() else {
+                    return;
+                };
+                let mut a = rc.borrow_mut();
+                if a.api.generation() == generation {
+                    a.libraries = views
+                        .into_iter()
+                        .filter(|view| {
+                            view.is_video_library()
+                                && view.id.as_deref().is_some_and(|id| !id.is_empty())
+                        })
+                        .collect();
+                    a.apply_library_preferences();
                 }
             }
         });
     }
 
-    fn attempt_auto_login(&mut self, self_rc: &AppRef) {
+    fn attempt_auto_login(&mut self, self_weak: &AppWeak) {
         let Some(server) = self.selected_server() else {
             return;
         };
@@ -859,10 +1094,10 @@ impl App {
         else {
             return;
         };
-        self.connect_account(self_rc, account, true);
+        self.connect_account(self_weak, account, true);
     }
 
-    fn connect_account(&mut self, self_rc: &AppRef, account: SavedAccount, automatic: bool) {
+    fn connect_account(&mut self, self_weak: &AppWeak, account: SavedAccount, automatic: bool) {
         let Some(server) = self.selected_server() else {
             return;
         };
@@ -879,7 +1114,7 @@ impl App {
         };
         self.show_login("Reconnecting…");
         let api = self.api.clone();
-        let self_rc = self_rc.clone();
+        let weak = self_weak.clone();
         let (tx, rx) = bounded(1);
         runtime().spawn(async move {
             let result = async {
@@ -896,14 +1131,17 @@ impl App {
         });
         glib::spawn_future_local(async move {
             let result = rx.recv().await;
-            let mut a = self_rc.borrow_mut();
+            let Some(rc) = weak.upgrade() else {
+                return;
+            };
+            let mut a = rc.borrow_mut();
             if a.api.generation() != generation {
                 return;
             }
             match result {
                 Ok(Ok(Some(session))) => {
                     a.install_authenticated_session(session, account.username);
-                    a.refresh_after_login(&self_rc);
+                    a.refresh_after_login(&weak);
                     a.show_main();
                 }
                 Ok(Ok(None)) => {
@@ -956,22 +1194,36 @@ fn show_preferences(app: &AppRef, parent: &adw::ApplicationWindow) {
         let app = app.borrow();
         (app.libraries.clone(), app.config.clone())
     };
-    let library_entries = ordered_preference_entries(
-        libraries
-            .iter()
-            .filter_map(|library| {
-                let id = library.id.clone().filter(|id| !id.is_empty())?;
-                Some(preferences::PreferenceEntry {
-                    id,
-                    name: library.name.clone().unwrap_or_default(),
-                    icon: crate::ui::library_icon(library).to_string(),
-                    visible: true,
-                })
+    let library_entries = build_library_preference_entries(&libraries, &config);
+    let home_entries = build_home_preference_entries(&libraries, &config);
+    let dialog =
+        build_preferences_dialog(Rc::downgrade(app), &config, library_entries, home_entries);
+    dialog.present(Some(parent));
+}
+
+fn build_library_preference_entries(
+    libraries: &[crate::api::models::BaseItemDto],
+    config: &StoredConfig,
+) -> Vec<preferences::PreferenceEntry> {
+    let entries = libraries
+        .iter()
+        .filter_map(|library| {
+            let id = library.id.clone().filter(|id| !id.is_empty())?;
+            Some(preferences::PreferenceEntry {
+                id,
+                name: library.name.clone().unwrap_or_default(),
+                icon: crate::ui::library_icon(library).to_string(),
+                visible: true,
             })
-            .collect(),
-        &config.library_order,
-        &config.hidden_libraries,
-    );
+        })
+        .collect();
+    ordered_preference_entries(entries, &config.library_order, &config.hidden_libraries)
+}
+
+fn build_home_preference_entries(
+    libraries: &[crate::api::models::BaseItemDto],
+    config: &StoredConfig,
+) -> Vec<preferences::PreferenceEntry> {
     let mut home_entries = vec![
         preferences::PreferenceEntry {
             id: home::CONTINUE_SECTION.to_string(),
@@ -1010,36 +1262,65 @@ fn show_preferences(app: &AppRef, parent: &adw::ApplicationWindow) {
                 })
             }),
     );
-    let home_entries = ordered_preference_entries(
+    ordered_preference_entries(
         home_entries,
         &config.home_section_order,
         &config.hidden_home_sections,
-    );
+    )
+}
 
-    let app_ref = app.clone();
-    let libraries_changed: preferences::PreferencesChanged = Rc::new(move |order, hidden| {
-        app_ref.borrow_mut().set_library_preferences(order, hidden);
-    });
-    let app_ref = app.clone();
-    let home_changed: preferences::PreferencesChanged = Rc::new(move |order, hidden| {
-        app_ref.borrow_mut().set_home_preferences(order, hidden);
-    });
-    let app_ref = app.clone();
-    let cache_changed: Rc<dyn Fn(u32)> = Rc::new(move |size_mb| {
-        app_ref.borrow_mut().set_cache_size(size_mb);
-    });
-    let app_ref = app.clone();
-    let theme_changed: Rc<dyn Fn(String)> = Rc::new(move |theme| {
-        app_ref.borrow_mut().set_theme(theme);
-    });
-    let app_ref = app.clone();
-    let episode_images_changed: Rc<dyn Fn(bool)> = Rc::new(move |enabled| {
-        app_ref.borrow_mut().set_use_episode_images(enabled);
-    });
-    let app_ref = app.clone();
+fn build_preferences_dialog(
+    weak: AppWeak,
+    config: &StoredConfig,
+    library_entries: Vec<preferences::PreferenceEntry>,
+    home_entries: Vec<preferences::PreferenceEntry>,
+) -> adw::PreferencesDialog {
+    let libraries_changed: preferences::PreferencesChanged = {
+        let weak = weak.clone();
+        Rc::new(move |order, hidden| {
+            if let Some(rc) = weak.upgrade() {
+                rc.borrow_mut().set_library_preferences(order, hidden);
+            }
+        })
+    };
+    let home_changed: preferences::PreferencesChanged = {
+        let weak = weak.clone();
+        Rc::new(move |order, hidden| {
+            if let Some(rc) = weak.upgrade() {
+                rc.borrow_mut().set_home_preferences(order, hidden);
+            }
+        })
+    };
+    let cache_changed: Rc<dyn Fn(u32)> = {
+        let weak = weak.clone();
+        Rc::new(move |size_mb| {
+            if let Some(rc) = weak.upgrade() {
+                rc.borrow_mut().set_cache_size(size_mb, &weak);
+            }
+        })
+    };
+    let theme_changed: Rc<dyn Fn(String)> = {
+        let weak = weak.clone();
+        Rc::new(move |theme| {
+            if let Some(rc) = weak.upgrade() {
+                rc.borrow_mut().set_theme(theme);
+            }
+        })
+    };
+    let episode_images_changed: Rc<dyn Fn(bool)> = {
+        let weak = weak.clone();
+        Rc::new(move |enabled| {
+            if let Some(rc) = weak.upgrade() {
+                rc.borrow_mut().set_use_episode_images(enabled);
+            }
+        })
+    };
     let playlist_scope_changed: Rc<dyn Fn(bool)> = Rc::new(move |enabled| {
-        app_ref.borrow_mut().set_play_whole_series(enabled);
+        if let Some(rc) = weak.upgrade() {
+            rc.borrow_mut().set_play_whole_series(enabled);
+        }
     });
+
     let dialog = adw::PreferencesDialog::new();
     dialog.set_title("Preferences");
     dialog.add(&preferences::general_page(
@@ -1068,7 +1349,7 @@ fn show_preferences(app: &AppRef, parent: &adw::ApplicationWindow) {
         home_changed,
         "Show on Home",
     ));
-    dialog.present(Some(parent));
+    dialog
 }
 
 fn ordered_preference_entries(
@@ -1091,50 +1372,57 @@ fn ordered_preference_entries(
 
 /// Wire callbacks that need the fully-constructed `App`.
 fn wire_app(app: &AppRef) {
-    // Shared navigate closure + topbar switcher routing.
     {
         let mut a = app.borrow_mut();
         let root_navigate: Navigate = {
-            let rc = app.clone();
+            let weak = Rc::downgrade(app);
             Rc::new(move |id: String, name: String, t: String| {
-                rc.borrow_mut().open_item(&id, &name, &t);
+                if let Some(rc) = weak.upgrade() {
+                    rc.borrow_mut().open_item(&id, &name, &t);
+                }
             })
         };
         a.navigate = root_navigate.clone();
         a.home_view.set_open_item(root_navigate);
-        let rc = app.clone();
-        let play: Play = Rc::new(move |id, name, item_type| {
-            rc.borrow_mut()
-                .open_item_with_play(&id, &name, &item_type, true);
-        });
+
+        let play: Play = {
+            let weak = Rc::downgrade(app);
+            Rc::new(move |id, name, item_type| {
+                if let Some(rc) = weak.upgrade() {
+                    rc.borrow_mut()
+                        .open_item_with_play(&id, &name, &item_type, true);
+                }
+            })
+        };
         a.play = play.clone();
         a.home_view.set_play_item(play);
-        a.search_view.set_open_item(a.navigate.clone());
-        a.search_view.set_play_item(a.play.clone());
+        a.search_view.set_open_item(a.navigate());
+        a.search_view.set_play_item(a.play());
 
-        let rc = app.clone();
-        let stack = a.root_stack.clone();
-        stack.connect_notify_local(Some("visible-child-name"), move |stack, _| {
-            let Some(name) = stack.visible_child_name().map(|name| name.to_string()) else {
-                return;
-            };
-            let target = rc
-                .try_borrow()
-                .ok()
-                .and_then(|app| app.nav_targets.get(&name).cloned());
-            if name == "home" {
-                if let Ok(mut app) = rc.try_borrow_mut() {
-                    app.select_home();
+        let weak = Rc::downgrade(app);
+        let suppress_tab_notify = a.suppress_tab_notify.clone();
+        a.root_stack
+            .connect_notify_local(Some("visible-child-name"), move |stack, _| {
+                if suppress_tab_notify.get() {
+                    return;
                 }
-            } else if let Some(title) = target {
-                if let Ok(mut app) = rc.try_borrow_mut() {
-                    app.select_library(&name, &title);
+                let Some(rc) = weak.upgrade() else {
+                    return;
+                };
+                let Some(name) = stack.visible_child_name().map(|name| name.to_string()) else {
+                    return;
+                };
+                if name == "home" {
+                    rc.borrow_mut().select_home();
+                } else {
+                    let target = rc.borrow().nav_targets.get(&name).cloned();
+                    if let Some(title) = target {
+                        rc.borrow_mut().select_library(&name, &title);
+                    }
                 }
-            }
-        });
+            });
     }
 
-    // Server/account navigation and authentication return to the controller.
     {
         let weak = Rc::downgrade(app);
         let a = app.borrow();
@@ -1169,10 +1457,10 @@ fn wire_app(app: &AppRef) {
                     a.selected_server = Some(url);
                     a.open_accounts();
                 }
-                LoginAction::AccountSelected(account) => a.connect_account(&rc, account, false),
+                LoginAction::AccountSelected(account) => a.connect_account(&weak, account, false),
                 LoginAction::Connected(session, username) => {
                     a.install_authenticated_session(session, username);
-                    a.refresh_after_login(&rc);
+                    a.refresh_after_login(&weak);
                     a.show_main();
                 }
             }
