@@ -1,7 +1,9 @@
 use std::fs;
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -147,31 +149,69 @@ impl StoredConfig {
                 return id.clone();
             }
         }
-        // Fall back to a host-based id; persisted on next save.
-        let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "jellyfin-mpv".into());
-        let mut digest = [0u8; 8];
-        let mut acc: u64 = 0xcbf29ce484222325;
-        for b in host.bytes() {
-            acc ^= b as u64;
-            acc = acc.wrapping_mul(0x100000001b3);
-        }
-        digest.copy_from_slice(&acc.to_be_bytes());
-        format!("jellyfin-mpv-{}", hex_str(&digest))
+        static FALLBACK_DEVICE_ID: OnceLock<String> = OnceLock::new();
+        FALLBACK_DEVICE_ID.get_or_init(generate_device_id).clone()
     }
 }
 
-fn hex_str(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+static DEVICE_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn generate_device_id() -> String {
+    let mut bytes = [0u8; 16];
+    let filled_from_urandom = fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    if !filled_from_urandom {
+        // Fallback entropy when /dev/urandom is unavailable.
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = DEVICE_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = u64::from(std::process::id());
+        let hi = (nanos as u64) ^ pid.rotate_left(17) ^ 0x9e37_79b9_7f4a_7c15;
+        let lo = ((nanos >> 64) as u64) ^ seq.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        bytes[..8].copy_from_slice(&hi.to_be_bytes());
+        bytes[8..].copy_from_slice(&lo.to_be_bytes());
+    }
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    format!("jellyfin-mpv-{hex}")
+}
+
+fn resolve_xdg_dir(var: &str, home_subdir: &str) -> Option<PathBuf> {
+    if let Some(val) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(val);
+        if path.is_absolute() {
+            return Some(path.join(APP_NAME));
+        }
+    }
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    let home_path = PathBuf::from(home);
+    if !home_path.is_absolute() {
+        return None;
+    }
+    Some(home_path.join(home_subdir).join(APP_NAME))
+}
+
+fn resolve_config_dir() -> Option<PathBuf> {
+    resolve_xdg_dir("XDG_CONFIG_HOME", ".config")
+}
+
+fn resolve_cache_dir() -> Option<PathBuf> {
+    resolve_xdg_dir("XDG_CACHE_HOME", ".cache")
+}
+
+fn fallback_temp_dir(kind: &str) -> PathBuf {
+    std::env::temp_dir()
+        .join(format!("{APP_NAME}-fallback"))
+        .join(kind)
 }
 
 pub fn config_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let home = std::env::var_os("HOME").unwrap_or_default();
-            PathBuf::from(home).join(".config")
-        });
-    base.join(APP_NAME)
+    resolve_config_dir().unwrap_or_else(|| fallback_temp_dir("config"))
 }
 
 pub fn config_path() -> PathBuf {
@@ -179,13 +219,7 @@ pub fn config_path() -> PathBuf {
 }
 
 pub fn cache_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let home = std::env::var_os("HOME").unwrap_or_default();
-            PathBuf::from(home).join(".cache")
-        });
-    base.join(APP_NAME)
+    resolve_cache_dir().unwrap_or_else(|| fallback_temp_dir("cache"))
 }
 
 pub fn cache_key(parts: &[&str]) -> String {
@@ -199,10 +233,34 @@ pub fn cache_key(parts: &[&str]) -> String {
     format!("{hash:016x}")
 }
 
+const CACHE_EVICT_DEBOUNCE: Duration = Duration::from_secs(2);
+static CACHE_EVICT_STATE: Mutex<Option<(PathBuf, u32, Instant)>> = Mutex::new(None);
+
 pub fn enforce_cache_limit(limit_mb: u32) {
+    let Some(dir) = resolve_cache_dir() else {
+        return;
+    };
+    let Ok(mut guard) = CACHE_EVICT_STATE.try_lock() else {
+        // Another eviction pass is already running.
+        return;
+    };
+    let now = Instant::now();
+    if let Some((prev_dir, prev_limit, prev_at)) = guard.as_ref() {
+        if prev_dir == &dir
+            && limit_mb >= *prev_limit
+            && now.saturating_duration_since(*prev_at) < CACHE_EVICT_DEBOUNCE
+        {
+            return;
+        }
+    }
+    enforce_cache_limit_in(&dir, limit_mb);
+    *guard = Some((dir, limit_mb, Instant::now()));
+}
+
+fn enforce_cache_limit_in(dir: &Path, limit_mb: u32) {
     let limit = u64::from(limit_mb) * 1024 * 1024;
     let mut files = Vec::new();
-    collect_cache_files(&cache_dir(), &mut files);
+    collect_cache_files(dir, &mut files);
     let mut total = files.iter().map(|(_, size, _)| *size).sum::<u64>();
     if total <= limit {
         return;
@@ -218,10 +276,7 @@ pub fn enforce_cache_limit(limit_mb: u32) {
     }
 }
 
-fn collect_cache_files(
-    dir: &std::path::Path,
-    files: &mut Vec<(PathBuf, u64, std::time::SystemTime)>,
-) {
+fn collect_cache_files(dir: &Path, files: &mut Vec<(PathBuf, u64, SystemTime)>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -236,16 +291,10 @@ fn collect_cache_files(
             files.push((
                 path,
                 metadata.len(),
-                metadata
-                    .modified()
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                metadata.modified().unwrap_or(UNIX_EPOCH),
             ));
         }
     }
-}
-
-pub fn invalidate_series_cache() {
-    let _ = std::fs::remove_dir_all(cache_dir().join("series"));
 }
 
 /// The keyring service/username used to store the access token.
@@ -263,98 +312,165 @@ struct FallbackToken {
     token: String,
 }
 
-static NEXT_TOKEN_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
-fn token_path(identity: &str) -> PathBuf {
-    config_dir()
+fn atomic_write_file(
+    destination: &Path,
+    temp_prefix: &str,
+    contents: &[u8],
+    unix_mode: Option<u32>,
+) -> Result<()> {
+    let dir = destination
+        .parent()
+        .context("missing destination directory")?;
+    loop {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let temp_path = dir.join(format!("{temp_prefix}.{}.{id}.tmp", std::process::id()));
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        if let Some(mode) = unix_mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        #[cfg(not(unix))]
+        let _ = unix_mode;
+        match options.open(&temp_path) {
+            Ok(mut file) => {
+                let result = (|| {
+                    file.write_all(contents).context("writing temp file")?;
+                    file.sync_all().context("syncing temp file")?;
+                    fs::rename(&temp_path, destination).context("installing file")?;
+                    Ok::<(), anyhow::Error>(())
+                })();
+                if result.is_err() {
+                    let _ = fs::remove_file(&temp_path);
+                }
+                return result;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).context("opening temp file"),
+        }
+    }
+}
+
+fn token_path_in(config_dir: &Path, identity: &str) -> PathBuf {
+    config_dir
         .join("tokens")
         .join(format!("{}.json", cache_key(&[identity])))
 }
 
-fn read_fallback_token(path: &std::path::Path, identity: &str) -> Option<String> {
+fn read_fallback_token(path: &Path, identity: &str) -> Option<String> {
     let text = fs::read_to_string(path).ok()?;
     let fallback: FallbackToken = serde_json::from_str(&text).ok()?;
     (fallback.identity == identity && !fallback.token.is_empty()).then_some(fallback.token)
 }
 
-fn store_fallback_token(identity: String, token: &str) -> Result<()> {
-    let destination = token_path(&identity);
+fn store_fallback_token(config_dir: &Path, identity: String, token: &str) -> Result<()> {
+    let destination = token_path_in(config_dir, &identity);
     let dir = destination.parent().context("missing token directory")?;
-    fs::create_dir_all(&dir).context("creating config dir")?;
-    loop {
-        let id = NEXT_TOKEN_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!("token.{}.{id}.tmp", std::process::id()));
-        let mut options = fs::OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&path) {
-            Ok(mut file) => {
-                let result = (|| {
-                    let contents = serde_json::to_vec(&FallbackToken {
-                        identity,
-                        token: token.to_string(),
-                    })
-                    .context("serializing fallback token")?;
-                    file.write_all(&contents).context("writing token file")?;
-                    file.sync_all().context("syncing token file")?;
-                    fs::rename(&path, &destination).context("installing token file")?;
-                    Ok::<(), anyhow::Error>(())
-                })();
-                if result.is_err() {
-                    let _ = fs::remove_file(&path);
-                }
-                return result;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error).context("opening token file"),
-        }
+    fs::create_dir_all(dir).context("creating token dir")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .context("setting token directory permissions")?;
     }
+    let contents = serde_json::to_vec(&FallbackToken {
+        identity,
+        token: token.to_string(),
+    })
+    .context("serializing fallback token")?;
+    atomic_write_file(&destination, "token", &contents, Some(0o600))
 }
 
 impl StoredConfig {
     pub fn load() -> Self {
-        let path = config_path();
+        let Some(dir) = resolve_config_dir() else {
+            return Self::default();
+        };
+        let path = dir.join("config.json");
         match fs::read_to_string(&path) {
-            Ok(text) => {
-                let mut config: Self = serde_json::from_str(&text).unwrap_or_default();
-                config.migrate_account();
+            Ok(text) => match serde_json::from_str::<Self>(&text) {
+                Ok(mut config) => {
+                    config.migrate_account();
+                    if config.device_id.as_deref().is_none_or(str::is_empty) {
+                        config.device_id = Some(generate_device_id());
+                        if let Err(err) = config.save() {
+                            eprintln!("failed to persist generated device_id: {err:#}");
+                        }
+                    }
+                    config
+                }
+                Err(err) => {
+                    // Preserve the corrupt file rather than overwriting it.
+                    eprintln!(
+                        "failed to parse config file {}: {err}; using defaults",
+                        path.display()
+                    );
+                    Self::default()
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let config = Self {
+                    device_id: Some(generate_device_id()),
+                    ..Self::default()
+                };
+                if let Err(save_err) = config.save() {
+                    eprintln!("failed to persist initial config: {save_err:#}");
+                }
                 config
             }
-            Err(_) => Self::default(),
+            Err(err) => {
+                eprintln!(
+                    "failed to read config file {}: {err}; using defaults",
+                    path.display()
+                );
+                Self::default()
+            }
         }
     }
 
     pub fn save(&self) -> Result<()> {
-        let dir = config_dir();
+        let dir = resolve_config_dir().context(
+            "cannot determine config directory: neither XDG_CONFIG_HOME nor HOME is set",
+        )?;
         fs::create_dir_all(&dir)
             .with_context(|| format!("creating config dir {}", dir.display()))?;
-        fs::write(
-            config_path(),
-            serde_json::to_string_pretty(self).context("serializing config")?,
-        )
-        .with_context(|| "writing config file")?;
-        Ok(())
+        let mut to_save = self.clone();
+        if to_save.device_id.as_deref().is_none_or(str::is_empty) {
+            to_save.device_id = Some(generate_device_id());
+        }
+        let contents = serde_json::to_vec_pretty(&to_save).context("serializing config")?;
+        atomic_write_file(&dir.join("config.json"), "config", &contents, None)
+            .context("writing config file")
     }
 
     /// Store the token in both the OS keyring and a 0600 fallback file.
     pub fn store_token(&self, token: &str, skip_keyring: bool) -> Result<()> {
         anyhow::ensure!(!token.is_empty(), "cannot store an empty access token");
-        let url = self.server_url.as_deref().unwrap_or_default();
-        let identity = token_keyring(url, self.username.as_deref());
-        store_fallback_token(identity.clone(), token)?;
+        let url = self
+            .server_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .context("cannot store token without a server URL")?;
+        let username = self
+            .username
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .context("cannot store token without a username")?;
+        let cfg_dir = resolve_config_dir().context(
+            "cannot determine config directory: neither XDG_CONFIG_HOME nor HOME is set",
+        )?;
+        let identity = token_keyring(url, Some(username));
+        store_fallback_token(&cfg_dir, identity.clone(), token)?;
         if !skip_keyring {
-            if let Ok(entry) = keyring::Entry::new(
-                &token_keyring(url, self.username.as_deref()),
-                "access-token",
-            ) {
+            if let Ok(entry) = keyring::Entry::new(&identity, "access-token") {
                 let _ = entry.set_password(token);
             }
         }
-        let legacy = config_dir().join("token");
+        let legacy = cfg_dir.join("token");
         if read_fallback_token(&legacy, &identity).is_some() {
             fs::remove_file(legacy).context("removing migrated token file")?;
         }
@@ -365,11 +481,15 @@ impl StoredConfig {
     pub fn load_token(&self, skip_keyring: bool) -> Option<String> {
         let url = self.server_url.as_deref().unwrap_or_default();
         let expected_identity = token_keyring(url, self.username.as_deref());
-        if let Some(token) =
-            read_fallback_token(&token_path(&expected_identity), &expected_identity)
-                .or_else(|| read_fallback_token(&config_dir().join("token"), &expected_identity))
-        {
-            return Some(token);
+        if let Some(cfg_dir) = resolve_config_dir() {
+            if let Some(token) = read_fallback_token(
+                &token_path_in(&cfg_dir, &expected_identity),
+                &expected_identity,
+            )
+            .or_else(|| read_fallback_token(&cfg_dir.join("token"), &expected_identity))
+            {
+                return Some(token);
+            }
         }
         if !skip_keyring {
             if let Ok(entry) = keyring::Entry::new(&expected_identity, "access-token") {
@@ -382,20 +502,44 @@ impl StoredConfig {
     }
 
     pub fn clear_token(&self, skip_keyring: bool) {
+        if let Err(err) = self.try_clear_token(skip_keyring) {
+            eprintln!("failed to clear stored token: {err:#}");
+        }
+    }
+
+    pub fn try_clear_token(&self, skip_keyring: bool) -> Result<()> {
         let url = self.server_url.as_deref().unwrap_or_default();
+        let identity = token_keyring(url, self.username.as_deref());
+        let mut errors = Vec::new();
         if !skip_keyring {
-            if let Ok(entry) = keyring::Entry::new(
-                &token_keyring(url, self.username.as_deref()),
-                "access-token",
-            ) {
-                let _ = entry.delete_credential();
+            match keyring::Entry::new(&identity, "access-token") {
+                Ok(entry) => match entry.delete_credential() {
+                    Ok(()) | Err(keyring::Error::NoEntry) => {}
+                    Err(err) => errors.push(format!("keyring: {err}")),
+                },
+                Err(err) => errors.push(format!("keyring entry: {err}")),
             }
         }
-        let identity = token_keyring(url, self.username.as_deref());
-        let _ = fs::remove_file(token_path(&identity));
-        let legacy = config_dir().join("token");
-        if read_fallback_token(&legacy, &identity).is_some() {
-            let _ = fs::remove_file(legacy);
+        if let Some(cfg_dir) = resolve_config_dir() {
+            let path = token_path_in(&cfg_dir, &identity);
+            if let Err(err) = fs::remove_file(&path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    errors.push(format!("removing {}: {err}", path.display()));
+                }
+            }
+            let legacy = cfg_dir.join("token");
+            if read_fallback_token(&legacy, &identity).is_some() {
+                if let Err(err) = fs::remove_file(&legacy) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        errors.push(format!("removing {}: {err}", legacy.display()));
+                    }
+                }
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            anyhow::bail!("{}", errors.join("; "))
         }
     }
 }
@@ -420,6 +564,7 @@ mod credential_contract_tests {
             std::process::id(),
             case
         ));
+        let _ = fs::remove_dir_all(&root);
         fs::create_dir(&root).unwrap();
         let sandbox = Sandbox(root);
         if case == "restart" {
@@ -439,6 +584,7 @@ mod credential_contract_tests {
             ])
             .env("JELLYFIN_CREDENTIAL_TEST_CASE", case)
             .env("XDG_CONFIG_HOME", &sandbox.0)
+            .env("XDG_CACHE_HOME", &sandbox.0)
             .output()
             .unwrap();
         assert!(
@@ -479,6 +625,92 @@ mod credential_contract_tests {
     }
 
     #[test]
+    fn store_token_rejects_empty_server_or_username() {
+        isolated("validate-token-inputs");
+    }
+
+    #[test]
+    fn device_id_is_unique_and_persisted() {
+        isolated("device-id");
+    }
+
+    #[test]
+    fn corrupt_config_is_preserved_on_load() {
+        isolated("corrupt-config");
+    }
+
+    #[test]
+    fn atomic_config_save_never_follows_symlink() {
+        isolated("config-symlink");
+    }
+
+    #[test]
+    fn xdg_empty_vars_fall_back_to_home_and_unset_home_avoids_relative_paths() {
+        let empty_xdg = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "config::credential_contract_tests::xdg_child",
+                "--nocapture",
+            ])
+            .env("JELLYFIN_XDG_CASE", "empty-xdg")
+            .env("XDG_CONFIG_HOME", "")
+            .env("XDG_CACHE_HOME", "")
+            .env("HOME", "/tmp/jellyfin-xdg-home-test")
+            .output()
+            .unwrap();
+        assert!(
+            empty_xdg.status.success(),
+            "{}",
+            String::from_utf8_lossy(&empty_xdg.stderr)
+        );
+
+        let unset_both = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "config::credential_contract_tests::xdg_child",
+                "--nocapture",
+            ])
+            .env("JELLYFIN_XDG_CASE", "unset-both")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("HOME")
+            .output()
+            .unwrap();
+        assert!(
+            unset_both.status.success(),
+            "{}",
+            String::from_utf8_lossy(&unset_both.stderr)
+        );
+    }
+
+    #[test]
+    fn xdg_child() {
+        let Ok(case) = std::env::var("JELLYFIN_XDG_CASE") else {
+            return;
+        };
+        match case.as_str() {
+            "empty-xdg" => {
+                assert_eq!(
+                    config_dir(),
+                    PathBuf::from("/tmp/jellyfin-xdg-home-test/.config/jellyfin-mpv")
+                );
+                assert_eq!(
+                    cache_dir(),
+                    PathBuf::from("/tmp/jellyfin-xdg-home-test/.cache/jellyfin-mpv")
+                );
+            }
+            "unset-both" => {
+                assert!(config_dir().is_absolute());
+                assert!(cache_dir().is_absolute());
+                assert_ne!(config_dir(), PathBuf::from(".config/jellyfin-mpv"));
+                assert_ne!(cache_dir(), PathBuf::from(".cache/jellyfin-mpv"));
+                assert!(StoredConfig::default().save().is_err());
+            }
+            _ => panic!("unknown xdg test case"),
+        }
+    }
+
+    #[test]
     fn credential_child() {
         let Ok(case) = std::env::var("JELLYFIN_CREDENTIAL_TEST_CASE") else {
             return;
@@ -489,10 +721,13 @@ mod credential_contract_tests {
             user_id: Some("alice-id".into()),
             ..Default::default()
         };
-        let path = token_path(&token_keyring(
-            config.server_url.as_deref().unwrap(),
-            config.username.as_deref(),
-        ));
+        let path = token_path_in(
+            &config_dir(),
+            &token_keyring(
+                config.server_url.as_deref().unwrap(),
+                config.username.as_deref(),
+            ),
+        );
         match case.as_str() {
             "multiple" => {
                 let mut bob = config.clone();
@@ -565,6 +800,14 @@ mod credential_contract_tests {
                     fs::metadata(&path).unwrap().permissions().mode() & 0o777,
                     0o600
                 );
+                assert_eq!(
+                    fs::metadata(path.parent().unwrap())
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o700
+                );
             }
             "roundtrip" => {
                 config.store_token("fixture-token", true).unwrap();
@@ -574,9 +817,17 @@ mod credential_contract_tests {
                     fs::metadata(&path).unwrap().permissions().mode() & 0o777,
                     0o600
                 );
+                assert_eq!(
+                    fs::metadata(path.parent().unwrap())
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o700
+                );
                 config.store_token("replacement-token", true).unwrap();
                 assert_eq!(fresh.load_token(true).as_deref(), Some("replacement-token"));
-                config.clear_token(true);
+                config.try_clear_token(true).unwrap();
                 assert!(fresh.load_token(true).is_none());
             }
             "identity" => {
@@ -615,6 +866,62 @@ mod credential_contract_tests {
                     0o644
                 );
             }
+            "validate-token-inputs" => {
+                let mut missing_url = config.clone();
+                missing_url.server_url = None;
+                assert!(missing_url.store_token("tok", true).is_err());
+                missing_url.server_url = Some("   ".into());
+                assert!(missing_url.store_token("tok", true).is_err());
+
+                let mut missing_user = config.clone();
+                missing_user.username = None;
+                assert!(missing_user.store_token("tok", true).is_err());
+                missing_user.username = Some(String::new());
+                assert!(missing_user.store_token("tok", true).is_err());
+            }
+            "device-id" => {
+                let first = StoredConfig::load();
+                let id1 = first.device_id();
+                assert!(id1.starts_with("jellyfin-mpv-"));
+                assert_ne!(id1, "jellyfin-mpv-");
+                let second = StoredConfig::load();
+                assert_eq!(second.device_id(), id1);
+
+                // Existing persisted device_id must stay untouched.
+                let mut custom = second.clone();
+                custom.device_id = Some("custom-device-42".into());
+                custom.save().unwrap();
+                assert_eq!(StoredConfig::load().device_id(), "custom-device-42");
+
+                // Unlinking config generates a different unique ID.
+                fs::remove_file(config_path()).unwrap();
+                let third = StoredConfig::load();
+                assert_ne!(third.device_id(), id1);
+                assert_ne!(third.device_id(), "custom-device-42");
+            }
+            "corrupt-config" => {
+                fs::create_dir_all(config_dir()).unwrap();
+                fs::write(config_path(), "{corrupt json!!!").unwrap();
+                let loaded = StoredConfig::load();
+                assert!(loaded.servers.is_empty());
+                assert_eq!(
+                    fs::read_to_string(config_path()).unwrap(),
+                    "{corrupt json!!!"
+                );
+            }
+            "config-symlink" => {
+                fs::create_dir_all(config_dir()).unwrap();
+                let victim = config_dir().join("victim");
+                fs::write(&victim, "keep").unwrap();
+                symlink(
+                    &victim,
+                    config_dir().join(format!("config.{}.0.tmp", std::process::id())),
+                )
+                .unwrap();
+                config.save().unwrap();
+                assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+                assert_eq!(StoredConfig::load().server_url, config.server_url);
+            }
             _ => panic!("unknown credential test case"),
         }
     }
@@ -622,14 +929,16 @@ mod credential_contract_tests {
 
 #[cfg(test)]
 mod cache_contract_tests {
-    use super::{cache_key, StoredConfig};
+    use super::{cache_key, enforce_cache_limit_in, StoredConfig};
+    use std::fs;
+    use std::time::{Duration, SystemTime};
 
     #[test]
     fn cache_keys_are_scoped_by_server_and_account() {
         let item = ["item-a", "Primary", "tag-a"];
-        let server_a = cache_key(&["https://server-a", "alice", &item[0], item[1], item[2]]);
-        let server_b = cache_key(&["https://server-b", "alice", &item[0], item[1], item[2]]);
-        let account_b = cache_key(&["https://server-a", "bob", &item[0], item[1], item[2]]);
+        let server_a = cache_key(&["https://server-a", "alice", item[0], item[1], item[2]]);
+        let server_b = cache_key(&["https://server-b", "alice", item[0], item[1], item[2]]);
+        let account_b = cache_key(&["https://server-a", "bob", item[0], item[1], item[2]]);
         assert_ne!(server_a, server_b);
         assert_ne!(server_a, account_b);
     }
@@ -651,5 +960,35 @@ mod cache_contract_tests {
         assert_eq!(decoded.home_section_order, config.home_section_order);
         assert_eq!(decoded.hidden_home_sections, config.hidden_home_sections);
         assert!(decoded.play_whole_series);
+    }
+
+    #[test]
+    fn enforce_cache_limit_evicts_oldest_files_when_over_budget() {
+        let root =
+            std::env::temp_dir().join(format!("jellyfin-cache-evict-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let sub = root.join("images");
+        fs::create_dir_all(&sub).unwrap();
+
+        let old_file = sub.join("old.img");
+        let new_file = sub.join("new.img");
+        let one_mb = vec![b'x'; 1024 * 1024];
+        fs::write(&old_file, &one_mb).unwrap();
+        fs::write(&new_file, &one_mb).unwrap();
+
+        let old_time = SystemTime::now() - Duration::from_secs(600);
+        let old_handle = fs::OpenOptions::new().write(true).open(&old_file).unwrap();
+        old_handle.set_modified(old_time).unwrap();
+
+        // Budget is 1 MiB, total is 2 MiB -> oldest file evicted, newest retained.
+        enforce_cache_limit_in(&root, 1);
+        assert!(!old_file.exists());
+        assert!(new_file.exists());
+
+        // Zero budget evicts remaining files.
+        enforce_cache_limit_in(&root, 0);
+        assert!(!new_file.exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
