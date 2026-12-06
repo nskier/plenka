@@ -5,10 +5,9 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use futures::{stream, StreamExt};
 use gdk_pixbuf::prelude::*;
-use reqwest::header::{HeaderValue, AUTHORIZATION};
 use tokio::sync::mpsc;
 
-use crate::api::{models::TrickplayInfo, Session};
+use crate::api::{models::TrickplayInfo, Api, Session};
 
 use super::ipc;
 
@@ -342,8 +341,9 @@ pub async fn send_trickplay_clear(commands: &mpsc::Sender<ipc::MpvCommand>) {
 }
 
 pub async fn build_trickplay_window(
-    http: &reqwest::Client,
+    api: &Api,
     session: &Session,
+    session_generation: u64,
     target: &TrickplayTarget,
     seconds: f64,
     previous: Option<&TrickplayWindow>,
@@ -402,37 +402,26 @@ pub async fn build_trickplay_window(
         let tile_end = tile_start + frames_per_tile;
         overlap.is_none_or(|(start, end, _)| tile_start < start || tile_end > end)
     });
-    let auth_header = session
-        .auth_header_value()
-        .parse::<HeaderValue>()
-        .context("building trickplay authorization header")?;
     let item_id = &target.item_id;
     let media_source_id = &target.media_source_id;
     let mut tiles = stream::iter(needed_tiles)
         .map(|tile_index| {
             let tile_cache = tile_cache.clone();
-            let url = session.url(&format!(
+            let path = format!(
                 "/Videos/{item_id}/Trickplay/{width}/{tile_index}.jpg?MediaSourceId={media_source_id}"
-            ));
-            let auth_header = auth_header.clone();
+            );
             async move {
                 if let Some(tile) = tile_cache.lock().await.get(tile_index) {
                     return Ok((tile_index, tile));
                 }
-                let res = http
-                    .get(&url)
-                    .header(AUTHORIZATION, auth_header)
-                    .timeout(Duration::from_secs(10))
-                    .send()
-                    .await
-                    .context("fetching trickplay tile")?;
-                let bytes = res
-                    .error_for_status()
-                    .context("fetching trickplay tile")?
-                    .bytes()
-                    .await
-                    .context("reading trickplay tile bytes")?;
-                let tile = Arc::new(bytes.to_vec());
+                let bytes = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    api.get_bytes_with(session, session_generation, &path),
+                )
+                .await
+                .context("timed out fetching trickplay tile")?
+                .context("fetching trickplay tile")?;
+                let tile = Arc::new(bytes);
                 tile_cache.lock().await.insert(tile_index, tile.clone());
                 Ok::<_, anyhow::Error>((tile_index, tile))
             }
@@ -634,8 +623,9 @@ fn copy_pixels_to_bgra(
 }
 
 pub struct TrickplayFetchRequest {
-    pub http: reqwest::Client,
+    pub api: Api,
     pub session: Session,
+    pub session_generation: u64,
     pub target: TrickplayTarget,
     pub seconds: f64,
     pub previous: Option<TrickplayWindow>,
@@ -651,8 +641,9 @@ pub fn fetch_trickplay_window(req: TrickplayFetchRequest) -> tokio::task::JoinHa
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
         let result = build_trickplay_window(
-            &req.http,
+            &req.api,
             &req.session,
+            req.session_generation,
             &req.target,
             req.seconds,
             req.previous.as_ref(),

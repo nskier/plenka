@@ -2,7 +2,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -25,7 +24,6 @@ pub struct ReportContext {
     pub api: Api,
     pub session: Session,
     pub generation: u64,
-    pub http: reqwest::Client,
     pub entries: Vec<PlaylistEntry>,
     pub initial_index: usize,
     pub rx: mpsc::Receiver<ipc::MpvEvent>,
@@ -100,23 +98,24 @@ struct ReportMessage {
 struct SessionReporter {
     tx: Option<mpsc::Sender<ReportMessage>>,
     worker: tokio::task::JoinHandle<()>,
-    http: reqwest::Client,
+    api: Api,
     session: Session,
+    generation: u64,
 }
 
 impl SessionReporter {
-    fn spawn(http: reqwest::Client, session: Session) -> Self {
+    fn spawn(api: Api, session: Session, generation: u64) -> Self {
         let (tx, mut rx) = mpsc::channel::<ReportMessage>(16);
-        let worker_http = http.clone();
+        let worker_api = api.clone();
         let worker_session = session.clone();
         let worker = tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
                 if let Err(err) = post_session_report(
-                    &worker_http,
+                    &worker_api,
                     &worker_session,
-                    msg.kind.path(),
-                    &msg.payload,
-                    msg.kind.timeout(),
+                    generation,
+                    msg.kind,
+                    msg.payload,
                 )
                 .await
                 {
@@ -129,8 +128,9 @@ impl SessionReporter {
         Self {
             tx: Some(tx),
             worker,
-            http,
+            api,
             session,
+            generation,
         }
     }
 
@@ -153,22 +153,22 @@ impl SessionReporter {
             self.worker.abort();
             if let Some(payload) = stopped_payload {
                 let _ = post_session_report(
-                    &self.http,
+                    &self.api,
                     &self.session,
-                    ReportKind::Stopped.path(),
-                    &payload,
-                    STOPPED_REPORT_TIMEOUT,
+                    self.generation,
+                    ReportKind::Stopped,
+                    payload,
                 )
                 .await;
             }
         } else if !sent_via_queue {
             if let Some(payload) = stopped_payload {
                 let _ = post_session_report(
-                    &self.http,
+                    &self.api,
                     &self.session,
-                    ReportKind::Stopped.path(),
-                    &payload,
-                    STOPPED_REPORT_TIMEOUT,
+                    self.generation,
+                    ReportKind::Stopped,
+                    payload,
                 )
                 .await;
             }
@@ -177,28 +177,21 @@ impl SessionReporter {
 }
 
 async fn post_session_report(
-    http: &reqwest::Client,
+    api: &Api,
     session: &Session,
-    path: &str,
-    payload: &Value,
-    timeout: Duration,
+    generation: u64,
+    kind: ReportKind,
+    payload: Value,
 ) -> Result<()> {
-    let auth = session
-        .auth_header_value()
-        .parse::<HeaderValue>()
-        .context("building session report authorization header")?;
-    let res = http
-        .post(session.url(path))
-        .header(AUTHORIZATION, auth)
-        .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-        .timeout(timeout)
-        .json(payload)
-        .send()
-        .await
-        .with_context(|| format!("posting {path}"))?;
-    res.error_for_status()
-        .with_context(|| format!("posting {path}"))?;
-    Ok(())
+    tokio::time::timeout(kind.timeout(), async {
+        match kind {
+            ReportKind::Playing => api.report_playing_with(session, generation, payload).await,
+            ReportKind::Progress => api.report_progress_with(session, generation, payload).await,
+            ReportKind::Stopped => api.report_stopped_with(session, generation, payload).await,
+        }
+    })
+    .await
+    .with_context(|| format!("timed out posting {}", kind.path()))?
 }
 
 async fn wait_for_child_exit(
@@ -253,8 +246,9 @@ impl TrickplayController {
 
     fn start_fetch(
         &mut self,
-        http: &reqwest::Client,
+        api: &Api,
         session: &Session,
+        session_generation: u64,
         opts: &PlayOptions,
         seconds: f64,
         debounce: bool,
@@ -274,8 +268,9 @@ impl TrickplayController {
             info,
         };
         self.task = Some(fetch_trickplay_window(TrickplayFetchRequest {
-            http: http.clone(),
+            api: api.clone(),
             session: session.clone(),
+            session_generation,
             target,
             seconds,
             previous,
@@ -288,7 +283,7 @@ impl TrickplayController {
 }
 
 pub async fn report_loop(mut ctx: ReportContext) {
-    let reporter = SessionReporter::spawn(ctx.http.clone(), ctx.session.clone());
+    let reporter = SessionReporter::spawn(ctx.api.clone(), ctx.session.clone(), ctx.generation);
     let mut active = true;
     let initial_entry = &mut ctx.entries[ctx.initial_index];
     let initial_resume_ticks = initial_entry.options.resume_ticks.take();
@@ -311,7 +306,14 @@ pub async fn report_loop(mut ctx: ReportContext) {
 
     let mut trickplay = TrickplayController::new();
     if ctx.trickplay_buffers.is_some() && opts.trickplay.is_some() {
-        trickplay.start_fetch(&ctx.http, &ctx.session, &opts, position, false);
+        trickplay.start_fetch(
+            &ctx.api,
+            &ctx.session,
+            ctx.generation,
+            &opts,
+            position,
+            false,
+        );
     }
 
     loop {
@@ -341,7 +343,14 @@ pub async fn report_loop(mut ctx: ReportContext) {
                     ipc::MpvEvent::Pause(p) => paused = p,
                     ipc::MpvEvent::TrickplayNeed(seconds) => {
                         if active && ctx.trickplay_buffers.is_some() && opts.trickplay.is_some() {
-                            trickplay.start_fetch(&ctx.http, &ctx.session, &opts, seconds, true);
+                            trickplay.start_fetch(
+                                &ctx.api,
+                                &ctx.session,
+                                ctx.generation,
+                                &opts,
+                                seconds,
+                                true,
+                            );
                         }
                     }
                     ipc::MpvEvent::TrickplayReady(fd) => {
@@ -384,7 +393,14 @@ pub async fn report_loop(mut ctx: ReportContext) {
                         position = resume_ticks.unwrap_or(0) as f64 / 10_000_000.0;
                         paused = false;
                         if ctx.trickplay_buffers.is_some() && opts.trickplay.is_some() {
-                            trickplay.start_fetch(&ctx.http, &ctx.session, &opts, position, false);
+                            trickplay.start_fetch(
+                                &ctx.api,
+                                &ctx.session,
+                                ctx.generation,
+                                &opts,
+                                position,
+                                false,
+                            );
                         }
                         reporter.send_nonblocking(
                             ReportKind::Playing,
@@ -592,7 +608,6 @@ mod tests {
     fn options(item_id: &str, trickplay: Option<TrickplayInfo>) -> PlayOptions {
         PlayOptions {
             item_id: item_id.into(),
-            item_name: item_id.into(),
             media_source_id: format!("src-{item_id}"),
             title: item_id.into(),
             aid: None,
@@ -600,14 +615,8 @@ mod tests {
             subtitle_off: false,
             external_subtitles: Vec::new(),
             resume_ticks: None,
-            run_time_ticks: None,
-            is_tv: false,
-            series_name: None,
-            season_name: None,
-            container: None,
             play_method: PLAY_DIRECT_STREAM.into(),
             play_session_id: Some("play-session".into()),
-            device_id: "device".into(),
             trickplay,
         }
     }
@@ -686,7 +695,6 @@ mod tests {
             api: api.clone(),
             session,
             generation,
-            http: reqwest::Client::new(),
             entries: vec![entry("ep1", None), entry("ep2", None)],
             initial_index: 0,
             rx: ev_rx,
@@ -781,7 +789,6 @@ mod tests {
             api: api.clone(),
             session,
             generation,
-            http: reqwest::Client::new(),
             entries: vec![entry("ep1", None)],
             initial_index: 0,
             rx: ev_rx,
@@ -828,7 +835,6 @@ mod tests {
             api,
             session,
             generation,
-            http: reqwest::Client::new(),
             entries: vec![entry("ep1", None), entry("ep2", None)],
             initial_index: 0,
             rx: ev_rx,

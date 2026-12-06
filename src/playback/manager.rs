@@ -1,4 +1,4 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -19,8 +19,6 @@ use super::trickplay::TrickplayBuffers;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_TIMEOUT: Duration = Duration::from_secs(4);
-
-static GLOBAL_MANAGER: OnceLock<PlaybackManager> = OnceLock::new();
 
 #[derive(Default)]
 struct StartupState {
@@ -63,7 +61,6 @@ pub(crate) struct LaunchedMpv {
 pub struct PlaybackManager {
     inner: Arc<Mutex<ManagerState>>,
     startup: Arc<std::sync::Mutex<StartupState>>,
-    http: reqwest::Client,
 }
 
 impl Default for PlaybackManager {
@@ -74,19 +71,10 @@ impl Default for PlaybackManager {
 
 impl PlaybackManager {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .expect("building playback HTTP client");
         Self {
             inner: Arc::new(Mutex::new(ManagerState::default())),
             startup: Arc::new(std::sync::Mutex::new(StartupState::default())),
-            http,
         }
-    }
-
-    pub fn global() -> &'static Self {
-        GLOBAL_MANAGER.get_or_init(Self::new)
     }
 
     /// Spawn mpv for a single item, replacing any active playback.
@@ -259,7 +247,6 @@ impl PlaybackManager {
             api: api.clone(),
             session,
             generation,
-            http: self.http.clone(),
             entries,
             initial_index: active_index,
             rx,
@@ -276,22 +263,6 @@ impl PlaybackManager {
         });
         Ok(())
     }
-}
-
-/// Spawn mpv for the given stream and start watching it for playback reporting.
-pub async fn play(api: &Api, decision: StreamDecision, opts: PlayOptions) -> Result<()> {
-    PlaybackManager::global().play(api, decision, opts).await
-}
-
-/// Spawn mpv for an ordered playlist starting at `start_index`.
-pub async fn play_playlist(
-    api: &Api,
-    entries: Vec<PlaylistEntry>,
-    start_index: usize,
-) -> Result<()> {
-    PlaybackManager::global()
-        .play_playlist(api, entries, start_index)
-        .await
 }
 
 async fn launch_mpv(
@@ -459,7 +430,6 @@ mod tests {
             },
             options: PlayOptions {
                 item_id: item_id.into(),
-                item_name: item_id.into(),
                 media_source_id: format!("src-{item_id}"),
                 title: item_id.into(),
                 aid: None,
@@ -467,14 +437,8 @@ mod tests {
                 subtitle_off: false,
                 external_subtitles: Vec::new(),
                 resume_ticks: None,
-                run_time_ticks: None,
-                is_tv: false,
-                series_name: None,
-                season_name: None,
-                container: None,
                 play_method: PLAY_DIRECT_STREAM.into(),
                 play_session_id: Some(format!("session-{item_id}")),
-                device_id: "device".into(),
                 trickplay: None,
             },
         }

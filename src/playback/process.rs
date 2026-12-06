@@ -271,7 +271,6 @@ mod tests {
     fn options() -> PlayOptions {
         PlayOptions {
             item_id: "item".into(),
-            item_name: "Item".into(),
             media_source_id: "source".into(),
             title: "Item".into(),
             aid: None,
@@ -279,14 +278,8 @@ mod tests {
             subtitle_off: false,
             external_subtitles: Vec::new(),
             resume_ticks: None,
-            run_time_ticks: None,
-            is_tv: false,
-            series_name: None,
-            season_name: None,
-            container: None,
             play_method: PLAY_DIRECT_STREAM.into(),
             play_session_id: Some("play-session".into()),
-            device_id: "device".into(),
             trickplay: None,
         }
     }

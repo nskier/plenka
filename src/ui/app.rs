@@ -11,7 +11,8 @@ use adw::prelude::*;
 use async_channel::bounded;
 
 use crate::api::{Api, ApiEvent, Client, Session};
-use crate::config::{enforce_cache_limit, SavedAccount, SavedServer, StoredConfig};
+use crate::config::{SavedAccount, SavedServer, StoredConfig};
+use crate::playback::PlaybackManager;
 use crate::ui::detail::DetailView;
 use crate::ui::home;
 use crate::ui::home::HomeView;
@@ -21,7 +22,7 @@ use crate::ui::preferences;
 use crate::ui::search::SearchView;
 use crate::ui::season::SeasonView;
 use crate::ui::series::SeriesView;
-use crate::ui::{runtime, spawn_blocking, Navigate, Play};
+use crate::ui::{runtime, Navigate, Play};
 
 type AppRef = Rc<RefCell<App>>;
 type AppWeak = Weak<RefCell<App>>;
@@ -98,6 +99,7 @@ struct NavigationShell {
 
 struct App {
     api: Api,
+    playback: PlaybackManager,
     config: StoredConfig,
     toast: adw::ToastOverlay,
     stack: gtk::Stack,
@@ -126,8 +128,7 @@ pub fn register_views(app: &adw::Application) {
 
 fn build_views(app: &adw::Application) -> AppRef {
     let config = StoredConfig::load();
-    let initial_cache_limit = config.cache_size_mb;
-    spawn_blocking(move || enforce_cache_limit(initial_cache_limit));
+    crate::ui::cache::schedule_cache_eviction(config.cache_size_mb);
     apply_theme(&config.theme);
 
     let (api, events) = init_api(&config);
@@ -171,9 +172,13 @@ fn build_views(app: &adw::Application) -> AppRef {
         search_page,
     );
 
+    let playback = app_ref.borrow().playback.clone();
     // Keep the controller alive with the window without creating an Rc cycle.
     let window_keep = Rc::new(RefCell::new(Some(app_ref.clone())));
     window.connect_destroy(move |_| {
+        runtime().block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(5), playback.stop()).await;
+        });
         window_keep.borrow_mut().take();
     });
 
@@ -382,6 +387,7 @@ fn create_app(
 
     Rc::new(RefCell::new(App {
         api,
+        playback: PlaybackManager::new(),
         config,
         toast,
         stack,
@@ -532,7 +538,6 @@ fn spawn_event_loop(
                     app.refresh_content(false);
                 }
                 ApiEvent::WebSocketConnected => {}
-                _ => {}
             }
         }
     });
@@ -685,6 +690,7 @@ impl App {
     }
 
     fn install_authenticated_session(&mut self, session: Session, username: String) {
+        self.stop_playback();
         self.reset_authenticated_views();
         self.config.server_url = Some(session.base_url.clone());
         self.config.server_name = session.server_name.clone();
@@ -768,18 +774,11 @@ impl App {
     }
 
     fn ordered_libraries(&self) -> Vec<crate::api::models::BaseItemDto> {
-        let mut remaining = self.libraries.clone();
-        let mut ordered = Vec::with_capacity(remaining.len());
-        for id in &self.config.library_order {
-            if let Some(index) = remaining
-                .iter()
-                .position(|library| library.id.as_deref() == Some(id))
-            {
-                ordered.push(remaining.remove(index));
-            }
-        }
-        ordered.extend(remaining);
-        ordered
+        crate::ui::order_by_saved(
+            self.libraries.clone(),
+            &self.config.library_order,
+            |library, id| library.id.as_deref() == Some(id),
+        )
     }
 
     fn apply_library_preferences(&mut self) {
@@ -831,6 +830,7 @@ impl App {
 
     fn set_cache_size(&mut self, size_mb: u32, self_weak: &AppWeak) {
         self.config.cache_size_mb = size_mb;
+        crate::ui::cache::schedule_cache_eviction(size_mb);
         if let Some(source) = self.cache_debounce.take() {
             source.remove();
         }
@@ -844,9 +844,8 @@ impl App {
                 app.cache_debounce = None;
                 app.config.clone()
             };
-            spawn_blocking(move || {
+            runtime().spawn_blocking(move || {
                 let _ = config.save();
-                enforce_cache_limit(config.cache_size_mb);
             });
         });
         self.cache_debounce = Some(source);
@@ -976,7 +975,7 @@ impl App {
                 });
             }
             _ => {
-                let view = DetailView::new(self.api.clone());
+                let view = DetailView::new(self.api.clone(), self.playback.clone());
                 view.set_open_item(self.navigate());
                 view.set_play_item(self.play());
                 view.set_play_whole_series(self.config.play_whole_series);
@@ -1006,9 +1005,17 @@ impl App {
         }
     }
 
+    fn stop_playback(&self) {
+        let playback = self.playback.clone();
+        runtime().spawn(async move {
+            playback.stop().await;
+        });
+    }
+
     fn logout(&mut self) {
+        self.stop_playback();
         let config_for_clear = self.config.clone();
-        spawn_blocking(move || {
+        runtime().spawn_blocking(move || {
             config_for_clear.clear_token(false);
         });
         self.config.username = None;
@@ -1018,6 +1025,7 @@ impl App {
     }
 
     fn disconnect_session(&mut self) {
+        self.stop_playback();
         let mut session = self.api.snapshot();
         session.token = None;
         session.user_id = None;
@@ -1323,15 +1331,17 @@ fn build_preferences_dialog(
 
     let dialog = adw::PreferencesDialog::new();
     dialog.set_title("Preferences");
-    dialog.add(&preferences::general_page(
+    dialog.add(&preferences::general_page_with(
         config.cache_size_mb,
         &config.theme,
         config.use_episode_images,
         config.play_whole_series,
-        cache_changed,
-        theme_changed,
-        episode_images_changed,
-        playlist_scope_changed,
+        preferences::GeneralPreferencesCallbacks {
+            cache_changed,
+            theme_changed,
+            episode_images_changed,
+            playlist_scope_changed,
+        },
     ));
     dialog.add(&preferences::reorder_page(
         "Libraries",
@@ -1360,14 +1370,7 @@ fn ordered_preference_entries(
     for entry in &mut remaining {
         entry.visible = !hidden.iter().any(|id| id == &entry.id);
     }
-    let mut ordered = Vec::with_capacity(remaining.len());
-    for id in order {
-        if let Some(index) = remaining.iter().position(|entry| &entry.id == id) {
-            ordered.push(remaining.remove(index));
-        }
-    }
-    ordered.extend(remaining);
-    ordered
+    crate::ui::order_by_saved(remaining, order, |entry, id| entry.id == id)
 }
 
 /// Wire callbacks that need the fully-constructed `App`.

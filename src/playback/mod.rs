@@ -5,7 +5,7 @@ pub mod process;
 pub mod report;
 pub mod trickplay;
 
-pub use manager::{play, play_playlist, PlaybackManager};
+pub use manager::PlaybackManager;
 pub use negotiate::{
     audio_selection, best_media_source, item_display_title, negotiate, prepare_episode_playlist,
     prepare_item_playback, prepare_playlist_entry, resolve_external_subtitles, select_trickplay,

@@ -24,31 +24,6 @@ pub struct GeneralPreferencesCallbacks {
     pub playlist_scope_changed: Rc<dyn Fn(bool)>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn general_page(
-    size_mb: u32,
-    theme: &str,
-    use_episode_images: bool,
-    play_whole_series: bool,
-    cache_changed: Rc<dyn Fn(u32)>,
-    theme_changed: Rc<dyn Fn(String)>,
-    episode_images_changed: Rc<dyn Fn(bool)>,
-    playlist_scope_changed: Rc<dyn Fn(bool)>,
-) -> adw::PreferencesPage {
-    general_page_with(
-        size_mb,
-        theme,
-        use_episode_images,
-        play_whole_series,
-        GeneralPreferencesCallbacks {
-            cache_changed,
-            theme_changed,
-            episode_images_changed,
-            playlist_scope_changed,
-        },
-    )
-}
-
 pub fn general_page_with(
     size_mb: u32,
     theme: &str,

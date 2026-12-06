@@ -29,16 +29,9 @@ pub struct StreamDecision {
 }
 
 /// Per-entry options passed to mpv and Jellyfin session reporting.
-///
-/// Fields marked `#[allow(dead_code)]` (`item_name`, `run_time_ticks`, `is_tv`,
-/// `series_name`, `season_name`, `container`, `device_id`) are retained for
-/// wave-1 compatibility with `src/ui/detail.rs` and can be removed once the UI
-/// switches to [`prepare_item_playback`].
 #[derive(Clone, Debug)]
 pub struct PlayOptions {
     pub item_id: String,
-    #[allow(dead_code)]
-    pub item_name: String,
     pub media_source_id: String,
     pub title: String,
     pub aid: Option<i64>,
@@ -46,20 +39,8 @@ pub struct PlayOptions {
     pub subtitle_off: bool,
     pub external_subtitles: Vec<ExternalSubtitle>,
     pub resume_ticks: Option<i64>,
-    #[allow(dead_code)]
-    pub run_time_ticks: Option<i64>,
-    #[allow(dead_code)]
-    pub is_tv: bool,
-    #[allow(dead_code)]
-    pub series_name: Option<String>,
-    #[allow(dead_code)]
-    pub season_name: Option<String>,
-    #[allow(dead_code)]
-    pub container: Option<String>,
     pub play_method: String,
     pub play_session_id: Option<String>,
-    #[allow(dead_code)]
-    pub device_id: String,
     pub trickplay: Option<TrickplayInfo>,
 }
 
@@ -253,6 +234,7 @@ pub fn resolve_external_subtitles(
     selected_index: Option<i64>,
     fallback: Option<&str>,
 ) -> Result<Vec<ExternalSubtitle>> {
+    let session = api.snapshot();
     let mut subtitles = source
         .media_streams
         .as_deref()
@@ -266,7 +248,7 @@ pub fn resolve_external_subtitles(
         .filter_map(|stream| {
             stream.delivery_url.as_ref().map(|url| {
                 Ok(ExternalSubtitle {
-                    url: api.sanitize_server_url(url)?,
+                    url: Api::sanitize_server_url_for(&session, url)?,
                     title: stream.display_label(),
                     selected: stream.index == selected_index,
                 })
@@ -276,7 +258,7 @@ pub fn resolve_external_subtitles(
     if !subtitles.iter().any(|subtitle| subtitle.selected) {
         if let Some(url) = fallback {
             subtitles.push(ExternalSubtitle {
-                url: api.sanitize_server_url(url)?,
+                url: Api::sanitize_server_url_for(&session, url)?,
                 title: "Subtitle".to_string(),
                 selected: true,
             });
@@ -318,7 +300,6 @@ pub async fn prepare_playlist_entry(
     tracks: &TrackPreferences,
     resume_ticks: Option<i64>,
     use_negotiated_resume: bool,
-    device_id: &str,
 ) -> Result<PlaylistEntry> {
     let decision = negotiate(api, &item, tracks.aid, tracks.sid, tracks.subtitle_off).await?;
     let external_subtitles = resolve_external_subtitles(
@@ -334,7 +315,6 @@ pub async fn prepare_playlist_entry(
     };
     let options = PlayOptions {
         item_id: item.id.clone().unwrap_or_default(),
-        item_name: item.name.clone().unwrap_or_default(),
         media_source_id: decision.media_source.id.clone().unwrap_or_default(),
         title: item_display_title(&item),
         aid: tracks.aid,
@@ -342,14 +322,8 @@ pub async fn prepare_playlist_entry(
         subtitle_off: tracks.subtitle_off,
         external_subtitles,
         resume_ticks: effective_resume_ticks,
-        run_time_ticks: item.run_time_ticks,
-        is_tv: item.item_type() == "Episode",
-        series_name: item.series_name.clone(),
-        season_name: item.season_name.clone(),
-        container: item.container.clone(),
         play_method: decision.play_method.clone(),
         play_session_id: decision.play_session_id.clone(),
-        device_id: device_id.to_string(),
         trickplay: select_trickplay(&item, decision.media_source.id.as_deref()),
     };
     Ok(PlaylistEntry { decision, options })
@@ -376,14 +350,12 @@ pub async fn prepare_item_playback(
         return prepare_episode_playlist(api, item, &request).await;
     }
 
-    let device_id = api.snapshot().device_id;
     let entry = prepare_playlist_entry(
         api,
         item,
         &request.tracks,
         request.resume.then_some(request.resume_ticks).flatten(),
         request.resume,
-        &device_id,
     )
     .await?;
     Ok(PreparedPlayback {
@@ -437,10 +409,8 @@ pub async fn prepare_episode_playlist(
         .iter()
         .position(|episode| episode.id.as_deref() == Some(&current_id))
         .context("selected episode is missing from season")?;
-    let device_id = api.snapshot().device_id;
     let entries = stream::iter(episodes.into_iter().enumerate())
         .map(|(index, episode)| {
-            let device_id = device_id.clone();
             let is_start = index == start_index;
             let tracks = TrackPreferences {
                 aid: request.tracks.aid,
@@ -460,7 +430,6 @@ pub async fn prepare_episode_playlist(
                     &tracks,
                     resume_ticks,
                     is_start && request.resume,
-                    &device_id,
                 )
                 .await
             }
@@ -886,5 +855,124 @@ mod tests {
         assert_eq!(prepared.entries[1].options.resume_ticks, Some(77_000_000));
         assert_eq!(prepared.entries[1].options.title, "Show  ·  E02  ·  Two");
         server.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod url_contract_tests {
+    use super::resolve_external_subtitles;
+    use crate::api::models::{MediaSourceInfo, MediaStream};
+    use crate::api::{Api, Client};
+
+    fn resolve(base: &str, path: &str) -> anyhow::Result<String> {
+        let (api, _) = Api::new(Client::new(base, "test-device".into()));
+        api.sanitize_server_url(path)
+    }
+
+    #[test]
+    fn accepts_same_origin_and_preserves_query() {
+        let url = "https://media.test/subtitles/1.vtt?format=vtt";
+        assert_eq!(resolve("https://media.test", url).unwrap(), url);
+    }
+
+    #[test]
+    fn resolves_relative_subtitle_under_server_prefix() {
+        assert_eq!(
+            resolve("https://media.test/jellyfin", "Videos/1/sub.vtt").unwrap(),
+            "https://media.test/jellyfin/Videos/1/sub.vtt"
+        );
+    }
+
+    #[test]
+    fn uses_the_negotiated_external_subtitle_delivery_url() {
+        let source = MediaSourceInfo {
+            media_streams: Some(vec![
+                MediaStream {
+                    stream_type: "Subtitle".into(),
+                    index: Some(7),
+                    is_external: Some(true),
+                    delivery_method: Some("External".into()),
+                    delivery_url: Some("/Videos/item/Subtitles/7/Stream.vtt".into()),
+                    ..Default::default()
+                },
+                MediaStream {
+                    stream_type: "Subtitle".into(),
+                    index: Some(8),
+                    is_external: Some(true),
+                    delivery_method: Some("External".into()),
+                    delivery_url: Some("/Videos/item/Subtitles/8/Stream.vtt".into()),
+                    display_title: Some("French SDH".into()),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+
+        let (api, _) = Api::new(Client::new("https://media.test", "test-device".into()));
+        let subtitles = resolve_external_subtitles(&api, &source, Some(7), None).unwrap();
+        assert_eq!(subtitles.len(), 2);
+        assert_eq!(subtitles[0].title, "Track");
+        assert!(subtitles[0].selected);
+        assert_eq!(
+            subtitles[0].url,
+            "https://media.test/Videos/item/Subtitles/7/Stream.vtt"
+        );
+        assert_eq!(subtitles[1].title, "French SDH");
+        assert!(!subtitles[1].selected);
+    }
+
+    #[test]
+    fn accepts_explicit_default_https_port() {
+        assert!(resolve("https://media.test", "https://media.test:443/sub.vtt").is_ok());
+    }
+
+    #[test]
+    fn rejects_lookalike_hostname() {
+        assert!(resolve(
+            "https://media.test",
+            "https://media.test.attacker.test/sub.vtt"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn rejects_different_port() {
+        assert!(resolve("https://media.test", "https://media.test:8443/sub.vtt").is_err());
+    }
+
+    #[test]
+    fn rejects_userinfo_origin_confusion() {
+        assert!(resolve(
+            "https://media.test",
+            "https://media.test@attacker.test/sub.vtt"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn rejects_cross_origin_scheme_relative_url() {
+        assert!(resolve("https://media.test", "//attacker.test/sub.vtt").is_err());
+    }
+
+    #[test]
+    fn rejects_https_downgrade() {
+        assert!(resolve("https://media.test", "http://media.test/sub.vtt").is_err());
+    }
+
+    #[test]
+    fn never_forwards_token_query_parameters() {
+        for key in ["api_key", "ApiKey", "AccessToken"] {
+            let result = resolve(
+                "https://media.test",
+                &format!("https://media.test/sub.vtt?{key}=fixture-secret&format=vtt"),
+            );
+            match result {
+                Ok(url) => {
+                    assert!(!url.contains("fixture-secret"));
+                    assert!(url.contains("format=vtt"));
+                }
+                Err(error) => assert!(!format!("{error:#}").contains("fixture-secret")),
+            }
+        }
     }
 }

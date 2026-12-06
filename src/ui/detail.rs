@@ -1,23 +1,21 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
-use std::sync::OnceLock;
 
 use adw::glib;
 use adw::gtk;
 use adw::gtk::prelude::*;
-use anyhow::Context;
 use async_channel::bounded;
-use futures::{stream, StreamExt, TryStreamExt};
 
-use crate::api::models::{BaseItemDto, MediaSourceInfo, MediaStream, TrickplayInfo};
-use crate::api::{Api, Session};
-use crate::config::{cache_dir, cache_key, enforce_cache_limit, StoredConfig};
-use crate::playback;
+use crate::api::models::{BaseItemDto, MediaSourceInfo, MediaStream};
+use crate::api::Api;
+use crate::playback::{self, PlaybackManager, PlaybackRequest, TrackPreferences};
 use crate::ui::async_image::AsyncImage;
+use crate::ui::cache::{self, CacheScope};
 use crate::ui::media::WatchedIndicator;
 use crate::ui::media_page::{ArtworkFrame, MediaPage, PageLayout};
-use crate::ui::{runtime, set_play_button_content, spawn_blocking, Navigate, Play};
+use crate::ui::style;
+use crate::ui::{runtime, set_play_button_content, Navigate, Play};
 
 type ErrorCallback = Rc<dyn Fn(String)>;
 type ErrorSink = Rc<RefCell<Option<ErrorCallback>>>;
@@ -95,148 +93,6 @@ impl DetailPoster {
     }
 }
 
-#[cfg(test)]
-mod artwork_layout_tests {
-    use super::*;
-
-    fn allocate_artwork(poster: &gtk::Stack) {
-        // Resolve the selected artwork layout without needing a Broadway browser
-        // to drive another paint/layout frame.
-        let child = poster.visible_child().unwrap();
-        let width = child.measure(gtk::Orientation::Horizontal, -1).1;
-        let height = child.measure(gtk::Orientation::Vertical, width).1;
-        poster.allocate(width, height, -1, None);
-    }
-
-    fn settle() {
-        let context = glib::MainContext::default();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
-        while std::time::Instant::now() < deadline {
-            while context.pending() {
-                context.iteration(false);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    }
-
-    #[test]
-    #[ignore = "requires a GTK display"]
-    fn movie_posters_stay_portrait_and_episode_thumbnails_stay_landscape() {
-        adw::init().unwrap();
-        let (api, _) = Api::new(crate::api::Client::new("http://127.0.0.1:1", "test".into()));
-        let view = DetailView::new(api.clone());
-        let movie = BaseItemDto {
-            name: Some("Movie".into()),
-            type_field: Some("Movie".into()),
-            primary_image_aspect_ratio: Some(2.0 / 3.0),
-            ..Default::default()
-        };
-        view.inner
-            .borrow_mut()
-            .populate(&api, &movie, &view.play_state);
-        let poster = view.inner.borrow().poster_layout.frame.clone();
-        let artwork = glib::Bytes::from_owned(vec![255u8; 600 * 900 * 4]);
-        let texture = gtk::gdk::MemoryTexture::new(
-            600,
-            900,
-            gtk::gdk::MemoryFormat::R8g8b8a8,
-            &artwork,
-            600 * 4,
-        );
-        view.inner
-            .borrow()
-            .poster
-            .picture
-            .set_paintable(Some(&texture));
-        let window = gtk::Window::builder()
-            .default_width(1300)
-            .default_height(800)
-            .child(&view.widget)
-            .build();
-        window.present();
-        settle();
-        window.allocate(1300, 800, -1, None);
-        view.widget.allocate(1300, 800, -1, None);
-        settle();
-        view.widget.allocate(1300, 800, -1, None);
-        allocate_artwork(&poster);
-        assert!(
-            poster.height() > poster.width(),
-            "movie artwork became landscape: {}x{}",
-            poster.width(),
-            poster.height()
-        );
-        assert!((poster.width() as f64 / poster.height() as f64 - 2.0 / 3.0).abs() < 0.01);
-        assert!(
-            poster.parent().unwrap().height() >= poster.height(),
-            "the foreground header must allocate space for the poster"
-        );
-        let wide_width = poster.width();
-        let was_wide = poster.visible_child_name().as_deref() == Some("wide");
-        window.set_child(gtk::Widget::NONE);
-        let narrow = adw::Clamp::new();
-        narrow.set_maximum_size(700);
-        narrow.set_tightening_threshold(700);
-        narrow.set_child(Some(&view.widget));
-        window.set_child(Some(&narrow));
-        narrow.allocate(window.width(), window.height(), -1, None);
-        settle();
-        narrow.allocate(window.width(), window.height(), -1, None);
-        settle();
-        allocate_artwork(&poster);
-        assert!(
-            if was_wide {
-                poster.width() < wide_width
-            } else {
-                poster.width() <= wide_width
-            },
-            "poster did not respond to the narrow layout: actual={}x{}, requested={}x{}, viewport={}, narrow={}",
-            poster.width(),
-            poster.height(),
-            poster.width_request(),
-            poster.height_request(),
-            view.widget.width(),
-            poster.visible_child_name().as_deref() == Some("narrow")
-        );
-        assert!(
-            poster.height() > poster.width(),
-            "narrow movie artwork became landscape"
-        );
-        assert!((poster.width() as f64 / poster.height() as f64 - 2.0 / 3.0).abs() < 0.01);
-        assert!(
-            poster.parent().unwrap().height() >= poster.height(),
-            "the narrow foreground header must allocate space for the poster"
-        );
-        let episode = BaseItemDto {
-            name: Some("Episode".into()),
-            type_field: Some("Episode".into()),
-            ..Default::default()
-        };
-        view.inner
-            .borrow_mut()
-            .populate(&api, &episode, &view.play_state);
-        narrow.allocate(window.width(), window.height(), -1, None);
-        settle();
-        allocate_artwork(&poster);
-        assert!(
-            poster.width() > poster.height(),
-            "episode artwork became portrait"
-        );
-        assert!((poster.width() as f64 / poster.height() as f64 - 16.0 / 9.0).abs() < 0.01);
-        view.inner
-            .borrow_mut()
-            .populate(&api, &movie, &view.play_state);
-        narrow.allocate(window.width(), window.height(), -1, None);
-        settle();
-        allocate_artwork(&poster);
-        assert!(
-            poster.height() > poster.width(),
-            "switching back to a movie retained the episode aspect ratio"
-        );
-        window.close();
-    }
-}
-
 struct DetailInner {
     page: MediaPage,
     poster: AsyncImage,
@@ -269,9 +125,9 @@ impl DetailInner {
         let heading = if item.item_type() == "Episode" {
             item.series_name
                 .clone()
-                .unwrap_or_else(|| item_display_title(item))
+                .unwrap_or_else(|| playback::item_display_title(item))
         } else {
-            item_display_title(item)
+            playback::item_display_title(item)
         };
         if self.title_label.label().as_deref() != Some(heading.as_str()) {
             self.title_label.set_label(&heading);
@@ -641,6 +497,7 @@ fn load_visible_trickplay_tiles(
 pub struct DetailView {
     pub widget: gtk::Box,
     api: Api,
+    playback: PlaybackManager,
     page: MediaPage,
     inner: Rc<RefCell<DetailInner>>,
     play_state: Rc<RefCell<PlayState>>,
@@ -678,8 +535,8 @@ struct BodyWidgets {
 }
 
 impl DetailView {
-    pub fn new(api: Api) -> Self {
-        ensure_detail_css();
+    pub fn new(api: Api, playback: PlaybackManager) -> Self {
+        style::ensure_registered();
         let header_widgets = build_detail_header();
         let body_widgets = build_detail_body();
         let page = MediaPage::new(
@@ -742,6 +599,7 @@ impl DetailView {
 
         wire_detail_actions(
             &api,
+            &playback,
             &inner,
             &play_state,
             &on_error,
@@ -752,6 +610,7 @@ impl DetailView {
         DetailView {
             widget: outer,
             api,
+            playback,
             page,
             inner,
             play_state,
@@ -841,6 +700,7 @@ impl DetailView {
         let open_item = self.open_item.borrow().clone();
         let play_item = self.play_item.borrow().clone();
         let play_whole_series = self.play_whole_series.clone();
+        let playback = self.playback.clone();
         let item_id = item_id.to_string();
         let (tx, rx) = bounded(1);
         runtime().spawn(async move {
@@ -859,9 +719,14 @@ impl DetailView {
             };
             match result {
                 Ok(Ok(item)) => {
-                    let save_session = api.snapshot();
-                    let item_to_save = item.clone();
-                    spawn_blocking(move || save_detail_cache(&save_session, &item_to_save));
+                    if let Some(scope) = CacheScope::from_session(&api.snapshot()) {
+                        if let Some(id) = item.id.clone().filter(|id| !id.is_empty()) {
+                            let item_to_save = item.clone();
+                            runtime().spawn(async move {
+                                cache::write_json(&scope, "details", &[&id], item_to_save).await;
+                            });
+                        }
+                    }
 
                     let should_autoplay = {
                         let mut b = inner_rc.borrow_mut();
@@ -892,6 +757,7 @@ impl DetailView {
                     if should_autoplay {
                         trigger_play(
                             api,
+                            playback,
                             inner_weak,
                             play_state,
                             on_error,
@@ -920,11 +786,15 @@ fn spawn_detail_cache_load(
     load: &crate::ui::media_page::PageLoad,
     network_done: &Rc<Cell<bool>>,
 ) {
-    let session = api.snapshot();
+    let Some(scope) = CacheScope::from_session(&api.snapshot()) else {
+        return;
+    };
     let cache_item_id = item_id.to_string();
     let (tx, rx) = bounded(1);
-    spawn_blocking(move || {
-        let _ = tx.send_blocking(load_detail_cache(&session, &cache_item_id));
+    runtime().spawn(async move {
+        let cached: Option<BaseItemDto> =
+            cache::read_json(&scope, "details", &[&cache_item_id]).await;
+        let _ = tx.send(cached).await;
     });
 
     let api = api.clone();
@@ -1147,6 +1017,7 @@ fn primary_pill_button(label: &str) -> gtk::Button {
 
 fn wire_detail_actions(
     api: &Api,
+    playback: &PlaybackManager,
     inner: &Rc<RefCell<DetailInner>>,
     play_state: &Rc<RefCell<PlayState>>,
     on_error: &ErrorSink,
@@ -1183,6 +1054,7 @@ fn wire_detail_actions(
 
     for (button, resume) in [(play_button, false), (resume_button, true)] {
         let api = api.clone();
+        let playback = playback.clone();
         let inner_weak = Rc::downgrade(inner);
         let ps = play_state.clone();
         let err = on_error.clone();
@@ -1190,6 +1062,7 @@ fn wire_detail_actions(
         button.connect_clicked(move |_| {
             trigger_play(
                 api.clone(),
+                playback.clone(),
                 inner_weak.clone(),
                 ps.clone(),
                 err.clone(),
@@ -1277,6 +1150,7 @@ fn notify_error(on_error: &ErrorSink, msg: String) {
 
 fn trigger_play(
     api: Api,
+    playback: PlaybackManager,
     inner_weak: InnerWeak,
     play_state: Rc<RefCell<PlayState>>,
     on_error: ErrorSink,
@@ -1297,42 +1171,47 @@ fn trigger_play(
     }
     drop(inner_rc);
 
-    let (item_id, resume_ticks, aid, sid, subtitle_off, external_sub, item) = {
+    let request = {
         let state = play_state.borrow();
-        (
-            state.item_id.clone(),
-            if resume { state.resume_ticks } else { None },
-            state.aid,
-            state.sid,
-            state.subtitle_off,
-            state.external_sub.clone(),
-            state.item.clone(),
-        )
+        PlaybackRequest {
+            item_id: state.item_id.clone(),
+            item: state.item.clone(),
+            tracks: TrackPreferences {
+                aid: state.aid,
+                sid: state.sid,
+                subtitle_off: state.subtitle_off,
+                external_subtitle_url: state.external_sub.clone(),
+            },
+            resume_ticks: if resume { state.resume_ticks } else { None },
+            resume,
+            play_whole_series,
+        }
     };
 
     let generation = api.generation();
-    let device_id = api.snapshot().device_id.clone();
-
     let api_task = api.clone();
     let (tx, rx) = bounded(1);
     runtime().spawn(async move {
-        let result = run_playback_task(
-            &api_task,
-            generation,
-            item_id,
-            item,
-            PlaylistEntryRequest {
-                aid,
-                sid,
-                subtitle_off,
-                resume_ticks,
-                use_negotiated_resume: resume,
-                external_sub,
-                device_id,
-            },
-            resume,
-            play_whole_series,
-        )
+        let result = async {
+            if api_task.generation() != generation {
+                return Ok(());
+            }
+            let prepared = playback::prepare_item_playback(&api_task, request).await?;
+            if api_task.generation() != generation {
+                return Ok(());
+            }
+            if prepared.entries.len() == 1 && prepared.start_index == 0 {
+                let entry = prepared.entries.into_iter().next().expect("one entry");
+                playback
+                    .play(&api_task, entry.decision, entry.options)
+                    .await?;
+            } else {
+                playback
+                    .play_playlist(&api_task, prepared.entries, prepared.start_index)
+                    .await?;
+            }
+            Ok(())
+        }
         .await;
         let _ = tx.send(result).await;
     });
@@ -1357,239 +1236,6 @@ fn trigger_play(
     });
 }
 
-async fn run_playback_task(
-    api: &Api,
-    generation: u64,
-    item_id: String,
-    item: Option<BaseItemDto>,
-    req: PlaylistEntryRequest,
-    resume: bool,
-    play_whole_series: bool,
-) -> anyhow::Result<()> {
-    if api.generation() != generation {
-        return Ok(());
-    }
-    let mut item = match item {
-        Some(i) => i,
-        None => api.item(&item_id, crate::api::FIELD_DETAIL).await?,
-    };
-    if item.trickplay.is_none() {
-        if api.generation() != generation {
-            return Ok(());
-        }
-        item.trickplay = api
-            .item(&item_id, "Trickplay")
-            .await
-            .ok()
-            .and_then(|item| item.trickplay);
-    }
-    if item.item_type() == "Episode" {
-        let series_id = item
-            .series_id
-            .as_deref()
-            .context("episode has no series ID")?;
-        let season_id = item.season_id.as_deref();
-        let current_id = item.id.as_deref().context("episode has no ID")?.to_string();
-        if api.generation() != generation {
-            return Ok(());
-        }
-        let mut episodes = if play_whole_series {
-            api.episodes_for_playback(series_id, None).await?
-        } else {
-            let season_id = season_id.context("episode has no season ID")?;
-            api.episodes_for_playback(series_id, Some(season_id))
-                .await?
-        };
-        episodes.sort_by_key(|episode| {
-            if play_whole_series {
-                (
-                    episode.parent_index_number.unwrap_or(i64::MAX),
-                    episode.index_number.unwrap_or(i64::MAX),
-                )
-            } else {
-                (0, episode.index_number.unwrap_or(i64::MAX))
-            }
-        });
-        if let Some(current) = episodes
-            .iter_mut()
-            .find(|episode| episode.id.as_deref() == Some(&current_id))
-        {
-            *current = item;
-        } else {
-            episodes.push(item);
-            episodes.sort_by_key(|episode| {
-                if play_whole_series {
-                    (
-                        episode.parent_index_number.unwrap_or(i64::MAX),
-                        episode.index_number.unwrap_or(i64::MAX),
-                    )
-                } else {
-                    (0, episode.index_number.unwrap_or(i64::MAX))
-                }
-            });
-        }
-        let start_index = episodes
-            .iter()
-            .position(|episode| episode.id.as_deref() == Some(&current_id))
-            .context("selected episode is missing from season")?;
-        let entries = stream::iter(episodes.into_iter().enumerate())
-            .map(|(index, episode)| {
-                let api = api.clone();
-                let entry_req = PlaylistEntryRequest {
-                    aid: req.aid,
-                    sid: req.sid,
-                    subtitle_off: req.subtitle_off,
-                    resume_ticks: (index == start_index && resume)
-                        .then_some(req.resume_ticks)
-                        .flatten(),
-                    use_negotiated_resume: index == start_index && resume,
-                    external_sub: (index == start_index)
-                        .then_some(req.external_sub.clone())
-                        .flatten(),
-                    device_id: req.device_id.clone(),
-                };
-                async move { prepare_playlist_entry(&api, episode, entry_req).await }
-            })
-            .buffered(4)
-            .try_collect::<Vec<_>>()
-            .await?;
-        if api.generation() != generation {
-            return Ok(());
-        }
-        playback::play_playlist(api, entries, start_index).await?;
-    } else {
-        let entry = prepare_playlist_entry(api, item, req).await?;
-        if api.generation() != generation {
-            return Ok(());
-        }
-        playback::play(api, entry.decision, entry.options).await?;
-    }
-    Ok(())
-}
-
-struct PlaylistEntryRequest {
-    aid: Option<i64>,
-    sid: Option<i64>,
-    subtitle_off: bool,
-    resume_ticks: Option<i64>,
-    use_negotiated_resume: bool,
-    external_sub: Option<String>,
-    device_id: String,
-}
-
-async fn prepare_playlist_entry(
-    api: &Api,
-    item: BaseItemDto,
-    req: PlaylistEntryRequest,
-) -> anyhow::Result<playback::PlaylistEntry> {
-    let decision = playback::negotiate(api, &item, req.aid, req.sid, req.subtitle_off).await?;
-    let external_subtitles = external_subtitles(
-        api,
-        &decision.media_source,
-        req.sid,
-        req.external_sub.as_deref(),
-    )?;
-    let resume_ticks = if req.use_negotiated_resume {
-        req.resume_ticks.or(decision.resumable_ticks)
-    } else {
-        None
-    };
-    let options = build_play_options(&item, &decision, &req, resume_ticks, external_subtitles);
-    Ok(playback::PlaylistEntry { decision, options })
-}
-
-fn resolve_external_subtitle_url(api: &Api, url: &str) -> anyhow::Result<String> {
-    api.sanitize_server_url(url)
-}
-
-fn external_subtitles(
-    api: &Api,
-    source: &MediaSourceInfo,
-    selected_index: Option<i64>,
-    fallback: Option<&str>,
-) -> anyhow::Result<Vec<playback::ExternalSubtitle>> {
-    let mut subtitles = source
-        .media_streams
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .filter(|stream| {
-            stream.stream_type == "Subtitle"
-                && (stream.delivery_method.as_deref() == Some("External")
-                    || stream.is_external == Some(true))
-        })
-        .filter_map(|stream| {
-            stream.delivery_url.as_ref().map(|url| {
-                Ok(playback::ExternalSubtitle {
-                    url: resolve_external_subtitle_url(api, url)?,
-                    title: stream.display_label(),
-                    selected: stream.index == selected_index,
-                })
-            })
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    if !subtitles.iter().any(|subtitle| subtitle.selected) {
-        if let Some(url) = fallback {
-            subtitles.push(playback::ExternalSubtitle {
-                url: resolve_external_subtitle_url(api, url)?,
-                title: "Subtitle".to_string(),
-                selected: true,
-            });
-        }
-    }
-    Ok(subtitles)
-}
-
-fn build_play_options(
-    item: &BaseItemDto,
-    decision: &playback::StreamDecision,
-    req: &PlaylistEntryRequest,
-    resume_ticks: Option<i64>,
-    external_subtitles: Vec<playback::ExternalSubtitle>,
-) -> playback::PlayOptions {
-    let media_source_id = decision.media_source.id.clone().unwrap_or_default();
-    let trickplay = select_trickplay(item, decision.media_source.id.as_deref());
-    playback::PlayOptions {
-        item_id: item.id.clone().unwrap_or_default(),
-        item_name: item.name.clone().unwrap_or_default(),
-        media_source_id,
-        title: item_display_title(item),
-        aid: req.aid,
-        sid: req.sid,
-        subtitle_off: req.subtitle_off,
-        external_subtitles,
-        resume_ticks,
-        run_time_ticks: item.run_time_ticks,
-        is_tv: item.item_type() == "Episode",
-        series_name: item.series_name.clone(),
-        season_name: item.season_name.clone(),
-        container: item.container.clone(),
-        play_method: decision.play_method.clone(),
-        play_session_id: decision.play_session_id.clone(),
-        device_id: req.device_id.clone(),
-        trickplay,
-    }
-}
-
-fn select_trickplay(item: &BaseItemDto, media_source_id: Option<&str>) -> Option<TrickplayInfo> {
-    let by_width = item.trickplay.as_ref()?.get(media_source_id?)?;
-    let width = by_width
-        .keys()
-        .filter_map(|width| width.parse::<i64>().ok())
-        .min_by_key(|width| (width - 320).abs())?;
-    by_width
-        .get(&width.to_string())
-        .filter(|info| {
-            info.width.unwrap_or(0) > 0
-                && info.height.unwrap_or(0) > 0
-                && info.interval.unwrap_or(0) > 0
-                && info.tile_width.unwrap_or(0) > 0
-                && info.tile_height.unwrap_or(0) > 0
-                && (info.thumbnail_count.unwrap_or(0) > 0 || info.tile_count.unwrap_or(0) > 0)
-        })
-        .cloned()
-}
-
 fn section(text: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(text));
     label.set_xalign(0.0);
@@ -1599,106 +1245,17 @@ fn section(text: &str) -> gtk::Label {
     label
 }
 
-fn ensure_detail_css() {
-    static DONE: OnceLock<()> = OnceLock::new();
-    DONE.get_or_init(|| {
-        let provider = gtk::CssProvider::new();
-        provider.load_from_string(
-            ".current-episode-card { border-radius: 10px; outline: 2px solid @accent_bg_color; outline-offset: 2px; }",
-        );
-        if let Some(display) = gtk::gdk::Display::default() {
-            gtk::style_context_add_provider_for_display(
-                &display,
-                &provider,
-                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-            );
-        }
-    });
-}
-
-fn item_display_title(item: &BaseItemDto) -> String {
-    if item.item_type() == "Episode" {
-        let series = item.series_name.clone().unwrap_or_default();
-        let ep = crate::ui::card::episode_label(item);
-        let name = item.name.clone().unwrap_or_default();
-        if series.is_empty() {
-            format!("{ep}  ·  {name}")
-        } else {
-            format!("{series}  ·  {ep}  ·  {name}")
-        }
-    } else {
-        item.name.clone().unwrap_or_default()
-    }
-}
-
-#[derive(serde::Deserialize, serde::Serialize)]
-struct CachedDetail {
-    #[serde(default)]
-    server_url: String,
-    #[serde(default)]
-    user_id: String,
-    item: BaseItemDto,
-}
-
-fn detail_cache_path(session: &Session, item_id: &str) -> std::path::PathBuf {
-    cache_dir().join("details").join(format!(
-        "{}.json",
-        cache_key(&[
-            &session.base_url,
-            session.user_id.as_deref().unwrap_or_default(),
-            item_id,
-        ])
-    ))
-}
-
-fn load_detail_cache(session: &Session, item_id: &str) -> Option<BaseItemDto> {
-    let bytes = std::fs::read(detail_cache_path(session, item_id)).ok()?;
-    let cached: CachedDetail = serde_json::from_slice(&bytes).ok()?;
-    let expected_user = session.user_id.as_deref().unwrap_or_default();
-    (cached.server_url == session.base_url && cached.user_id == expected_user)
-        .then_some(cached.item)
-}
-
-fn save_detail_cache(session: &Session, item: &BaseItemDto) {
-    let Some(item_id) = item.id.as_deref().filter(|id| !id.is_empty()) else {
-        return;
-    };
-    let path = detail_cache_path(session, item_id);
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    if std::fs::create_dir_all(parent).is_ok() {
-        let wrapped = CachedDetail {
-            server_url: session.base_url.clone(),
-            user_id: session.user_id.clone().unwrap_or_default(),
-            item: item.clone(),
-        };
-        if let Ok(bytes) = serde_json::to_vec(&wrapped) {
-            let _ = std::fs::write(path, bytes);
-            enforce_cache_limit(StoredConfig::load().cache_size_mb);
-        }
-    }
-}
-
 pub async fn refresh_cached_details(api: &Api) {
     let (session, generation) = api.snapshot_with_generation();
-    let expected_user = session.user_id.clone().unwrap_or_default();
-    let base_url = session.base_url.clone();
-    let item_ids = tokio::task::spawn_blocking(move || {
-        let Ok(entries) = std::fs::read_dir(cache_dir().join("details")) else {
-            return Vec::new();
-        };
-        entries
-            .filter_map(Result::ok)
-            .filter_map(|entry| std::fs::read(entry.path()).ok())
-            .filter_map(|bytes| serde_json::from_slice::<CachedDetail>(&bytes).ok())
-            .filter(|cached| cached.server_url == base_url && cached.user_id == expected_user)
-            .filter_map(|cached| cached.item.id)
-            .filter(|id| !id.is_empty())
-            .collect::<Vec<_>>()
-    })
-    .await
-    .unwrap_or_default();
+    let Some(scope) = CacheScope::from_session(&session) else {
+        return;
+    };
+    let item_ids: Vec<String> = cache::list_json::<BaseItemDto>(&scope, "details")
+        .await
+        .into_iter()
+        .filter_map(|item| item.id)
+        .filter(|id| !id.is_empty())
+        .collect();
 
     for item_id in item_ids {
         if api.generation() != generation {
@@ -1708,127 +1265,149 @@ pub async fn refresh_cached_details(api: &Api) {
             if api.generation() != generation {
                 break;
             }
-            let session = session.clone();
-            let _ = tokio::task::spawn_blocking(move || save_detail_cache(&session, &item)).await;
+            cache::write_json(&scope, "details", &[&item_id], item).await;
         }
     }
 }
 
 #[cfg(test)]
-mod url_contract_tests {
-    use super::{external_subtitles, resolve_external_subtitle_url};
-    use crate::api::models::{MediaSourceInfo, MediaStream};
-    use crate::api::{Api, Client};
+mod artwork_layout_tests {
+    use super::*;
 
-    fn resolve(base: &str, path: &str) -> anyhow::Result<String> {
-        let (api, _) = Api::new(Client::new(base, "test-device".into()));
-        resolve_external_subtitle_url(&api, path)
+    fn allocate_artwork(poster: &gtk::Stack) {
+        // Resolve the selected artwork layout without needing a Broadway browser
+        // to drive another paint/layout frame.
+        let child = poster.visible_child().unwrap();
+        let width = child.measure(gtk::Orientation::Horizontal, -1).1;
+        let height = child.measure(gtk::Orientation::Vertical, width).1;
+        poster.allocate(width, height, -1, None);
+    }
+
+    fn settle() {
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        while std::time::Instant::now() < deadline {
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[test]
-    fn accepts_same_origin_and_preserves_query() {
-        let url = "https://media.test/subtitles/1.vtt?format=vtt";
-        assert_eq!(resolve("https://media.test", url).unwrap(), url);
-    }
-
-    #[test]
-    fn resolves_relative_subtitle_under_server_prefix() {
-        assert_eq!(
-            resolve("https://media.test/jellyfin", "Videos/1/sub.vtt").unwrap(),
-            "https://media.test/jellyfin/Videos/1/sub.vtt"
-        );
-    }
-
-    #[test]
-    fn uses_the_negotiated_external_subtitle_delivery_url() {
-        let source = MediaSourceInfo {
-            media_streams: Some(vec![
-                MediaStream {
-                    stream_type: "Subtitle".into(),
-                    index: Some(7),
-                    is_external: Some(true),
-                    delivery_method: Some("External".into()),
-                    delivery_url: Some("/Videos/item/Subtitles/7/Stream.vtt".into()),
-                    ..Default::default()
-                },
-                MediaStream {
-                    stream_type: "Subtitle".into(),
-                    index: Some(8),
-                    is_external: Some(true),
-                    delivery_method: Some("External".into()),
-                    delivery_url: Some("/Videos/item/Subtitles/8/Stream.vtt".into()),
-                    display_title: Some("French SDH".into()),
-                    ..Default::default()
-                },
-            ]),
+    #[ignore = "requires a GTK display"]
+    fn movie_posters_stay_portrait_and_episode_thumbnails_stay_landscape() {
+        adw::init().unwrap();
+        let (api, _) = Api::new(crate::api::Client::new("http://127.0.0.1:1", "test".into()));
+        let view = DetailView::new(api.clone(), PlaybackManager::new());
+        let movie = BaseItemDto {
+            name: Some("Movie".into()),
+            type_field: Some("Movie".into()),
+            primary_image_aspect_ratio: Some(2.0 / 3.0),
             ..Default::default()
         };
-
-        let (api, _) = Api::new(Client::new("https://media.test", "test-device".into()));
-        let subtitles = external_subtitles(&api, &source, Some(7), None).unwrap();
-        assert_eq!(subtitles.len(), 2);
-        assert_eq!(subtitles[0].title, "Track");
-        assert!(subtitles[0].selected);
-        assert_eq!(
-            subtitles[0].url,
-            "https://media.test/Videos/item/Subtitles/7/Stream.vtt"
+        view.inner
+            .borrow_mut()
+            .populate(&api, &movie, &view.play_state);
+        let poster = view.inner.borrow().poster_layout.frame.clone();
+        let artwork = glib::Bytes::from_owned(vec![255u8; 600 * 900 * 4]);
+        let texture = gtk::gdk::MemoryTexture::new(
+            600,
+            900,
+            gtk::gdk::MemoryFormat::R8g8b8a8,
+            &artwork,
+            600 * 4,
         );
-        assert_eq!(subtitles[1].title, "French SDH");
-        assert!(!subtitles[1].selected);
-    }
-
-    #[test]
-    fn accepts_explicit_default_https_port() {
-        assert!(resolve("https://media.test", "https://media.test:443/sub.vtt").is_ok());
-    }
-
-    #[test]
-    fn rejects_lookalike_hostname() {
-        assert!(resolve(
-            "https://media.test",
-            "https://media.test.attacker.test/sub.vtt"
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn rejects_different_port() {
-        assert!(resolve("https://media.test", "https://media.test:8443/sub.vtt").is_err());
-    }
-
-    #[test]
-    fn rejects_userinfo_origin_confusion() {
-        assert!(resolve(
-            "https://media.test",
-            "https://media.test@attacker.test/sub.vtt"
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn rejects_cross_origin_scheme_relative_url() {
-        assert!(resolve("https://media.test", "//attacker.test/sub.vtt").is_err());
-    }
-
-    #[test]
-    fn rejects_https_downgrade() {
-        assert!(resolve("https://media.test", "http://media.test/sub.vtt").is_err());
-    }
-
-    #[test]
-    fn never_forwards_token_query_parameters() {
-        for key in ["api_key", "ApiKey", "AccessToken"] {
-            let result = resolve(
-                "https://media.test",
-                &format!("https://media.test/sub.vtt?{key}=fixture-secret&format=vtt"),
-            );
-            match result {
-                Ok(url) => {
-                    assert!(!url.contains("fixture-secret"));
-                    assert!(url.contains("format=vtt"));
-                }
-                Err(error) => assert!(!format!("{error:#}").contains("fixture-secret")),
-            }
-        }
+        view.inner
+            .borrow()
+            .poster
+            .picture
+            .set_paintable(Some(&texture));
+        let window = gtk::Window::builder()
+            .default_width(1300)
+            .default_height(800)
+            .child(&view.widget)
+            .build();
+        window.present();
+        settle();
+        window.allocate(1300, 800, -1, None);
+        view.widget.allocate(1300, 800, -1, None);
+        settle();
+        view.widget.allocate(1300, 800, -1, None);
+        allocate_artwork(&poster);
+        assert!(
+            poster.height() > poster.width(),
+            "movie artwork became landscape: {}x{}",
+            poster.width(),
+            poster.height()
+        );
+        assert!((poster.width() as f64 / poster.height() as f64 - 2.0 / 3.0).abs() < 0.01);
+        assert!(
+            poster.parent().unwrap().height() >= poster.height(),
+            "the foreground header must allocate space for the poster"
+        );
+        let wide_width = poster.width();
+        let was_wide = poster.visible_child_name().as_deref() == Some("wide");
+        window.set_child(gtk::Widget::NONE);
+        let narrow = adw::Clamp::new();
+        narrow.set_maximum_size(700);
+        narrow.set_tightening_threshold(700);
+        narrow.set_child(Some(&view.widget));
+        window.set_child(Some(&narrow));
+        narrow.allocate(window.width(), window.height(), -1, None);
+        settle();
+        narrow.allocate(window.width(), window.height(), -1, None);
+        settle();
+        allocate_artwork(&poster);
+        assert!(
+            if was_wide {
+                poster.width() < wide_width
+            } else {
+                poster.width() <= wide_width
+            },
+            "poster did not respond to the narrow layout: actual={}x{}, requested={}x{}, viewport={}, narrow={}",
+            poster.width(),
+            poster.height(),
+            poster.width_request(),
+            poster.height_request(),
+            view.widget.width(),
+            poster.visible_child_name().as_deref() == Some("narrow")
+        );
+        assert!(
+            poster.height() > poster.width(),
+            "narrow movie artwork became landscape"
+        );
+        assert!((poster.width() as f64 / poster.height() as f64 - 2.0 / 3.0).abs() < 0.01);
+        assert!(
+            poster.parent().unwrap().height() >= poster.height(),
+            "the narrow foreground header must allocate space for the poster"
+        );
+        let episode = BaseItemDto {
+            name: Some("Episode".into()),
+            type_field: Some("Episode".into()),
+            ..Default::default()
+        };
+        view.inner
+            .borrow_mut()
+            .populate(&api, &episode, &view.play_state);
+        narrow.allocate(window.width(), window.height(), -1, None);
+        settle();
+        allocate_artwork(&poster);
+        assert!(
+            poster.width() > poster.height(),
+            "episode artwork became portrait"
+        );
+        assert!((poster.width() as f64 / poster.height() as f64 - 16.0 / 9.0).abs() < 0.01);
+        view.inner
+            .borrow_mut()
+            .populate(&api, &movie, &view.play_state);
+        narrow.allocate(window.width(), window.height(), -1, None);
+        settle();
+        allocate_artwork(&poster);
+        assert!(
+            poster.height() > poster.width(),
+            "switching back to a movie retained the episode aspect ratio"
+        );
+        window.close();
     }
 }
