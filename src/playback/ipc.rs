@@ -1,15 +1,19 @@
+use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 
 use super::ExternalSubtitle;
 
-#[derive(Debug, Clone)]
-pub struct SubtitleSelection {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackSelection {
     pub stream_index: i64,
     pub position: usize,
 }
+
+pub type SubtitleSelection = TrackSelection;
 
 #[derive(Debug, Clone)]
 pub enum MpvEvent {
@@ -27,6 +31,7 @@ pub enum MpvEvent {
 pub struct PlaylistConfig {
     pub url: String,
     pub title: String,
+    pub audio: Option<TrackSelection>,
     pub subtitle: Option<SubtitleSelection>,
     pub external_subtitles: Vec<ExternalSubtitle>,
     pub subtitle_off: bool,
@@ -36,6 +41,7 @@ pub struct PlaylistConfig {
 #[derive(Debug, Clone)]
 pub enum MpvCommand {
     ScriptMessageTo { target: String, args: Vec<String> },
+    Quit,
 }
 
 impl MpvCommand {
@@ -46,11 +52,46 @@ impl MpvCommand {
                 command.extend(args.iter().cloned());
                 json!({ "command": command }).to_string()
             }
+            Self::Quit => json!({ "command": ["quit"] }).to_string(),
         }
     }
 }
 
+struct IpcState {
+    playlist: Vec<PlaylistConfig>,
+    loaded: bool,
+    ever_loaded: bool,
+    playlist_pos: usize,
+    path: Option<String>,
+    active_audio: Option<TrackSelection>,
+    active_subtitle: Option<SubtitleSelection>,
+    next_request_id: i64,
+    pending_track_request_id: Option<i64>,
+}
+
+impl IpcState {
+    fn new(playlist: Vec<PlaylistConfig>, start_index: usize) -> Self {
+        Self {
+            playlist,
+            loaded: false,
+            ever_loaded: false,
+            playlist_pos: start_index,
+            path: None,
+            active_audio: None,
+            active_subtitle: None,
+            next_request_id: 10,
+            pending_track_request_id: None,
+        }
+    }
+
+    fn allocate_request_id(&mut self) -> i64 {
+        self.next_request_id += 1;
+        self.next_request_id
+    }
+}
+
 /// Read JSON lines from mpv's IPC socket, translating them to `MpvEvent`s.
+#[cfg(test)]
 pub async fn reader(
     stream: UnixStream,
     tx: mpsc::Sender<MpvEvent>,
@@ -65,6 +106,7 @@ pub async fn reader(
         vec![PlaylistConfig {
             url: String::new(),
             title: String::new(),
+            audio: None,
             subtitle,
             external_subtitles,
             subtitle_off,
@@ -86,235 +128,314 @@ pub async fn playlist_reader(
     mut commands: mpsc::Receiver<MpvCommand>,
 ) {
     let (read, mut write) = stream.into_split();
-    if !playlist_files.is_empty() {
-        for (path, insert_before) in playlist_files {
-            let command = if insert_before {
-                json!({ "command": ["loadlist", path, "insert-at", 0] })
-            } else {
-                json!({ "command": ["loadlist", path, "append"] })
-            }
-            .to_string();
-            if write.write_all(command.as_bytes()).await.is_err()
-                || write.write_all(b"\n").await.is_err()
-            {
-                return;
-            }
-        }
-    } else {
-        for (index, entry) in playlist.iter().enumerate() {
-            if index == start_index {
-                continue;
-            }
-            let command = json!({
-                "command": [
-                    "loadfile",
-                    entry.url,
-                    "append",
-                    -1,
-                    { "force-media-title": entry.title }
-                ]
-            })
-            .to_string();
-            if write.write_all(command.as_bytes()).await.is_err()
-                || write.write_all(b"\n").await.is_err()
-            {
-                return;
-            }
-        }
-    }
-    let observes = [
-        "{\"command\":[\"observe_property\",0,\"time-pos\"]}",
-        "{\"command\":[\"observe_property\",1,\"pause\"]}",
-        "{\"command\":[\"observe_property\",2,\"eof-reached\"]}",
-        "{\"command\":[\"observe_property\",3,\"path\"]}",
-        "{\"command\":[\"observe_property\",4,\"playlist-pos\"]}",
-    ];
-    for cmd in observes {
-        if write.write_all(cmd.as_bytes()).await.is_err() {
-            return;
-        }
-        if write.write_all(b"\n").await.is_err() {
-            return;
-        }
-        if write.flush().await.is_err() {
-            return;
-        }
+    if send_initial_commands(&mut write, &playlist_files)
+        .await
+        .is_err()
+    {
+        let _ = tx.send(MpvEvent::Closed).await;
+        return;
     }
 
     let mut lines = BufReader::new(read).lines();
-    let mut loaded = false;
-    let mut ever_loaded = false;
-    let mut playlist_pos = start_index;
-    let mut path = None::<String>;
-    let mut subtitle = None::<SubtitleSelection>;
+    let mut state = IpcState::new(playlist, start_index);
     let mut commands_open = true;
+
     loop {
-        let line = match tokio::select! {
-            line = lines.next_line() => line,
+        tokio::select! {
+            res = lines.next_line() => {
+                let Ok(Some(line)) = res else {
+                    break;
+                };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+
+                if v.get("request_id").is_some() {
+                    if handle_track_list_response(&mut write, &mut state, &v)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+
+                let event = v.get("event").and_then(Value::as_str);
+                if event == Some("client-message") {
+                    handle_client_message(&v, &tx);
+                    continue;
+                }
+
+                if is_initial_or_file_loaded(&v, event, &state)
+                    && !handle_file_loaded(&mut write, &mut state, &tx)
+                        .await
+                        .unwrap_or(false)
+                {
+                    break;
+                }
+
+                match handle_mpv_event(event, &v, &mut state, &tx).await {
+                    EventControl::Continue => {}
+                    EventControl::Break => break,
+                }
+            }
             command = commands.recv(), if commands_open => {
                 match command {
                     Some(command) => {
-                        if write.write_all(command.to_json().as_bytes()).await.is_err()
-                            || write.write_all(b"\n").await.is_err()
-                        {
+                        if write_raw_line(&mut write, &command.to_json()).await.is_err() {
                             break;
                         }
+                        let _ = write.flush().await;
                     }
                     None => commands_open = false,
                 }
-                continue;
             }
-        } {
-            Ok(Some(line)) => line,
-            _ => break,
-        };
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if v.get("request_id").and_then(|id| id.as_i64()) == Some(4) {
-            if let Some(selection) = subtitle.as_ref() {
-                if let Some(track_id) = subtitle_track_id(&v, selection) {
-                    let command =
-                        format!("{{\"command\":[\"set_property\",\"sid\",{track_id}]}}\n");
-                    let _ = write.write_all(command.as_bytes()).await;
-                    let _ = write.flush().await;
-                }
-            }
-            continue;
-        }
-        let event = v.get("event").and_then(Value::as_str);
-        if event == Some("client-message") {
-            if let Some(seconds) = client_message_arg(&v, "jellyfin-trickplay-need")
-                .and_then(|value| value.parse().ok())
-            {
-                let _ = tx.try_send(MpvEvent::TrickplayNeed(seconds));
-            } else if let Some(fd) = client_message_arg(&v, "jellyfin-trickplay-ready")
-                .and_then(|value| value.trim_start_matches('@').parse().ok())
-            {
-                let _ = tx.try_send(MpvEvent::TrickplayReady(fd));
-            }
-            continue;
-        }
-        let has_position = event == Some("property-change")
-            && v.get("name").and_then(Value::as_str) == Some("time-pos")
-            && v.get("data").and_then(Value::as_f64).is_some();
-        if !loaded && (event == Some("file-loaded") || (!ever_loaded && has_position)) {
-            loaded = true;
-            ever_loaded = true;
-            let index = path
-                .as_deref()
-                .and_then(|path| playlist.iter().position(|entry| entry.url == path))
-                .unwrap_or(playlist_pos)
-                .min(playlist.len().saturating_sub(1));
-            let Some(config) = playlist.get(index) else {
-                let _ = tx
-                    .send(MpvEvent::Error("playlist entry is missing".into()))
-                    .await;
-                continue;
-            };
-            subtitle = config.subtitle.clone();
-            if !config.title.is_empty() {
-                let command =
-                    json!({ "command": ["set_property", "force-media-title", config.title] })
-                        .to_string();
-                let _ = write.write_all(command.as_bytes()).await;
-                let _ = write.write_all(b"\n").await;
-            }
-            for external in &config.external_subtitles {
-                let flags = if external.selected { "select" } else { "auto" };
-                let command = json!({
-                    "command": ["sub-add", external.url, flags, external.title],
-                })
-                .to_string();
-                if write.write_all(command.as_bytes()).await.is_err()
-                    || write.write_all(b"\n").await.is_err()
-                {
-                    break;
-                }
-            }
-            if config.subtitle_off
-                && write
-                    .write_all(b"{\"command\":[\"set_property\",\"sid\",\"no\"]}\n")
-                    .await
-                    .is_err()
-            {
-                break;
-            }
-            if subtitle.is_some() {
-                if write
-                    .write_all(
-                        b"{\"command\":[\"get_property\",\"track-list\"],\"request_id\":4}\n",
-                    )
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            if let Some(seconds) = config.resume_seconds.filter(|seconds| *seconds > 0.0) {
-                let command =
-                    json!({ "command": ["set_property", "time-pos", seconds] }).to_string();
-                let _ = write.write_all(command.as_bytes()).await;
-                let _ = write.write_all(b"\n").await;
-            }
-            let _ = write.flush().await;
-            if tx.send(MpvEvent::Loaded(index)).await.is_err() {
-                return;
-            }
-        }
-        match event {
-            Some("property-change") => {
-                let name = v.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                match name {
-                    "time-pos" => {
-                        if let Some(secs) = v.get("data").and_then(|d| d.as_f64()) {
-                            if tx.send(MpvEvent::Position(secs)).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    "pause" => {
-                        if let Some(p) = v.get("data").and_then(|d| d.as_bool()) {
-                            if tx.send(MpvEvent::Pause(p)).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    "path" => {
-                        path = v.get("data").and_then(Value::as_str).map(str::to_string);
-                    }
-                    "playlist-pos" => {
-                        if let Some(index) = v.get("data").and_then(Value::as_u64) {
-                            playlist_pos = index as usize;
-                        }
-                    }
-                    "eof-reached" => {
-                        // `end-file` is the authoritative playlist boundary.
-                    }
-                    _ => {}
-                }
-            }
-            Some("end-file") => {
-                loaded = false;
-                let reason = v.get("reason").and_then(|r| r.as_str()).unwrap_or("");
-                let event = if reason == "error" {
-                    MpvEvent::Error(reason.to_string())
-                } else {
-                    MpvEvent::Ended
-                };
-                let _ = tx.send(event).await;
-            }
-            Some("quit" | "shutdown") => {
-                let _ = tx.send(MpvEvent::Closed).await;
-                return;
-            }
-            _ => {}
         }
     }
+
     let _ = tx.send(MpvEvent::Closed).await;
+}
+
+enum EventControl {
+    Continue,
+    Break,
+}
+
+async fn send_initial_commands(
+    write: &mut OwnedWriteHalf,
+    playlist_files: &[(String, bool)],
+) -> Result<()> {
+    for (path, insert_before) in playlist_files {
+        let command = if *insert_before {
+            json!({ "command": ["loadlist", path, "insert-at", 0] })
+        } else {
+            json!({ "command": ["loadlist", path, "append"] })
+        };
+        write_json_line(write, &command).await?;
+    }
+
+    let observes = [
+        json!({ "command": ["observe_property", 0, "time-pos"] }),
+        json!({ "command": ["observe_property", 1, "pause"] }),
+        json!({ "command": ["observe_property", 2, "path"] }),
+        json!({ "command": ["observe_property", 3, "playlist-pos"] }),
+    ];
+    for cmd in observes {
+        write_json_line(write, &cmd).await?;
+    }
+    write.flush().await.context("flushing initial mpv IPC")?;
+    Ok(())
+}
+
+async fn write_json_line(write: &mut OwnedWriteHalf, payload: &Value) -> Result<()> {
+    write_raw_line(write, &payload.to_string()).await
+}
+
+async fn write_raw_line(write: &mut OwnedWriteHalf, line: &str) -> Result<()> {
+    write.write_all(line.as_bytes()).await?;
+    write.write_all(b"\n").await?;
+    Ok(())
+}
+
+fn handle_client_message(v: &Value, tx: &mpsc::Sender<MpvEvent>) {
+    if let Some(seconds) =
+        client_message_arg(v, "jellyfin-trickplay-need").and_then(|value| value.parse().ok())
+    {
+        let _ = tx.try_send(MpvEvent::TrickplayNeed(seconds));
+    } else if let Some(fd) = client_message_arg(v, "jellyfin-trickplay-ready")
+        .and_then(|value| value.trim_start_matches('@').parse().ok())
+    {
+        let _ = tx.try_send(MpvEvent::TrickplayReady(fd));
+    }
+}
+
+fn is_initial_or_file_loaded(v: &Value, event: Option<&str>, state: &IpcState) -> bool {
+    if state.loaded {
+        return false;
+    }
+    let has_position = event == Some("property-change")
+        && v.get("name").and_then(Value::as_str) == Some("time-pos")
+        && v.get("data").and_then(Value::as_f64).is_some();
+    event == Some("file-loaded") || (!state.ever_loaded && has_position)
+}
+
+async fn handle_file_loaded(
+    write: &mut OwnedWriteHalf,
+    state: &mut IpcState,
+    tx: &mpsc::Sender<MpvEvent>,
+) -> Result<bool> {
+    state.loaded = true;
+    state.ever_loaded = true;
+    let index = state
+        .path
+        .as_deref()
+        .and_then(|path| state.playlist.iter().position(|entry| entry.url == path))
+        .unwrap_or(state.playlist_pos)
+        .min(state.playlist.len().saturating_sub(1));
+    let Some(config) = state.playlist.get_mut(index) else {
+        let _ = tx
+            .send(MpvEvent::Error("playlist entry is missing".into()))
+            .await;
+        return Ok(true);
+    };
+
+    state.active_audio = config.audio.clone();
+    state.active_subtitle = config.subtitle.clone();
+    state.pending_track_request_id = None;
+
+    if !config.title.is_empty() {
+        write_json_line(
+            write,
+            &json!({ "command": ["set_property", "force-media-title", config.title] }),
+        )
+        .await?;
+    }
+    for external in &config.external_subtitles {
+        let flags = if external.selected { "select" } else { "auto" };
+        write_json_line(
+            write,
+            &json!({ "command": ["sub-add", external.url, flags, external.title] }),
+        )
+        .await?;
+    }
+    if config.subtitle_off {
+        write_json_line(write, &json!({ "command": ["set_property", "sid", "no"] })).await?;
+    }
+    let needs_track_list = state.active_audio.is_some() || state.active_subtitle.is_some();
+    let resume_seconds = config
+        .resume_seconds
+        .take()
+        .filter(|seconds| *seconds > 0.0);
+
+    if needs_track_list {
+        let request_id = state.allocate_request_id();
+        state.pending_track_request_id = Some(request_id);
+        write_json_line(
+            write,
+            &json!({ "command": ["get_property", "track-list"], "request_id": request_id }),
+        )
+        .await?;
+    }
+    if let Some(seconds) = resume_seconds {
+        write_json_line(
+            write,
+            &json!({ "command": ["set_property", "time-pos", seconds] }),
+        )
+        .await?;
+    }
+
+    write.flush().await?;
+    Ok(tx.send(MpvEvent::Loaded(index)).await.is_ok())
+}
+
+async fn handle_track_list_response(
+    write: &mut OwnedWriteHalf,
+    state: &mut IpcState,
+    response: &Value,
+) -> Result<()> {
+    let Some(expected_id) = state.pending_track_request_id else {
+        return Ok(());
+    };
+    if response.get("request_id").and_then(Value::as_i64) != Some(expected_id) {
+        return Ok(());
+    }
+    state.pending_track_request_id = None;
+
+    if response.get("error").and_then(Value::as_str) != Some("success") {
+        return Ok(());
+    }
+
+    let mut wrote = false;
+    if let Some(selection) = state.active_audio.as_ref() {
+        if let Some(track_id) = track_id(response, "audio", selection) {
+            write_json_line(
+                write,
+                &json!({ "command": ["set_property", "aid", track_id] }),
+            )
+            .await?;
+            wrote = true;
+        }
+    }
+    if let Some(selection) = state.active_subtitle.as_ref() {
+        if let Some(track_id) = track_id(response, "sub", selection) {
+            write_json_line(
+                write,
+                &json!({ "command": ["set_property", "sid", track_id] }),
+            )
+            .await?;
+            wrote = true;
+        }
+    }
+    if wrote {
+        write.flush().await?;
+    }
+    Ok(())
+}
+
+async fn handle_mpv_event(
+    event: Option<&str>,
+    v: &Value,
+    state: &mut IpcState,
+    tx: &mpsc::Sender<MpvEvent>,
+) -> EventControl {
+    match event {
+        Some("property-change") => {
+            let name = v.get("name").and_then(Value::as_str).unwrap_or("");
+            match name {
+                "time-pos" => {
+                    if let Some(secs) = v.get("data").and_then(Value::as_f64) {
+                        if tx.send(MpvEvent::Position(secs)).await.is_err() {
+                            return EventControl::Break;
+                        }
+                    }
+                }
+                "pause" => {
+                    if let Some(paused) = v.get("data").and_then(Value::as_bool) {
+                        if tx.send(MpvEvent::Pause(paused)).await.is_err() {
+                            return EventControl::Break;
+                        }
+                    }
+                }
+                "path" => {
+                    state.path = v.get("data").and_then(Value::as_str).map(str::to_string);
+                }
+                "playlist-pos" => {
+                    if let Some(index) = v.get("data").and_then(Value::as_u64) {
+                        state.playlist_pos = index as usize;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some("end-file") => {
+            state.loaded = false;
+            state.pending_track_request_id = None;
+            let event = parse_end_file_event(v);
+            if tx.send(event).await.is_err() {
+                return EventControl::Break;
+            }
+        }
+        Some("quit" | "shutdown") => return EventControl::Break,
+        _ => {}
+    }
+    EventControl::Continue
+}
+
+fn parse_end_file_event(v: &Value) -> MpvEvent {
+    let reason = v.get("reason").and_then(Value::as_str).unwrap_or("");
+    if reason == "error" {
+        let detail = v
+            .get("file_error")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(reason);
+        MpvEvent::Error(detail.to_string())
+    } else {
+        MpvEvent::Ended
+    }
 }
 
 fn client_message_arg<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
@@ -324,35 +445,50 @@ fn client_message_arg<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
         .flatten()
 }
 
-fn subtitle_track_id(response: &Value, selection: &SubtitleSelection) -> Option<i64> {
+pub fn track_id(response: &Value, mpv_type: &str, selection: &TrackSelection) -> Option<i64> {
     let tracks = response.get("data")?.as_array()?;
     tracks
         .iter()
         .find(|track| {
-            track.get("type").and_then(Value::as_str) == Some("sub")
+            track.get("type").and_then(Value::as_str) == Some(mpv_type)
                 && track.get("ff-index").and_then(Value::as_i64) == Some(selection.stream_index)
         })
         .or_else(|| {
             tracks
                 .iter()
-                .filter(|track| track.get("type").and_then(Value::as_str) == Some("sub"))
+                .filter(|track| track.get("type").and_then(Value::as_str) == Some(mpv_type))
                 .nth(selection.position)
         })
         .and_then(|track| track.get("id").and_then(Value::as_i64))
 }
 
 #[cfg(test)]
+pub(crate) fn subtitle_track_id(response: &Value, selection: &SubtitleSelection) -> Option<i64> {
+    track_id(response, "sub", selection)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn no_commands() -> mpsc::Receiver<MpvCommand> {
         mpsc::channel(1).1
     }
 
+    async fn drain_initial_observes(
+        lines: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+    ) {
+        for _ in 0..4 {
+            let line = lines.next_line().await.unwrap().unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(v["command"][0], "observe_property");
+        }
+    }
+
     #[tokio::test]
     async fn late_connection_selects_subtitle_and_reports_loaded_only_once() {
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            use super::*;
+        tokio::time::timeout(Duration::from_secs(2), async {
             let (server, client) = UnixStream::pair().unwrap();
             let (tx, mut rx) = mpsc::channel(8);
             let task = tokio::spawn(reader(
@@ -368,17 +504,32 @@ mod tests {
             ));
             let (read, mut write) = client.into_split();
             let mut lines = BufReader::new(read).lines();
-            for _ in 0..5 {
-                lines.next_line().await.unwrap().unwrap();
-            }
+            drain_initial_observes(&mut lines).await;
             write.write_all(b"{\"event\":\"property-change\",\"name\":\"time-pos\",\"data\":null}\n{\"event\":\"property-change\",\"name\":\"time-pos\",\"data\":0.0}\n").await.unwrap();
             assert!(matches!(rx.recv().await, Some(MpvEvent::Loaded(0))));
             assert!(matches!(rx.recv().await, Some(MpvEvent::Position(0.0))));
-            let request: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-            assert_eq!(request["command"], serde_json::json!(["get_property", "track-list"]));
-            write.write_all(b"{\"request_id\":4,\"error\":\"success\",\"data\":[{\"type\":\"sub\",\"ff-index\":7,\"id\":2}]}\n").await.unwrap();
-            let command: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-            assert_eq!(command["command"], serde_json::json!(["set_property", "sid", 2]));
+            let request: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(
+                request["command"],
+                serde_json::json!(["get_property", "track-list"])
+            );
+            let req_id = request["request_id"].as_i64().unwrap();
+            write
+                .write_all(
+                    format!(
+                        "{{\"request_id\":{req_id},\"error\":\"success\",\"data\":[{{\"type\":\"sub\",\"ff-index\":7,\"id\":2}}]}}\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let command: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(
+                command["command"],
+                serde_json::json!(["set_property", "sid", 2])
+            );
             write.write_all(b"{\"event\":\"file-loaded\"}\n{\"event\":\"property-change\",\"name\":\"time-pos\",\"data\":1.0}\n{\"event\":\"shutdown\"}\n").await.unwrap();
             assert!(matches!(rx.recv().await, Some(MpvEvent::Position(1.0))));
             assert!(matches!(rx.recv().await, Some(MpvEvent::Closed)));
@@ -395,9 +546,7 @@ mod tests {
         let task = tokio::spawn(reader(server, tx, None, Vec::new(), false, no_commands()));
         let (read, mut write) = client.into_split();
         let mut lines = BufReader::new(read).lines();
-        for _ in 0..5 {
-            lines.next_line().await.unwrap().unwrap();
-        }
+        drain_initial_observes(&mut lines).await;
         write
             .write_all(
                 b"{\"event\":\"client-message\",\"args\":[\"jellyfin-trickplay-need\",\"42.5\"]}\n",
@@ -430,9 +579,7 @@ mod tests {
         let task = tokio::spawn(reader(server, tx, None, Vec::new(), false, command_rx));
         let (read, mut write) = client.into_split();
         let mut lines = BufReader::new(read).lines();
-        for _ in 0..5 {
-            lines.next_line().await.unwrap().unwrap();
-        }
+        drain_initial_observes(&mut lines).await;
 
         commands
             .send(MpvCommand::ScriptMessageTo {
@@ -448,6 +595,11 @@ mod tests {
             serde_json::json!(["script-message-to", "thumbfast", "test"])
         );
 
+        commands.send(MpvCommand::Quit).await.unwrap();
+        let quit_cmd: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(quit_cmd["command"], serde_json::json!(["quit"]));
+
         write
             .write_all(b"{\"event\":\"shutdown\"}\n")
             .await
@@ -462,6 +614,7 @@ mod tests {
         let config = |number: usize| PlaylistConfig {
             url: format!("https://server.test/episode-{number}"),
             title: format!("Episode {number}"),
+            audio: None,
             subtitle: None,
             external_subtitles: Vec::new(),
             subtitle_off: false,
@@ -493,9 +646,7 @@ mod tests {
             load_after["command"],
             json!(["loadlist", "/tmp/jellyfin-after.m3u8", "append"])
         );
-        for _ in 0..5 {
-            lines.next_line().await.unwrap().unwrap();
-        }
+        drain_initial_observes(&mut lines).await;
 
         write.write_all(b"{\"event\":\"property-change\",\"name\":\"playlist-pos\",\"data\":1}\n{\"event\":\"property-change\",\"name\":\"path\",\"data\":\"https://server.test/episode-2\"}\n{\"event\":\"file-loaded\"}\n").await.unwrap();
         assert!(matches!(rx.recv().await, Some(MpvEvent::Loaded(1))));
@@ -516,8 +667,7 @@ mod tests {
 
     #[tokio::test]
     async fn external_subtitles_are_added_with_titles_without_selecting_all_of_them() {
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            use super::*;
+        tokio::time::timeout(Duration::from_secs(2), async {
             let (server, client) = UnixStream::pair().unwrap();
             let (tx, mut rx) = mpsc::channel(8);
             let task = tokio::spawn(reader(
@@ -541,9 +691,7 @@ mod tests {
             ));
             let (read, mut write) = client.into_split();
             let mut lines = BufReader::new(read).lines();
-            for _ in 0..5 {
-                lines.next_line().await.unwrap().unwrap();
-            }
+            drain_initial_observes(&mut lines).await;
             write
                 .write_all(b"{\"event\":\"file-loaded\"}\n")
                 .await
@@ -600,5 +748,273 @@ mod tests {
             ),
             Some(9)
         );
+    }
+
+    #[tokio::test]
+    async fn ipc_reader_reports_position_pause_and_end_of_file() {
+        let (server, client) = UnixStream::pair().unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        tokio::spawn(reader(server, tx, None, Vec::new(), false, no_commands()));
+        let (read_half, mut write_half) = client.into_split();
+        let mut lines = BufReader::new(read_half).lines();
+        drain_initial_observes(&mut lines).await;
+        write_half
+            .write_all(
+                b"{\"event\":\"property-change\",\"name\":\"time-pos\",\"data\":12.5}\n{\"event\":\"property-change\",\"name\":\"pause\",\"data\":true}\n{\"event\":\"end-file\",\"reason\":\"eof\"}\n",
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("loaded event timed out"),
+            Some(MpvEvent::Loaded(0))
+        ));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("position event timed out"),
+            Some(MpvEvent::Position(position)) if position == 12.5
+        ));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("pause event timed out"),
+            Some(MpvEvent::Pause(true))
+        ));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("end event timed out"),
+            Some(MpvEvent::Ended)
+        ));
+    }
+
+    #[tokio::test]
+    async fn monotonic_request_id_ignores_stale_track_list_and_resolves_audio_ff_index() {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (server, client) = UnixStream::pair().unwrap();
+            let (tx, mut rx) = mpsc::channel(16);
+            let playlist = vec![
+                PlaylistConfig {
+                    url: "https://server.test/ep1".into(),
+                    title: "Ep 1".into(),
+                    audio: Some(TrackSelection {
+                        stream_index: 5,
+                        position: 1,
+                    }),
+                    subtitle: None,
+                    external_subtitles: Vec::new(),
+                    subtitle_off: false,
+                    resume_seconds: None,
+                },
+                PlaylistConfig {
+                    url: "https://server.test/ep2".into(),
+                    title: "Ep 2".into(),
+                    audio: Some(TrackSelection {
+                        stream_index: 9,
+                        position: 0,
+                    }),
+                    subtitle: Some(TrackSelection {
+                        stream_index: 12,
+                        position: 0,
+                    }),
+                    external_subtitles: Vec::new(),
+                    subtitle_off: false,
+                    resume_seconds: None,
+                },
+            ];
+            let task = tokio::spawn(playlist_reader(
+                server,
+                tx,
+                playlist,
+                Vec::new(),
+                0,
+                no_commands(),
+            ));
+            let (read, mut write) = client.into_split();
+            let mut lines = BufReader::new(read).lines();
+            drain_initial_observes(&mut lines).await;
+
+            // Load episode 0 -> get_property track-list with req1
+            write
+                .write_all(b"{\"event\":\"property-change\",\"name\":\"playlist-pos\",\"data\":0}\n{\"event\":\"property-change\",\"name\":\"path\",\"data\":\"https://server.test/ep1\"}\n{\"event\":\"file-loaded\"}\n")
+                .await
+                .unwrap();
+            assert!(matches!(rx.recv().await, Some(MpvEvent::Loaded(0))));
+            // Skip force-media-title
+            let _ = lines.next_line().await.unwrap().unwrap();
+            let req1: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let req1_id = req1["request_id"].as_i64().unwrap();
+
+            // Immediately transition to episode 1 BEFORE req1 response arrives!
+            write
+                .write_all(b"{\"event\":\"end-file\",\"reason\":\"eof\"}\n{\"event\":\"property-change\",\"name\":\"playlist-pos\",\"data\":1}\n{\"event\":\"property-change\",\"name\":\"path\",\"data\":\"https://server.test/ep2\"}\n{\"event\":\"file-loaded\"}\n")
+                .await
+                .unwrap();
+            assert!(matches!(rx.recv().await, Some(MpvEvent::Ended)));
+            assert!(matches!(rx.recv().await, Some(MpvEvent::Loaded(1))));
+            let _ = lines.next_line().await.unwrap().unwrap(); // force-media-title
+            let req2: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let req2_id = req2["request_id"].as_i64().unwrap();
+            assert!(req2_id > req1_id);
+
+            // Stale req1 response arrives now -> must be ignored!
+            write
+                .write_all(
+                    format!(
+                        "{{\"request_id\":{req1_id},\"error\":\"success\",\"data\":[{{\"id\":99,\"type\":\"audio\",\"ff-index\":5}}]}}\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+
+            // Fresh req2 response arrives -> resolves aid=3 and sid=4
+            write
+                .write_all(
+                    format!(
+                        "{{\"request_id\":{req2_id},\"error\":\"success\",\"data\":[{{\"id\":1,\"type\":\"audio\",\"ff-index\":2}},{{\"id\":3,\"type\":\"audio\",\"ff-index\":9}},{{\"id\":4,\"type\":\"sub\",\"ff-index\":12}}]}}\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+
+            let cmd_aid: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let cmd_sid: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(cmd_aid["command"], json!(["set_property", "aid", 3]));
+            assert_eq!(cmd_sid["command"], json!(["set_property", "sid", 4]));
+
+            write.write_all(b"{\"event\":\"shutdown\"}\n").await.unwrap();
+            assert!(matches!(rx.recv().await, Some(MpvEvent::Closed)));
+            task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn resume_seconds_applies_only_on_first_visit_to_episode() {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (server, client) = UnixStream::pair().unwrap();
+            let (tx, mut rx) = mpsc::channel(16);
+            let playlist = vec![
+                PlaylistConfig {
+                    url: "https://server.test/ep1".into(),
+                    title: String::new(),
+                    audio: None,
+                    subtitle: None,
+                    external_subtitles: Vec::new(),
+                    subtitle_off: false,
+                    resume_seconds: Some(45.5),
+                },
+                PlaylistConfig {
+                    url: "https://server.test/ep2".into(),
+                    title: String::new(),
+                    audio: None,
+                    subtitle: None,
+                    external_subtitles: Vec::new(),
+                    subtitle_off: false,
+                    resume_seconds: None,
+                },
+            ];
+            let task = tokio::spawn(playlist_reader(
+                server,
+                tx,
+                playlist,
+                Vec::new(),
+                0,
+                no_commands(),
+            ));
+            let (read, mut write) = client.into_split();
+            let mut lines = BufReader::new(read).lines();
+            drain_initial_observes(&mut lines).await;
+
+            // First visit to ep1 seeks to 45.5s.
+            write
+                .write_all(b"{\"event\":\"property-change\",\"name\":\"path\",\"data\":\"https://server.test/ep1\"}\n{\"event\":\"file-loaded\"}\n")
+                .await
+                .unwrap();
+            assert!(matches!(rx.recv().await, Some(MpvEvent::Loaded(0))));
+            let seek_cmd: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(seek_cmd["command"], json!(["set_property", "time-pos", 45.5]));
+
+            // Visit ep2, then revisit ep1 -> must NOT seek again!
+            write
+                .write_all(b"{\"event\":\"end-file\",\"reason\":\"eof\"}\n{\"event\":\"property-change\",\"name\":\"path\",\"data\":\"https://server.test/ep2\"}\n{\"event\":\"file-loaded\"}\n{\"event\":\"end-file\",\"reason\":\"eof\"}\n{\"event\":\"property-change\",\"name\":\"path\",\"data\":\"https://server.test/ep1\"}\n{\"event\":\"file-loaded\"}\n")
+                .await
+                .unwrap();
+            assert!(matches!(rx.recv().await, Some(MpvEvent::Ended)));
+            assert!(matches!(rx.recv().await, Some(MpvEvent::Loaded(1))));
+            assert!(matches!(rx.recv().await, Some(MpvEvent::Ended)));
+            assert!(matches!(rx.recv().await, Some(MpvEvent::Loaded(0))));
+
+            write.write_all(b"{\"event\":\"shutdown\"}\n").await.unwrap();
+            assert!(matches!(rx.recv().await, Some(MpvEvent::Closed)));
+            assert!(lines.next_line().await.unwrap().is_none());
+            task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn end_file_error_preserves_file_error_detail() {
+        let (server, client) = UnixStream::pair().unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        let task = tokio::spawn(reader(server, tx, None, Vec::new(), false, no_commands()));
+        let (read, mut write) = client.into_split();
+        let mut lines = BufReader::new(read).lines();
+        drain_initial_observes(&mut lines).await;
+
+        write
+            .write_all(
+                b"{\"event\":\"end-file\",\"reason\":\"error\",\"file_error\":\"loading failed\"}\n{\"event\":\"shutdown\"}\n",
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(MpvEvent::Error(reason)) if reason == "loading failed"
+        ));
+        assert!(matches!(rx.recv().await, Some(MpvEvent::Closed)));
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn broken_socket_exits_reader_cleanly_during_external_subtitle_setup() {
+        let (server, client) = UnixStream::pair().unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        let subs = (0..20)
+            .map(|i| ExternalSubtitle {
+                url: format!("https://server.test/sub/{i}.vtt"),
+                title: format!("Sub {i}"),
+                selected: i == 0,
+            })
+            .collect();
+        let task = tokio::spawn(reader(server, tx, None, subs, false, no_commands()));
+        let (read, mut write) = client.into_split();
+        let mut lines = BufReader::new(read).lines();
+        drain_initial_observes(&mut lines).await;
+        write
+            .write_all(b"{\"event\":\"file-loaded\"}\n")
+            .await
+            .unwrap();
+        drop(lines);
+        drop(write);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), rx.recv()).await,
+            Ok(Some(MpvEvent::Closed) | Some(MpvEvent::Loaded(0)))
+        ));
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

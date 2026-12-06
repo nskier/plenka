@@ -29,6 +29,7 @@ local function handle(event)
     if args[1] == "jellyfin-trickplay-clear" then
         clear()
         count = 0
+        asked = nil
         publish_info()
     elseif args[1] == "jellyfin-trickplay-window" then
         count = tonumber(args[2]) or 0
@@ -38,7 +39,7 @@ local function handle(event)
         path = args[6] or ""
         first = tonumber(args[7]) or 0
         total = tonumber(args[8]) or count
-        microbatch_frames = tonumber(args[9]) or math.max(count, 1)
+        microbatch_frames = math.max(1, tonumber(args[9]) or math.max(count, 1))
         focus_microbatch = tonumber(args[10]) or 0
         asked, last_frame = nil, -1
         publish_info()
@@ -46,21 +47,18 @@ local function handle(event)
     elseif args[1] == "thumb" then
         local seconds = tonumber(args[2])
         local x, y = tonumber(args[3]), tonumber(args[4])
-        if count == 0 or not seconds or not x or not y or interval <= 0 then return end
+        if count <= 0 or total <= 0 or not seconds or not x or not y or interval <= 0 then return end
         local absolute = math.max(0, math.min(math.floor(seconds * 1000 / interval), total - 1))
         local frame = absolute - first
+        local microbatch = math.floor(absolute / microbatch_frames)
         if frame < 0 or frame >= count then
-            local microbatch = math.floor(absolute / microbatch_frames)
+            clear()
             if asked ~= microbatch then
                 asked = microbatch
-                clear()
-                count = 0
-                publish_info()
                 mp.commandv("script-message", "jellyfin-trickplay-need", tostring(seconds))
             end
             return
         end
-        local microbatch = math.floor(absolute / microbatch_frames)
         if microbatch ~= focus_microbatch and asked ~= microbatch then
             asked = microbatch
             mp.commandv("script-message", "jellyfin-trickplay-need", tostring(seconds))
