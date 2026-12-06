@@ -12,8 +12,11 @@ use crate::api::Api;
 use crate::playback::{self, PlaybackManager, PlaybackRequest, TrackPreferences};
 use crate::ui::async_image::AsyncImage;
 use crate::ui::cache::{self, CacheScope};
-use crate::ui::media::WatchedIndicator;
-use crate::ui::media_page::{ArtworkFrame, MediaPage, PageLayout};
+use crate::ui::media::{rounded_image_frame, WatchedIndicator};
+use crate::ui::media_page::{
+    meta_chip, meta_chip_badge, meta_chip_rating, meta_separator, ArtworkFrame, MediaPage,
+    PageLayout,
+};
 use crate::ui::style;
 use crate::ui::{runtime, set_play_button_content, Navigate, Play};
 
@@ -80,15 +83,16 @@ impl DetailPoster {
                 .filter(|ratio| ratio.is_finite() && *ratio > 0.0 && *ratio < 1.0)
                 .unwrap_or(2.0 / 3.0)
         };
-        for (frame, mut width, max_height) in if episode {
-            [(&self.wide, 420, 360.0), (&self.narrow, 320, 270.0)]
+        for (frame, mut width, max_height, min_width) in if episode {
+            [(&self.wide, 400, 360.0, 300), (&self.narrow, 320, 270.0, 0)]
         } else {
-            [(&self.wide, 240, 360.0), (&self.narrow, 180, 270.0)]
+            [(&self.wide, 240, 360.0, 240), (&self.narrow, 180, 270.0, 0)]
         } {
             if !episode {
                 width = width.min((max_height * ratio).round().max(1.0) as i32);
             }
             frame.set_shape(width, ratio);
+            frame.set_min_width(min_width.min(width));
         }
     }
 }
@@ -97,15 +101,22 @@ struct DetailInner {
     page: MediaPage,
     poster: AsyncImage,
     poster_layout: DetailPoster,
-    title_label: gtk::Button,
-    meta_label: gtk::Label,
-    meta_second_label: gtk::Label,
+    series_breadcrumb: gtk::Button,
+    breadcrumb_label: gtk::Label,
+    kicker_label: gtk::Label,
+    title_label: gtk::Label,
+    meta_chips: adw::WrapBox,
+    about_section: gtk::Box,
     overview_label: gtk::Label,
     play_button: gtk::Button,
     resume_button: gtk::Button,
+    restart_button: gtk::Button,
     watched_button: gtk::Button,
     spinner: gtk::Spinner,
+    tracks_section: gtk::Box,
+    audio_card: gtk::Box,
     audio_box: gtk::Box,
+    subtitle_card: gtk::Box,
     subtitle_box: gtk::Box,
     trickplay_label: gtk::Label,
     trickplay_scroller: gtk::ScrolledWindow,
@@ -113,6 +124,7 @@ struct DetailInner {
     trickplay_tiles: Rc<RefCell<Vec<TrickplayTile>>>,
     season_label: gtk::Label,
     season_strip: gtk::Box,
+    season_cards: HashMap<String, gtk::Box>,
     season_indicators: HashMap<String, WatchedIndicator>,
     season_scroller: gtk::ScrolledWindow,
     busy: Cell<bool>,
@@ -122,40 +134,48 @@ impl DetailInner {
     fn populate(&mut self, api: &Api, item: &BaseItemDto, play_state: &Rc<RefCell<PlayState>>) {
         self.poster_layout.set_item(item);
         self.page.set_item(api, item);
-        let heading = if item.item_type() == "Episode" {
-            item.series_name
-                .clone()
-                .unwrap_or_else(|| playback::item_display_title(item))
+
+        let is_episode = item.item_type() == "Episode";
+        if is_episode {
+            let series_name = item.series_name.as_deref().unwrap_or("").trim();
+            let season_name = item.season_name.as_deref().unwrap_or("").trim();
+            let crumb = match (series_name.is_empty(), season_name.is_empty()) {
+                (false, false) => format!("{series_name}  ·  {season_name}"),
+                (false, true) => series_name.to_string(),
+                _ => String::new(),
+            };
+            self.breadcrumb_label.set_text(&crumb);
+            self.series_breadcrumb
+                .set_visible(!crumb.is_empty() && item.series_id.is_some());
+
+            let kicker = match (item.parent_index_number, item.index_number) {
+                (Some(s), Some(e)) => format!("SEASON {s}  ·  EPISODE {e}"),
+                (None, Some(e)) => format!("EPISODE {e}"),
+                (Some(s), None) => format!("SEASON {s}"),
+                (None, None) => String::new(),
+            };
+            self.kicker_label.set_text(&kicker);
+            self.kicker_label.set_visible(!kicker.is_empty());
+
+            let episode_title = item
+                .name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| playback::item_display_title(item));
+            self.title_label.set_text(&episode_title);
         } else {
-            playback::item_display_title(item)
-        };
-        if self.title_label.label().as_deref() != Some(heading.as_str()) {
-            self.title_label.set_label(&heading);
+            self.series_breadcrumb.set_visible(false);
+            self.kicker_label.set_visible(false);
+            self.title_label
+                .set_text(&playback::item_display_title(item));
         }
-        if let Some(label) = self
-            .title_label
-            .child()
-            .and_then(|child| child.downcast::<gtk::Label>().ok())
-        {
-            label.set_wrap(true);
-            label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-            label.set_xalign(0.0);
-            label.set_width_chars(1);
-        }
-        let mut metas = Vec::new();
-        if item.item_type() == "Episode" {
-            let episode = item.name.clone().unwrap_or_default();
-            let number = crate::ui::card::episode_label(item);
-            if !number.is_empty() || !episode.is_empty() {
-                metas.push(format!("{number}  ·  {episode}"));
-            }
-        }
-        if let Some(dur) = item.run_time_ticks {
-            metas.push(crate::ui::format_duration(Some(dur)));
-        }
-        self.meta_label.set_text(&metas.join("  ·  "));
-        self.overview_label
-            .set_text(item.overview.as_deref().unwrap_or(""));
+
+        self.populate_meta_chips(item);
+
+        let overview = item.overview.as_deref().unwrap_or("").trim();
+        self.overview_label.set_text(overview);
+        self.about_section.set_visible(!overview.is_empty());
 
         {
             let mut ps = play_state.borrow_mut();
@@ -167,45 +187,27 @@ impl DetailInner {
             ps.external_sub = None;
         }
 
-        let mut metas_second = Vec::new();
-        if let Some(date) = &item.premiere_date {
-            metas_second.push(date.get(..10).unwrap_or(date).to_string());
-        }
-        if let Some(rating) = item.community_rating {
-            metas_second.push(format!("★ {rating:.1}"));
-        }
-        if let Some(container) = &item.container {
-            metas_second.push(container.to_uppercase());
-        }
-        self.meta_second_label.set_text(&metas_second.join("  ·  "));
-
         self.play_button.set_sensitive(true);
+        self.resume_button.set_sensitive(true);
+        self.restart_button.set_sensitive(true);
         let watched = item
             .user_data
             .as_ref()
             .and_then(|user_data| user_data.played)
             .unwrap_or(false);
         self.set_watched(watched);
-        if let Some(indicator) = item
-            .id
-            .as_ref()
-            .and_then(|id| self.season_indicators.get(id))
-        {
-            indicator.set_watched(watched);
+        if let Some(id) = item.id.as_deref() {
+            if let Some(indicator) = self.season_indicators.get(id) {
+                indicator.set_watched(watched);
+            }
+            self.highlight_season_card(id);
         }
         let resume_ticks = item
             .user_data
             .as_ref()
             .and_then(|u| u.playback_position_ticks)
             .filter(|t| *t > 0)
-            .filter(|_| {
-                let played = item
-                    .user_data
-                    .as_ref()
-                    .and_then(|u| u.played)
-                    .unwrap_or(false);
-                !played
-            });
+            .filter(|_| !watched);
         match resume_ticks {
             Some(ticks) => {
                 self.play_button.set_visible(false);
@@ -217,11 +219,13 @@ impl DetailInner {
                     ),
                 );
                 self.resume_button.set_visible(true);
+                self.restart_button.set_visible(true);
                 play_state.borrow_mut().resume_ticks = Some(ticks);
             }
             None => {
                 self.play_button.set_visible(true);
                 self.resume_button.set_visible(false);
+                self.restart_button.set_visible(false);
                 play_state.borrow_mut().resume_ticks = None;
             }
         }
@@ -229,11 +233,81 @@ impl DetailInner {
         let sources = item.media_sources.clone().unwrap_or_default();
         if let Some(stub) = sources.first() {
             self.populate_tracks(item, stub, play_state);
+        } else {
+            self.tracks_section.set_visible(false);
         }
         self.populate_trickplay(api, item);
     }
 
+    fn populate_meta_chips(&self, item: &BaseItemDto) {
+        for child in crate::ui::children(&self.meta_chips) {
+            self.meta_chips.remove(&child);
+        }
+        let mut count = 0usize;
+        let mut push_item = |widget: &gtk::Label, with_dot: bool| {
+            if count > 0 && with_dot {
+                self.meta_chips.append(&meta_separator());
+            }
+            self.meta_chips.append(widget);
+            count += 1;
+        };
+
+        if let Some(date) = &item.premiere_date {
+            let display = if item.item_type() == "Episode" {
+                date.get(..10).unwrap_or(date)
+            } else {
+                date.get(..4).unwrap_or(date)
+            };
+            if !display.is_empty() {
+                push_item(&meta_chip(display), true);
+            }
+        } else if let Some(year) = item.production_year {
+            push_item(&meta_chip(&year.to_string()), true);
+        }
+        if let Some(dur) = item.run_time_ticks.filter(|t| *t > 0) {
+            let text = crate::ui::format_duration(Some(dur));
+            if !text.is_empty() {
+                push_item(&meta_chip(&text), true);
+            }
+        }
+        if let Some(rating) = item.community_rating {
+            push_item(&meta_chip_rating(rating), true);
+        }
+        if let Some(genres) = &item.genres {
+            let joined: Vec<&str> = genres
+                .iter()
+                .map(String::as_str)
+                .filter(|g| !g.is_empty())
+                .take(3)
+                .collect();
+            if !joined.is_empty() {
+                push_item(&meta_chip(&joined.join(", ")), true);
+            }
+        }
+        if let Some(official) = item.official_rating.as_deref().filter(|r| !r.is_empty()) {
+            push_item(&meta_chip_badge(official), false);
+        }
+        if let Some(res) = video_quality_badge(item) {
+            push_item(&meta_chip_badge(&res), false);
+        }
+        if let Some(container) = item.container.as_deref().filter(|c| !c.is_empty()) {
+            push_item(&meta_chip_badge(&container.to_uppercase()), false);
+        }
+        self.meta_chips.set_visible(count > 0);
+    }
+
+    fn highlight_season_card(&self, current_id: &str) {
+        for (id, widget) in &self.season_cards {
+            if id == current_id {
+                widget.add_css_class("current-episode-card");
+            } else {
+                widget.remove_css_class("current-episode-card");
+            }
+        }
+    }
+
     fn clear_season_shelf(&mut self) {
+        self.season_cards.clear();
         self.season_indicators.clear();
         self.season_label.set_visible(false);
         self.season_scroller.set_visible(false);
@@ -264,25 +338,29 @@ impl DetailInner {
         self.season_label.set_visible(true);
         self.season_scroller.set_visible(true);
         for episode in episodes {
-            let title = format!(
-                "{}  ·  {}",
-                crate::ui::card::episode_label(&episode),
-                episode.name.as_deref().unwrap_or("Episode")
-            );
+            let ep_label = crate::ui::card::episode_label(&episode);
+            let ep_name = episode.name.as_deref().unwrap_or("Episode");
+            let subtitle = episode
+                .run_time_ticks
+                .filter(|t| *t > 0)
+                .map(|t| format!("{ep_label}  ·  {}", crate::ui::format_duration(Some(t))))
+                .unwrap_or(ep_label);
             let card = crate::ui::card::build_landscape(
                 api,
                 &episode,
-                &title,
-                "",
-                317,
+                ep_name,
+                &subtitle,
+                288,
                 true,
                 navigate.clone(),
                 play.clone(),
             );
+            card.widget.add_css_class("season-shelf-card");
             if episode.id.as_deref() == Some(current_id) {
                 card.widget.add_css_class("current-episode-card");
             }
             if let Some(id) = episode.id {
+                self.season_cards.insert(id.clone(), card.widget.clone());
                 self.season_indicators.insert(id, card.watched);
             }
             self.season_strip.append(&card.widget);
@@ -295,6 +373,11 @@ impl DetailInner {
         } else {
             "view-reveal-symbolic"
         });
+        if watched {
+            self.watched_button.add_css_class("media-watched-active");
+        } else {
+            self.watched_button.remove_css_class("media-watched-active");
+        }
         self.watched_button.set_tooltip_text(Some(if watched {
             "Mark as unwatched"
         } else {
@@ -309,8 +392,8 @@ impl DetailInner {
         source: &MediaSourceInfo,
         play_state: &Rc<RefCell<PlayState>>,
     ) {
-        self.audio_box.set_visible(false);
-        self.subtitle_box.set_visible(false);
+        self.audio_card.set_visible(false);
+        self.subtitle_card.set_visible(false);
         for child in crate::ui::children(&self.audio_box) {
             self.audio_box.remove(&child);
         }
@@ -329,8 +412,8 @@ impl DetailInner {
             .cloned()
             .collect();
 
+        let mut has_audio = false;
         if !audios.is_empty() {
-            self.audio_box.set_visible(true);
             let mut labels = Vec::new();
             let mut indices = Vec::new();
             let mut selected = None;
@@ -339,17 +422,16 @@ impl DetailInner {
                 if idx < 0 {
                     continue;
                 }
-                labels.push(format!("{}  ·  {}", stream.display_label(), idx));
+                labels.push(stream.display_label());
                 indices.push(idx);
                 if stream.is_default == Some(true) {
                     selected = Some(indices.len() - 1);
                 }
             }
             if !labels.is_empty() {
-                let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-                let dropdown = gtk::DropDown::from_strings(&label_refs);
-                dropdown.set_hexpand(true);
-                dropdown.set_selected(selected.unwrap_or(0) as u32);
+                has_audio = true;
+                self.audio_card.set_visible(true);
+                let dropdown = track_dropdown(&labels, selected.unwrap_or(0) as u32);
                 let state = play_state.clone();
                 dropdown.connect_selected_notify(move |dropdown| {
                     if let Some(index) = indices.get(dropdown.selected() as usize) {
@@ -360,10 +442,12 @@ impl DetailInner {
             }
         }
 
+        let mut has_subs = false;
         if !subs.is_empty() {
-            self.subtitle_box.set_visible(true);
+            has_subs = true;
+            self.subtitle_card.set_visible(true);
             play_state.borrow_mut().subtitle_off = true;
-            let mut labels = vec!["None".to_string()];
+            let mut labels = vec!["Off".to_string()];
             let mut choices: Vec<(i64, Option<String>)> = vec![(-1, None)];
             for stream in subs {
                 let idx = stream.index.unwrap_or(0);
@@ -376,9 +460,7 @@ impl DetailInner {
                     .flatten();
                 choices.push((idx, external));
             }
-            let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-            let dropdown = gtk::DropDown::from_strings(&label_refs);
-            dropdown.set_hexpand(true);
+            let dropdown = track_dropdown(&labels, 0);
             let state = play_state.clone();
             dropdown.connect_selected_notify(move |dropdown| {
                 let Some((index, external)) = choices.get(dropdown.selected() as usize) else {
@@ -401,6 +483,7 @@ impl DetailInner {
             });
             self.subtitle_box.append(&dropdown);
         }
+        self.tracks_section.set_visible(has_audio || has_subs);
     }
 
     fn populate_trickplay(&mut self, api: &Api, item: &BaseItemDto) {
@@ -448,11 +531,11 @@ impl DetailInner {
             let mut tiles = self.trickplay_tiles.borrow_mut();
             for index in 0..tile_count {
                 let img = AsyncImage::new();
-                img.picture.set_size_request(320, 180);
-                img.picture.set_halign(gtk::Align::Start);
+                let frame = rounded_image_frame(&img.picture, 288, 162);
+                frame.add_css_class("trickplay-tile");
                 let path =
                     format!("/Videos/{id}/Trickplay/{width}/{index}.jpg?MediaSourceId={source_id}");
-                self.trickplay_strip.append(&img.picture);
+                self.trickplay_strip.append(&frame);
                 tiles.push(TrickplayTile {
                     index,
                     image: img,
@@ -512,19 +595,27 @@ struct HeaderWidgets {
     header: gtk::Box,
     poster: AsyncImage,
     poster_layout: DetailPoster,
-    title_label: gtk::Button,
-    meta_label: gtk::Label,
-    meta_second_label: gtk::Label,
+    series_breadcrumb: gtk::Button,
+    breadcrumb_label: gtk::Label,
+    kicker_label: gtk::Label,
+    title_label: gtk::Label,
+    meta_chips: adw::WrapBox,
     play_button: gtk::Button,
     resume_button: gtk::Button,
+    restart_button: gtk::Button,
     watched_button: gtk::Button,
     spinner: gtk::Spinner,
 }
 
 struct BodyWidgets {
     body: gtk::Box,
+    about_section: gtk::Box,
     overview_label: gtk::Label,
+    tracks_section: gtk::Box,
+    track_grid: gtk::Box,
+    audio_card: gtk::Box,
     audio_box: gtk::Box,
+    subtitle_card: gtk::Box,
     subtitle_box: gtk::Box,
     season_label: gtk::Label,
     season_strip: gtk::Box,
@@ -544,6 +635,17 @@ impl DetailView {
             &body_widgets.body,
             PageLayout::Illustrated(header_widgets.poster_layout.frame.clone()),
         );
+        {
+            let track_grid = body_widgets.track_grid.clone();
+            page.connect_compact(move |compact| {
+                track_grid.set_orientation(if compact {
+                    gtk::Orientation::Vertical
+                } else {
+                    gtk::Orientation::Horizontal
+                });
+                track_grid.set_homogeneous(!compact);
+            });
+        }
 
         let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
         outer.set_vexpand(true);
@@ -571,15 +673,22 @@ impl DetailView {
             page: page.clone(),
             poster: header_widgets.poster,
             poster_layout: header_widgets.poster_layout,
+            series_breadcrumb: header_widgets.series_breadcrumb,
+            breadcrumb_label: header_widgets.breadcrumb_label,
+            kicker_label: header_widgets.kicker_label,
             title_label: header_widgets.title_label,
-            meta_label: header_widgets.meta_label,
-            meta_second_label: header_widgets.meta_second_label,
+            meta_chips: header_widgets.meta_chips,
+            about_section: body_widgets.about_section,
             overview_label: body_widgets.overview_label,
             play_button: header_widgets.play_button,
             resume_button: header_widgets.resume_button,
+            restart_button: header_widgets.restart_button,
             watched_button: header_widgets.watched_button,
             spinner: header_widgets.spinner,
+            tracks_section: body_widgets.tracks_section,
+            audio_card: body_widgets.audio_card,
             audio_box: body_widgets.audio_box,
+            subtitle_card: body_widgets.subtitle_card,
             subtitle_box: body_widgets.subtitle_box,
             trickplay_label: body_widgets.trickplay_label,
             trickplay_scroller: body_widgets.trickplay_scroller,
@@ -587,6 +696,7 @@ impl DetailView {
             trickplay_tiles,
             season_label: body_widgets.season_label,
             season_strip: body_widgets.season_strip,
+            season_cards: HashMap::new(),
             season_indicators: HashMap::new(),
             season_scroller: body_widgets.season_scroller,
             busy: Cell::new(false),
@@ -671,9 +781,11 @@ impl DetailView {
         {
             let b = self.inner.borrow();
             if !preserve_episode_title {
-                b.title_label.set_label(name);
+                b.title_label.set_text(name);
             }
             b.play_button.set_sensitive(false);
+            b.resume_button.set_sensitive(false);
+            b.restart_button.set_sensitive(false);
             b.watched_button.set_sensitive(false);
             b.spinner.start();
             if !same_item {
@@ -866,21 +978,82 @@ fn load_episode_season_shelf(
     });
 }
 
+fn video_quality_badge(item: &BaseItemDto) -> Option<String> {
+    let source = item.media_sources.as_ref()?.first()?;
+    let video = source
+        .media_streams
+        .as_ref()?
+        .iter()
+        .find(|stream| stream.stream_type == "Video")?;
+    let height = video.height.unwrap_or(0);
+    let width = video.width.unwrap_or(0);
+    let res = if width >= 3800 || height >= 2100 {
+        Some("4K")
+    } else if width >= 1900 || height >= 1000 {
+        Some("1080p")
+    } else if width >= 1200 || height >= 700 {
+        Some("720p")
+    } else if height > 0 {
+        Some("SD")
+    } else {
+        None
+    };
+    let codec = video
+        .codec
+        .as_deref()
+        .and_then(|c| match c.to_ascii_lowercase().as_str() {
+            "hevc" | "h265" => Some("HEVC"),
+            "av1" => Some("AV1"),
+            "h264" => Some("H.264"),
+            "vp9" => Some("VP9"),
+            _ => None,
+        });
+    match (res, codec) {
+        (Some(r), Some(c)) => Some(format!("{r} · {c}")),
+        (Some(r), None) => Some(r.to_string()),
+        (None, Some(c)) => Some(c.to_string()),
+        (None, None) => None,
+    }
+}
+
 fn build_detail_header() -> HeaderWidgets {
     let poster = AsyncImage::new();
     let poster_layout = DetailPoster::new(&poster.picture);
 
-    let title_label = gtk::Button::new();
-    title_label.set_halign(gtk::Align::Fill);
-    title_label.set_hexpand(true);
-    title_label.set_has_frame(false);
-    title_label.add_css_class("flat");
-    title_label.add_css_class("title-1");
-    title_label.add_css_class("heading");
-    title_label.add_css_class("media-page-title");
+    let breadcrumb_icon = gtk::Image::from_icon_name("go-previous-symbolic");
+    breadcrumb_icon.set_pixel_size(14);
+    let breadcrumb_label = gtk::Label::new(None);
+    breadcrumb_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    let breadcrumb_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    breadcrumb_box.append(&breadcrumb_icon);
+    breadcrumb_box.append(&breadcrumb_label);
+    let series_breadcrumb = gtk::Button::new();
+    series_breadcrumb.set_child(Some(&breadcrumb_box));
+    series_breadcrumb.set_has_frame(false);
+    series_breadcrumb.add_css_class("flat");
+    series_breadcrumb.add_css_class("media-breadcrumb");
+    series_breadcrumb.set_halign(gtk::Align::Start);
+    series_breadcrumb.set_cursor_from_name(Some("pointer"));
+    series_breadcrumb.set_tooltip_text(Some("Open series"));
+    series_breadcrumb.set_visible(false);
 
-    let meta_label = metadata_label();
-    let meta_second_label = metadata_label();
+    let kicker_label = gtk::Label::new(None);
+    kicker_label.set_xalign(0.0);
+    kicker_label.add_css_class("media-kicker");
+    kicker_label.set_visible(false);
+
+    let title_label = gtk::Label::new(None);
+    title_label.set_xalign(0.0);
+    title_label.set_hexpand(true);
+    title_label.set_wrap(true);
+    title_label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    title_label.add_css_class("title-1");
+
+    let meta_chips = adw::WrapBox::new();
+    meta_chips.set_child_spacing(8);
+    meta_chips.set_line_spacing(8);
+    meta_chips.set_halign(gtk::Align::Start);
+    meta_chips.set_visible(false);
 
     let play_button = primary_pill_button("Play");
     play_button.set_sensitive(false);
@@ -888,33 +1061,44 @@ fn build_detail_header() -> HeaderWidgets {
     let resume_button = primary_pill_button("Resume");
     resume_button.set_visible(false);
 
+    let restart_button = gtk::Button::with_label("Start Over");
+    restart_button.add_css_class("media-action-secondary");
+    restart_button.set_halign(gtk::Align::Start);
+    restart_button.set_valign(gtk::Align::Center);
+    restart_button.set_visible(false);
+
     let watched_button = gtk::Button::new();
     watched_button.add_css_class("circular");
     watched_button.set_halign(gtk::Align::Start);
-    watched_button.set_size_request(48, 48);
+    watched_button.set_valign(gtk::Align::Center);
+    watched_button.set_size_request(44, 44);
     watched_button.set_sensitive(false);
 
     let spinner = gtk::Spinner::new();
     spinner.set_halign(gtk::Align::Start);
+    spinner.set_valign(gtk::Align::Center);
 
     let buttons = adw::WrapBox::new();
-    buttons.set_child_spacing(8);
-    buttons.set_line_spacing(8);
+    buttons.set_child_spacing(10);
+    buttons.set_line_spacing(10);
+    buttons.set_margin_top(6);
     buttons.append(&play_button);
     buttons.append(&resume_button);
+    buttons.append(&restart_button);
     buttons.append(&watched_button);
     buttons.append(&spinner);
 
     let info = gtk::Box::new(gtk::Orientation::Vertical, 10);
     info.set_vexpand(false);
     info.set_hexpand(true);
-    info.set_valign(gtk::Align::Start);
+    info.set_valign(gtk::Align::Center);
+    info.append(&series_breadcrumb);
+    info.append(&kicker_label);
     info.append(&title_label);
-    info.append(&meta_label);
-    info.append(&meta_second_label);
+    info.append(&meta_chips);
     info.append(&buttons);
 
-    let header = gtk::Box::new(gtk::Orientation::Horizontal, 24);
+    let header = gtk::Box::new(gtk::Orientation::Horizontal, 28);
     header.set_hexpand(true);
     header.append(&poster_layout.frame);
     header.append(&info);
@@ -923,14 +1107,129 @@ fn build_detail_header() -> HeaderWidgets {
         header,
         poster,
         poster_layout,
+        series_breadcrumb,
+        breadcrumb_label,
+        kicker_label,
         title_label,
-        meta_label,
-        meta_second_label,
+        meta_chips,
         play_button,
         resume_button,
+        restart_button,
         watched_button,
         spinner,
     }
+}
+
+fn track_dropdown(labels: &[String], selected: u32) -> gtk::DropDown {
+    let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let model = gtk::StringList::new(&label_refs);
+    let dropdown = gtk::DropDown::new(Some(model), gtk::Expression::NONE);
+    dropdown.set_hexpand(true);
+    dropdown.set_halign(gtk::Align::Fill);
+
+    let button_factory = gtk::SignalListItemFactory::new();
+    button_factory.connect_setup(|_, list_item| {
+        let Some(list_item) = list_item.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let label = gtk::Label::new(None);
+        label.set_xalign(0.0);
+        label.set_hexpand(true);
+        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        label.set_max_width_chars(1);
+        list_item.set_child(Some(&label));
+    });
+    button_factory.connect_bind(|_, list_item| {
+        let Some(list_item) = list_item.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let Some(label) = list_item.child().and_downcast::<gtk::Label>() else {
+            return;
+        };
+        let text = list_item
+            .item()
+            .and_downcast::<gtk::StringObject>()
+            .map(|s| s.string().to_string())
+            .unwrap_or_default();
+        label.set_text(&text);
+    });
+    dropdown.set_factory(Some(&button_factory));
+
+    let list_factory = gtk::SignalListItemFactory::new();
+    list_factory.connect_setup(|_, list_item| {
+        let Some(list_item) = list_item.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let label = gtk::Label::new(None);
+        label.set_xalign(0.0);
+        label.set_hexpand(true);
+        label.set_wrap(true);
+        label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        label.set_max_width_chars(56);
+        let check = gtk::Image::from_icon_name("object-select-symbolic");
+        list_item
+            .bind_property("selected", &check, "opacity")
+            .transform_to(|_, is_selected: bool| Some(if is_selected { 1.0_f64 } else { 0.0_f64 }))
+            .sync_create()
+            .build();
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row.append(&label);
+        row.append(&check);
+        list_item.set_child(Some(&row));
+    });
+    list_factory.connect_bind(|_, list_item| {
+        let Some(list_item) = list_item.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let Some(row) = list_item.child().and_downcast::<gtk::Box>() else {
+            return;
+        };
+        let Some(label) = row.first_child().and_downcast::<gtk::Label>() else {
+            return;
+        };
+        let text = list_item
+            .item()
+            .and_downcast::<gtk::StringObject>()
+            .map(|s| s.string().to_string())
+            .unwrap_or_default();
+        label.set_text(&text);
+    });
+    dropdown.set_list_factory(Some(&list_factory));
+
+    dropdown.set_selected(selected);
+    let sync_tooltip = |dd: &gtk::DropDown| {
+        let tip = dd
+            .selected_item()
+            .and_downcast::<gtk::StringObject>()
+            .map(|s| s.string().to_string())
+            .filter(|s| !s.is_empty());
+        dd.set_tooltip_text(tip.as_deref());
+    };
+    sync_tooltip(&dropdown);
+    dropdown.connect_selected_notify(sync_tooltip);
+    dropdown
+}
+
+fn track_card(icon_name: &str, title: &str) -> (gtk::Box, gtk::Box) {
+    let icon = gtk::Image::from_icon_name(icon_name);
+    icon.set_pixel_size(15);
+    icon.add_css_class("dim-label");
+    let label = gtk::Label::new(Some(title));
+    label.set_xalign(0.0);
+    label.add_css_class("media-track-label");
+    let heading = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    heading.append(&icon);
+    heading.append(&label);
+
+    let slot = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    slot.set_hexpand(true);
+
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    card.set_hexpand(true);
+    card.set_visible(false);
+    card.append(&heading);
+    card.append(&slot);
+    (card, slot)
 }
 
 fn build_detail_body() -> BodyWidgets {
@@ -940,43 +1239,55 @@ fn build_detail_body() -> BodyWidgets {
     overview_label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     overview_label.set_halign(gtk::Align::Fill);
     overview_label.set_vexpand(false);
+    overview_label.add_css_class("media-overview");
 
-    let audio_label = section("Audio");
-    let subtitle_label = section("Subtitles");
-    let audio_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    let subtitle_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    audio_box.set_visible(false);
-    subtitle_box.set_visible(false);
+    let about_section = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    about_section.append(&section("Overview"));
+    about_section.append(&overview_label);
+    about_section.set_visible(false);
 
-    let tracks = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    tracks.append(&audio_label);
-    tracks.append(&audio_box);
-    tracks.append(&subtitle_label);
-    tracks.append(&subtitle_box);
+    let (audio_card, audio_box) = track_card("audio-speakers-symbolic", "AUDIO");
+    let (subtitle_card, subtitle_box) = track_card("media-view-subtitles-symbolic", "SUBTITLES");
+
+    let track_grid = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+    track_grid.set_hexpand(true);
+    track_grid.set_halign(gtk::Align::Fill);
+    track_grid.set_homogeneous(true);
+    track_grid.append(&audio_card);
+    track_grid.append(&subtitle_card);
+
+    let tracks_section = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    tracks_section.append(&section("Playback Tracks"));
+    tracks_section.append(&track_grid);
+    tracks_section.set_visible(false);
 
     let season_label = section("More from this season");
     season_label.set_visible(false);
-    let season_strip = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    season_strip.set_margin_bottom(20);
+    let season_strip = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+    season_strip.set_margin_top(4);
+    season_strip.set_margin_bottom(14);
+    season_strip.set_margin_start(2);
+    season_strip.set_margin_end(2);
     let season_scroller = gtk::ScrolledWindow::new();
     season_scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
-    season_scroller.set_size_request(-1, 180);
+    season_scroller.set_propagate_natural_height(true);
     season_scroller.set_child(Some(&season_strip));
     season_scroller.set_visible(false);
 
-    let trickplay_label = section("Preview");
+    let trickplay_label = section("Scenes");
     trickplay_label.set_visible(false);
     let trickplay_scroller = gtk::ScrolledWindow::new();
     trickplay_scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
+    trickplay_scroller.set_propagate_natural_height(true);
     trickplay_scroller.set_halign(gtk::Align::Fill);
     trickplay_scroller.set_visible(false);
-    let trickplay_strip = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let trickplay_strip = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    trickplay_strip.set_margin_bottom(10);
     trickplay_scroller.set_child(Some(&trickplay_strip));
 
-    let body = gtk::Box::new(gtk::Orientation::Vertical, 18);
-    body.append(&section("About"));
-    body.append(&overview_label);
-    body.append(&tracks);
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 22);
+    body.append(&about_section);
+    body.append(&tracks_section);
     body.append(&season_label);
     body.append(&season_scroller);
     body.append(&trickplay_label);
@@ -984,8 +1295,13 @@ fn build_detail_body() -> BodyWidgets {
 
     BodyWidgets {
         body,
+        about_section,
         overview_label,
+        tracks_section,
+        track_grid,
+        audio_card,
         audio_box,
+        subtitle_card,
         subtitle_box,
         season_label,
         season_strip,
@@ -996,22 +1312,13 @@ fn build_detail_body() -> BodyWidgets {
     }
 }
 
-fn metadata_label() -> gtk::Label {
-    let label = gtk::Label::new(None);
-    label.set_xalign(0.0);
-    label.set_wrap(true);
-    label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-    label.add_css_class("dim-label");
-    label
-}
-
 fn primary_pill_button(label: &str) -> gtk::Button {
     let button = gtk::Button::new();
     set_play_button_content(&button, label);
     button.add_css_class("suggested-action");
     button.add_css_class("pill");
     button.set_halign(gtk::Align::Start);
-    button.set_size_request(-1, 48);
+    button.set_size_request(-1, 44);
     button
 }
 
@@ -1024,12 +1331,13 @@ fn wire_detail_actions(
     open_item: &Rc<RefCell<Option<Navigate>>>,
     play_whole_series: &Rc<Cell<bool>>,
 ) {
-    let (title_button, play_button, resume_button, watched_button) = {
+    let (breadcrumb_button, play_button, resume_button, restart_button, watched_button) = {
         let b = inner.borrow();
         (
-            b.title_label.clone(),
+            b.series_breadcrumb.clone(),
             b.play_button.clone(),
             b.resume_button.clone(),
+            b.restart_button.clone(),
             b.watched_button.clone(),
         )
     };
@@ -1037,7 +1345,7 @@ fn wire_detail_actions(
     {
         let play_state = play_state.clone();
         let open_item = open_item.clone();
-        title_button.connect_clicked(move |_| {
+        breadcrumb_button.connect_clicked(move |_| {
             let target = {
                 let state = play_state.borrow();
                 state
@@ -1052,7 +1360,11 @@ fn wire_detail_actions(
         });
     }
 
-    for (button, resume) in [(play_button, false), (resume_button, true)] {
+    for (button, resume) in [
+        (play_button, false),
+        (resume_button, true),
+        (restart_button, false),
+    ] {
         let api = api.clone();
         let playback = playback.clone();
         let inner_weak = Rc::downgrade(inner);
@@ -1167,6 +1479,8 @@ fn trigger_play(
         }
         b.busy.set(true);
         b.play_button.set_sensitive(false);
+        b.resume_button.set_sensitive(false);
+        b.restart_button.set_sensitive(false);
         b.spinner.start();
     }
     drop(inner_rc);
@@ -1216,6 +1530,8 @@ fn trigger_play(
             let b = inner_rc.borrow();
             b.busy.set(false);
             b.play_button.set_sensitive(true);
+            b.resume_button.set_sensitive(true);
+            b.restart_button.set_sensitive(true);
             b.spinner.stop();
         }
         if api.generation() == generation {
@@ -1232,7 +1548,8 @@ fn section(text: &str) -> gtk::Label {
     label.set_xalign(0.0);
     label.add_css_class("title-3");
     label.add_css_class("heading");
-    label.set_margin_top(8);
+    label.add_css_class("media-section-title");
+    label.set_margin_top(4);
     label
 }
 
@@ -1398,6 +1715,89 @@ mod artwork_layout_tests {
         assert!(
             poster.height() > poster.width(),
             "switching back to a movie retained the episode aspect ratio"
+        );
+        window.close();
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn long_track_labels_do_not_stretch_detail_page_horizontally() {
+        adw::init().unwrap();
+        let (api, _) = Api::new(crate::api::Client::new("http://127.0.0.1:1", "test".into()));
+        let view = DetailView::new(api.clone(), PlaybackManager::new());
+        let movie = BaseItemDto {
+            id: Some("movie-1".into()),
+            name: Some("Властелин колец: братство кольца".into()),
+            type_field: Some("Movie".into()),
+            overview: Some(
+                "Фродо Бэггинс отправляется в необыкновенное путешествие, чтобы уничтожить кольцо Саурона. Он пройдет путь от безмятежной деревни хоббитов до дымящихся пустошей Мордора."
+                    .into(),
+            ),
+            primary_image_aspect_ratio: Some(2.0 / 3.0),
+            media_sources: Some(vec![MediaSourceInfo {
+                id: Some("src-1".into()),
+                media_streams: Some(vec![
+                    MediaStream {
+                        stream_type: "Audio".into(),
+                        index: Some(1),
+                        display_title: Some(
+                            "Dub, Мосфильм-Мастер + Позитив Мультимедиа - Russian - Dolby Digital - 5.1 - Default"
+                                .into(),
+                        ),
+                        is_default: Some(true),
+                        ..Default::default()
+                    },
+                    MediaStream {
+                        stream_type: "Subtitle".into(),
+                        index: Some(2),
+                        display_title: Some(
+                            "Russian Full Extended Commentary + Forced Signs & Songs (ASS)"
+                                .into(),
+                        ),
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        view.inner
+            .borrow_mut()
+            .populate(&api, &movie, &view.play_state);
+
+        let window = gtk::Window::builder()
+            .default_width(1280)
+            .default_height(900)
+            .child(&view.widget)
+            .build();
+        window.present();
+        settle();
+        window.allocate(1280, 900, -1, None);
+        view.widget.allocate(1280, 900, -1, None);
+        settle();
+
+        let (overview_w, audio_w, sub_w, hadj_upper, hadj_page) = {
+            let b = view.inner.borrow();
+            let hadj = b.page.scroll.hadjustment();
+            (
+                b.overview_label.width(),
+                b.audio_card.width(),
+                b.subtitle_card.width(),
+                hadj.upper(),
+                hadj.page_size(),
+            )
+        };
+        assert!(
+            hadj_upper <= hadj_page + 1.0,
+            "detail page overflowed horizontally: upper={hadj_upper}, page={hadj_page}, overview_w={overview_w}, audio_w={audio_w}, sub_w={sub_w}"
+        );
+        assert!(
+            overview_w <= 1120,
+            "overview stretched beyond clamp width: overview_w={overview_w}"
+        );
+        assert!(
+            audio_w + sub_w <= 1120,
+            "track dropdowns stretched beyond clamp width: audio_w={audio_w}, sub_w={sub_w}"
         );
         window.close();
     }

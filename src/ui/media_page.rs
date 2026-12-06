@@ -33,7 +33,43 @@ impl PageLoad {
 pub struct MediaPage {
     pub widget: adw::BreakpointBin,
     pub scroll: gtk::ScrolledWindow,
+    small_breakpoint: adw::Breakpoint,
     state: Rc<PageState>,
+}
+
+/// Build clean typographic metadata items for media page heroes without heavy boxes.
+pub fn meta_chip(text: &str) -> gtk::Label {
+    let label = gtk::Label::new(Some(text));
+    label.add_css_class("media-meta-text");
+    label.add_css_class("numeric");
+    label
+}
+
+pub fn meta_chip_rating(rating: f64) -> gtk::Label {
+    let label = gtk::Label::new(Some(&format!("★ {rating:.1}")));
+    label.add_css_class("media-meta-rating");
+    label.add_css_class("numeric");
+    label
+}
+
+pub fn meta_chip_badge(text: &str) -> gtk::Label {
+    let label = gtk::Label::new(Some(text));
+    label.add_css_class("media-meta-badge");
+    label.add_css_class("numeric");
+    label
+}
+
+pub fn meta_chip_accent(text: &str) -> gtk::Label {
+    let label = gtk::Label::new(Some(text));
+    label.add_css_class("media-meta-accent");
+    label.add_css_class("numeric");
+    label
+}
+
+pub fn meta_separator() -> gtk::Label {
+    let label = gtk::Label::new(Some("·"));
+    label.add_css_class("media-meta-text");
+    label
 }
 
 struct PageState {
@@ -59,16 +95,16 @@ impl MediaPage {
         body.set_valign(gtk::Align::Start);
         let document = gtk::Box::new(gtk::Orientation::Vertical, 20);
         document.set_valign(gtk::Align::Start);
-        document.set_margin_top(24);
-        document.set_margin_bottom(32);
-        document.set_margin_start(16);
-        document.set_margin_end(16);
+        document.set_margin_top(28);
+        document.set_margin_bottom(40);
+        document.set_margin_start(20);
+        document.set_margin_end(20);
         document.append(heading);
         document.append(body);
         let clamp = adw::Clamp::new();
         let width = match &layout {
-            PageLayout::Text => 730,
-            PageLayout::Illustrated(_) => 1100,
+            PageLayout::Text => 920,
+            PageLayout::Illustrated(_) => 1120,
         };
         clamp.set_maximum_size(width);
         clamp.set_tightening_threshold(width);
@@ -94,10 +130,27 @@ impl MediaPage {
         widget.set_hexpand(true);
         widget.set_vexpand(true);
         widget.set_child(Some(&layers));
+        let illustrated_artwork = match layout {
+            PageLayout::Illustrated(artwork) => Some(artwork),
+            PageLayout::Text => None,
+        };
+        if let Some(artwork) = &illustrated_artwork {
+            let compact =
+                adw::Breakpoint::new(adw::BreakpointCondition::parse("max-width: 760px").unwrap());
+            compact.add_setter(
+                heading,
+                "orientation",
+                Some(&gtk::Orientation::Vertical.to_value()),
+            );
+            compact.add_setter(heading, "spacing", Some(&18i32.to_value()));
+            compact.add_setter(artwork, "visible-child-name", Some(&"narrow".to_value()));
+            widget.add_breakpoint(compact);
+        }
         let small =
             adw::Breakpoint::new(adw::BreakpointCondition::parse("max-width: 600px").unwrap());
-        small.add_setter(&document, "margin-start", Some(&8i32.to_value()));
-        small.add_setter(&document, "margin-end", Some(&8i32.to_value()));
+        small.add_setter(&document, "margin-start", Some(&10i32.to_value()));
+        small.add_setter(&document, "margin-end", Some(&10i32.to_value()));
+        small.add_setter(&document, "margin-top", Some(&14i32.to_value()));
         small.add_setter(
             heading,
             "css-classes",
@@ -108,21 +161,20 @@ impl MediaPage {
             "css-classes",
             Some(&["media-page-sections", "compact"].to_value()),
         );
-        widget.add_breakpoint(small);
-        if let PageLayout::Illustrated(artwork) = layout {
-            let compact =
-                adw::Breakpoint::new(adw::BreakpointCondition::parse("max-width: 760px").unwrap());
-            compact.add_setter(
+        if let Some(artwork) = &illustrated_artwork {
+            small.add_setter(
                 heading,
                 "orientation",
                 Some(&gtk::Orientation::Vertical.to_value()),
             );
-            compact.add_setter(&artwork, "visible-child-name", Some(&"narrow".to_value()));
-            widget.add_breakpoint(compact);
+            small.add_setter(heading, "spacing", Some(&16i32.to_value()));
+            small.add_setter(artwork, "visible-child-name", Some(&"narrow".to_value()));
         }
+        widget.add_breakpoint(small.clone());
         Self {
             widget,
             scroll,
+            small_breakpoint: small,
             state: Rc::new(PageState {
                 background,
                 image,
@@ -131,6 +183,17 @@ impl MediaPage {
                 source: RefCell::new(None),
             }),
         }
+    }
+
+    pub fn connect_compact<F>(&self, on_change: F)
+    where
+        F: Fn(bool) + 'static,
+    {
+        let on_change = Rc::new(on_change);
+        let on_apply = on_change.clone();
+        self.small_breakpoint.connect_apply(move |_| on_apply(true));
+        self.small_breakpoint
+            .connect_unapply(move |_| on_change(false));
     }
 
     pub fn begin(&self, api: &Api, item_id: &str) -> PageLoad {
@@ -205,7 +268,9 @@ mod background_imp {
     pub struct PageBackground {
         pub picture: OnceCell<gtk::Picture>,
         pub fade: Cell<f64>,
+        pub reveal: Cell<f64>,
         pub animation: OnceCell<adw::TimedAnimation>,
+        pub reveal_animation: OnceCell<adw::TimedAnimation>,
     }
 
     #[glib::object_subclass]
@@ -220,7 +285,7 @@ mod background_imp {
             (0, 0, -1, -1)
         }
         fn size_allocate(&self, width: i32, _: i32, _: i32) {
-            let target = (f64::from((width - 1500).max(0)) / 320.0).clamp(0.0, 1.0);
+            let target = (f64::from((width - 1800).max(0)) / 360.0).clamp(0.0, 1.0);
             if let Some(animation) = self.animation.get() {
                 if (animation.value_to() - target).abs() > f64::EPSILON {
                     let from = animation.value();
@@ -244,32 +309,58 @@ mod background_imp {
             if iw <= 0 || ih <= 0 || width <= 0.0 || height <= 0.0 {
                 return;
             }
-            let image_width = width.min(1500.0);
+            let opacity = (0.40 * self.reveal.get() as f32).clamp(0.0, 0.40);
+            if opacity <= 0.001 {
+                return;
+            }
+            let image_width = width.min(1800.0);
             let image_height = image_width * ih as f32 / iw as f32;
             let x = (width - image_width) / 2.0;
             snapshot.push_clip(&bounds);
             snapshot.save();
             snapshot.translate(&gtk::graphene::Point::new(x, 0.0));
-            snapshot.push_opacity(0.7);
+            snapshot.push_opacity(opacity as f64);
             paintable.snapshot(snapshot, image_width as f64, image_height as f64);
             snapshot.pop();
             snapshot.restore();
+
             let visible = image_height.min(height);
             let mut clear = color;
             clear.set_alpha(0.0);
+            let mut mid = color;
+            mid.set_alpha(0.76);
+            let mut top_soft = color;
+            top_soft.set_alpha(0.45);
+
+            // Soft top veil so hero typography stays high-contrast without an outer box.
+            let top_band = (visible * 0.24).min(110.0);
             snapshot.append_linear_gradient(
-                &gtk::graphene::Rect::new(x, visible * 0.5, image_width, visible * 0.5),
-                &gtk::graphene::Point::new(x, visible * 0.5),
+                &gtk::graphene::Rect::new(x, 0.0, image_width, top_band),
+                &gtk::graphene::Point::new(x, 0.0),
+                &gtk::graphene::Point::new(x, top_band),
+                &[
+                    gtk::gsk::ColorStop::new(0.0, top_soft),
+                    gtk::gsk::ColorStop::new(1.0, clear),
+                ],
+            );
+
+            // Smooth bottom dissolve into solid window background.
+            let fade_start = visible * 0.18;
+            snapshot.append_linear_gradient(
+                &gtk::graphene::Rect::new(x, fade_start, image_width, visible - fade_start),
+                &gtk::graphene::Point::new(x, fade_start),
                 &gtk::graphene::Point::new(x, visible),
                 &[
                     gtk::gsk::ColorStop::new(0.0, clear),
+                    gtk::gsk::ColorStop::new(0.55, mid),
                     gtk::gsk::ColorStop::new(1.0, color),
                 ],
             );
+
             let strength = (self.fade.get() as f32)
-                .min(((width - image_width).max(0.0) / 320.0).clamp(0.0, 1.0));
+                .min(((width - image_width).max(0.0) / 360.0).clamp(0.0, 1.0));
             if strength > 0.0 {
-                let band = (image_width * 0.04).min(60.0) * strength;
+                let band = (image_width * 0.08).min(120.0) * strength;
                 let mut edge = color;
                 edge.set_alpha(strength);
                 for (start, end) in [(x, x + band), (x + image_width, x + image_width - band)] {
@@ -303,21 +394,45 @@ impl PageBackground {
         widget.set_vexpand(true);
         widget.imp().picture.set(picture.clone()).unwrap();
         let weak = widget.downgrade();
-        picture.connect_paintable_notify(move |_| {
-            if let Some(widget) = weak.upgrade() {
-                widget.queue_draw();
-            }
-        });
-        let weak = widget.downgrade();
         let target = adw::CallbackAnimationTarget::new(move |value| {
             if let Some(widget) = weak.upgrade() {
                 widget.imp().fade.set(value);
                 widget.queue_draw();
             }
         });
-        let animation = adw::TimedAnimation::new(&widget, 0.0, 0.0, 120, target);
+        let animation = adw::TimedAnimation::new(&widget, 0.0, 0.0, 140, target);
         animation.set_easing(adw::Easing::EaseOutCubic);
         widget.imp().animation.set(animation).unwrap();
+
+        let weak = widget.downgrade();
+        let reveal_target = adw::CallbackAnimationTarget::new(move |value| {
+            if let Some(widget) = weak.upgrade() {
+                widget.imp().reveal.set(value);
+                widget.queue_draw();
+            }
+        });
+        let reveal_animation = adw::TimedAnimation::new(&widget, 0.0, 1.0, 220, reveal_target);
+        reveal_animation.set_easing(adw::Easing::EaseOutCubic);
+        widget.imp().reveal_animation.set(reveal_animation).unwrap();
+
+        let weak = widget.downgrade();
+        picture.connect_paintable_notify(move |picture| {
+            let Some(widget) = weak.upgrade() else {
+                return;
+            };
+            if let Some(anim) = widget.imp().reveal_animation.get() {
+                anim.pause();
+                if picture.paintable().is_some() {
+                    widget.imp().reveal.set(0.0);
+                    anim.set_value_from(0.0);
+                    anim.set_value_to(1.0);
+                    anim.play();
+                } else {
+                    widget.imp().reveal.set(0.0);
+                }
+            }
+            widget.queue_draw();
+        });
         widget
     }
 }
@@ -328,6 +443,7 @@ mod artwork_imp {
         pub picture: OnceCell<gtk::Picture>,
         pub ratio: Cell<f64>,
         pub preferred_width: Cell<i32>,
+        pub min_width: Cell<i32>,
     }
     impl Default for ArtworkFrame {
         fn default() -> Self {
@@ -335,6 +451,7 @@ mod artwork_imp {
                 picture: OnceCell::new(),
                 ratio: Cell::new(2.0 / 3.0),
                 preferred_width: Cell::new(240),
+                min_width: Cell::new(0),
             }
         }
     }
@@ -358,16 +475,19 @@ mod artwork_imp {
             gtk::SizeRequestMode::HeightForWidth
         }
         fn measure(&self, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
+            let preferred = self.preferred_width.get();
+            let min_width = self.min_width.get().clamp(0, preferred);
+            let ratio = self.ratio.get();
             if orientation == gtk::Orientation::Horizontal {
-                (0, self.preferred_width.get(), -1, -1)
+                (min_width, preferred, -1, -1)
+            } else if for_size < 0 {
+                let min_height = (min_width as f64 / ratio).round() as i32;
+                let nat_height = (preferred as f64 / ratio).round() as i32;
+                (min_height, nat_height, -1, -1)
             } else {
-                let width = if for_size < 0 {
-                    self.preferred_width.get()
-                } else {
-                    for_size.min(self.preferred_width.get())
-                };
-                let height = (width as f64 / self.ratio.get()).round() as i32;
-                (if for_size < 0 { 0 } else { height }, height, -1, -1)
+                let width = for_size.clamp(min_width, preferred);
+                let height = (width as f64 / ratio).round() as i32;
+                (height, height, -1, -1)
             }
         }
         fn size_allocate(&self, width: i32, height: i32, _: i32) {
@@ -380,7 +500,7 @@ mod artwork_imp {
             let obj = self.obj();
             let bounds =
                 gtk::graphene::Rect::new(0.0, 0.0, obj.width() as f32, obj.height() as f32);
-            snapshot.push_rounded_clip(&gtk::gsk::RoundedRect::from_rect(bounds, 8.0));
+            snapshot.push_rounded_clip(&gtk::gsk::RoundedRect::from_rect(bounds, 12.0));
             obj.snapshot_child(self.picture.get().unwrap(), snapshot);
             snapshot.pop();
         }
@@ -413,6 +533,11 @@ impl ArtworkFrame {
         } else {
             2.0 / 3.0
         });
+        self.queue_resize();
+    }
+
+    pub fn set_min_width(&self, min_width: i32) {
+        self.imp().min_width.set(min_width.max(0));
         self.queue_resize();
     }
 }

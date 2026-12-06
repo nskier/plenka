@@ -4,14 +4,15 @@ use std::rc::Rc;
 use adw::glib;
 use adw::gtk;
 use adw::gtk::prelude::*;
-use adw::prelude::*;
 use async_channel::bounded;
 
 use crate::api::models::BaseItemDto;
 use crate::api::Api;
 use crate::ui::async_image::AsyncImage;
 use crate::ui::media::{fully_watched, rounded_image_frame, WatchedIndicator};
-use crate::ui::media_page::{MediaPage, PageLayout};
+use crate::ui::media_page::{
+    meta_chip, meta_chip_accent, meta_separator, ArtworkFrame, MediaPage, PageLayout,
+};
 use crate::ui::{card, runtime, Navigate};
 
 struct ThumbnailEntry {
@@ -22,8 +23,9 @@ struct ThumbnailEntry {
     compact_height: i32,
 }
 
-/// Shared responsive thumbnail tracker attached to a single `adw::BreakpointBin`
-/// rather than allocating a `BreakpointBin` per episode row.
+/// Shared responsive thumbnail tracker hooked into `MediaPage`'s compact
+/// breakpoint so it never clashes with page breakpoints or allocates a
+/// `BreakpointBin` per episode row.
 #[derive(Clone)]
 pub(super) struct CompactThumbnails {
     compact: Rc<Cell<bool>>,
@@ -31,22 +33,13 @@ pub(super) struct CompactThumbnails {
 }
 
 impl CompactThumbnails {
-    pub(super) fn new(bin: &adw::BreakpointBin) -> Self {
+    pub(super) fn new(page: &MediaPage) -> Self {
         let compact = Rc::new(Cell::new(false));
         let entries = Rc::new(RefCell::new(Vec::new()));
         let tracker = Self { compact, entries };
 
-        let breakpoint =
-            adw::Breakpoint::new(adw::BreakpointCondition::parse("max-width: 460px").unwrap());
-        {
-            let tracker = tracker.clone();
-            breakpoint.connect_apply(move |_| tracker.set_compact(true));
-        }
-        {
-            let tracker = tracker.clone();
-            breakpoint.connect_unapply(move |_| tracker.set_compact(false));
-        }
-        bin.add_breakpoint(breakpoint);
+        let tracker_cb = tracker.clone();
+        page.connect_compact(move |is_compact| tracker_cb.set_compact(is_compact));
         tracker
     }
 
@@ -72,8 +65,8 @@ impl CompactThumbnails {
     }
 
     fn register(&self, frame: &gtk::Overlay, full_width: i32, full_height: i32, aspect_ratio: f32) {
-        let compact_width = 80;
-        let compact_height = (80.0 / aspect_ratio).round() as i32;
+        let compact_width = 112;
+        let compact_height = (112.0 / aspect_ratio).round() as i32;
         if self.compact.get() {
             frame.set_size_request(compact_width, compact_height);
         }
@@ -94,60 +87,148 @@ pub struct SeasonView {
     api: Api,
     page: MediaPage,
     compact_thumbs: CompactThumbnails,
+    poster: AsyncImage,
+    breadcrumb: gtk::Button,
+    breadcrumb_label: gtk::Label,
+    series_target: Rc<RefCell<Option<(String, String)>>>,
     title: gtk::Label,
-    subtitle: gtk::Label,
+    meta_chips: adw::WrapBox,
+    episodes_summary: gtk::Label,
     episodes: gtk::ListBox,
     spinner: gtk::Spinner,
-    navigate: RefCell<Option<Navigate>>,
+    navigate: Rc<RefCell<Option<Navigate>>>,
 }
 
 impl SeasonView {
     pub fn new(api: Api) -> Self {
+        crate::ui::style::ensure_registered();
+
+        let poster = AsyncImage::new();
+        let wide_poster = ArtworkFrame::new(&poster.picture);
+        wide_poster.set_shape(180, 2.0 / 3.0);
+        wide_poster.set_min_width(180);
+        let narrow_picture = gtk::Picture::new();
+        poster
+            .picture
+            .bind_property("paintable", &narrow_picture, "paintable")
+            .sync_create()
+            .build();
+        let narrow_poster = ArtworkFrame::new(&narrow_picture);
+        narrow_poster.set_shape(150, 2.0 / 3.0);
+        let poster_stack = gtk::Stack::new();
+        poster_stack.set_hhomogeneous(false);
+        poster_stack.set_vhomogeneous(false);
+        poster_stack.set_halign(gtk::Align::Start);
+        poster_stack.set_valign(gtk::Align::Center);
+        poster_stack.add_named(&wide_poster, Some("wide"));
+        poster_stack.add_named(&narrow_poster, Some("narrow"));
+        poster_stack.set_visible_child_name("wide");
+
+        let crumb_icon = gtk::Image::from_icon_name("go-previous-symbolic");
+        crumb_icon.set_pixel_size(14);
+        let breadcrumb_label = gtk::Label::new(None);
+        breadcrumb_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let crumb_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        crumb_box.append(&crumb_icon);
+        crumb_box.append(&breadcrumb_label);
+        let breadcrumb = gtk::Button::new();
+        breadcrumb.set_child(Some(&crumb_box));
+        breadcrumb.set_has_frame(false);
+        breadcrumb.add_css_class("flat");
+        breadcrumb.add_css_class("media-breadcrumb");
+        breadcrumb.set_halign(gtk::Align::Start);
+        breadcrumb.set_cursor_from_name(Some("pointer"));
+        breadcrumb.set_visible(false);
+
         let title = gtk::Label::new(None);
         title.set_xalign(0.0);
         title.set_wrap(true);
+        title.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         title.add_css_class("title-1");
-        let subtitle = gtk::Label::new(None);
-        subtitle.set_xalign(0.0);
-        subtitle.set_wrap(true);
-        subtitle.add_css_class("title-3");
+
+        let meta_chips = adw::WrapBox::new();
+        meta_chips.set_child_spacing(8);
+        meta_chips.set_line_spacing(8);
+        meta_chips.set_halign(gtk::Align::Start);
+        meta_chips.set_visible(false);
+
         let spinner = gtk::Spinner::new();
         spinner.set_halign(gtk::Align::Start);
+
         let episodes_title = gtk::Label::new(Some("Episodes"));
         episodes_title.set_xalign(0.0);
-        episodes_title.add_css_class("title-2");
+        episodes_title.set_hexpand(true);
+        episodes_title.add_css_class("title-3");
         episodes_title.add_css_class("heading");
+        episodes_title.add_css_class("media-section-title");
+
+        let episodes_summary = gtk::Label::new(None);
+        episodes_summary.set_xalign(1.0);
+        episodes_summary.add_css_class("dim-label");
+        episodes_summary.add_css_class("numeric");
+
+        let episodes_header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        episodes_header.append(&episodes_title);
+        episodes_header.append(&episodes_summary);
+
         let episodes = gtk::ListBox::new();
         episodes.set_selection_mode(gtk::SelectionMode::None);
-        episodes.add_css_class("boxed-list");
+        episodes.add_css_class("episode-list");
         episodes.set_halign(gtk::Align::Fill);
 
-        let info = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let info = gtk::Box::new(gtk::Orientation::Vertical, 10);
         info.set_hexpand(true);
-        info.set_valign(gtk::Align::Start);
+        info.set_valign(gtk::Align::Center);
+        info.append(&breadcrumb);
         info.append(&title);
-        info.append(&subtitle);
+        info.append(&meta_chips);
         info.append(&spinner);
+
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 24);
+        header.set_hexpand(true);
+        header.append(&poster_stack);
+        header.append(&info);
+
         let body = gtk::Box::new(gtk::Orientation::Vertical, 16);
-        body.append(&episodes_title);
+        body.append(&episodes_header);
         body.append(&episodes);
-        let page = MediaPage::new(&info, &body, PageLayout::Text);
-        let compact_thumbs = CompactThumbnails::new(&page.widget);
+
+        let page = MediaPage::new(&header, &body, PageLayout::Illustrated(poster_stack));
+        let compact_thumbs = CompactThumbnails::new(&page);
 
         let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
         outer.set_vexpand(true);
         outer.append(&page.widget);
+
+        let series_target: Rc<RefCell<Option<(String, String)>>> = Rc::new(RefCell::new(None));
+        let navigate: Rc<RefCell<Option<Navigate>>> = Rc::new(RefCell::new(None));
+        {
+            let target = series_target.clone();
+            let nav = navigate.clone();
+            breadcrumb.connect_clicked(move |_| {
+                let target = target.borrow().clone();
+                let nav = nav.borrow().clone();
+                if let (Some((id, name)), Some(nav)) = (target, nav) {
+                    nav(id, name, "Series".to_string());
+                }
+            });
+        }
 
         Self {
             widget: outer,
             api,
             page,
             compact_thumbs,
+            poster,
+            breadcrumb,
+            breadcrumb_label,
+            series_target,
             title,
-            subtitle,
+            meta_chips,
+            episodes_summary,
             episodes,
             spinner,
-            navigate: RefCell::new(None),
+            navigate,
         }
     }
 
@@ -158,7 +239,14 @@ impl SeasonView {
     pub fn load(&self, season_id: &str, name: &str) {
         let load = self.page.begin(&self.api, season_id);
         self.title.set_text(name);
-        self.subtitle.set_text("");
+        self.breadcrumb.set_visible(false);
+        *self.series_target.borrow_mut() = None;
+        for child in crate::ui::children(&self.meta_chips) {
+            self.meta_chips.remove(&child);
+        }
+        self.meta_chips.set_visible(false);
+        self.episodes_summary.set_text("");
+        self.poster.clear();
         self.spinner.start();
         self.compact_thumbs.clear();
         clear_list(&self.episodes);
@@ -186,7 +274,12 @@ impl SeasonView {
 
         let api = self.api.clone();
         let title = self.title.clone();
-        let subtitle = self.subtitle.clone();
+        let breadcrumb = self.breadcrumb.clone();
+        let breadcrumb_label = self.breadcrumb_label.clone();
+        let series_target = self.series_target.clone();
+        let meta_chips = self.meta_chips.clone();
+        let episodes_summary = self.episodes_summary.clone();
+        let poster = self.poster.clone();
         let episodes_list = self.episodes.clone();
         let spinner = self.spinner.clone();
         let navigate = self.navigate.borrow().clone();
@@ -203,10 +296,58 @@ impl SeasonView {
             let Ok((season, series, mut episodes)) = result else {
                 return;
             };
-            title.set_text(series.name.as_deref().unwrap_or_default());
             page.set_item(&api, &series);
-            subtitle.set_text(season.name.as_deref().unwrap_or_default());
+            let series_name = series.name.as_deref().unwrap_or_default();
+            if let Some(series_id) = series.id.as_deref().filter(|id| !id.is_empty()) {
+                if !series_name.is_empty() {
+                    breadcrumb_label.set_text(series_name);
+                    breadcrumb.set_visible(true);
+                    *series_target.borrow_mut() =
+                        Some((series_id.to_string(), series_name.to_string()));
+                }
+            }
+            let season_name = season
+                .name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(series_name);
+            title.set_text(season_name);
+
+            if let Some(id) = season
+                .id
+                .as_deref()
+                .filter(|_| season.image_tag("Primary").is_some())
+            {
+                poster.load_item_image(&api, id, "Primary", season.image_tag("Primary"), 420);
+            } else if let Some(id) = series.id.as_deref() {
+                poster.load_item_image(&api, id, "Primary", series.image_tag("Primary"), 420);
+            }
+
             episodes.sort_by_key(|episode| episode.index_number.unwrap_or(0));
+            let watched_count = episodes.iter().filter(|ep| fully_watched(ep)).count();
+            let total = episodes.len();
+            if total > 0 {
+                meta_chips.append(&meta_chip(&format!(
+                    "{total} {}",
+                    if total == 1 { "Episode" } else { "Episodes" }
+                )));
+                if let Some(year) = season.production_year.or(series.production_year) {
+                    meta_chips.append(&meta_separator());
+                    meta_chips.append(&meta_chip(&year.to_string()));
+                }
+                if watched_count == total {
+                    meta_chips.append(&meta_separator());
+                    meta_chips.append(&meta_chip_accent("Watched"));
+                } else if watched_count > 0 {
+                    meta_chips.append(&meta_separator());
+                    meta_chips.append(&meta_chip_accent(&format!(
+                        "{watched_count} / {total} watched"
+                    )));
+                }
+                meta_chips.set_visible(true);
+                episodes_summary.set_text(&format!("{watched_count} of {total} watched"));
+            }
+
             let image_width = episode_image_width(&episodes);
             let image_aspect_ratio = episode_image_aspect_ratio(&episodes);
             for episode in episodes {
@@ -267,18 +408,58 @@ pub(super) fn episode_row(
     image_frame.add_overlay(&indicator.widget);
     image_frame.set_measure_overlay(&indicator.widget, false);
 
-    let title = gtk::Label::new(Some(&format!(
-        "{}  ·  {}",
-        card::episode_label(episode),
-        episode.name.as_deref().unwrap_or("Episode")
-    )));
+    if !fully_watched(episode) {
+        if let Some(pct) = episode
+            .user_data
+            .as_ref()
+            .and_then(|u| u.played_percentage)
+            .filter(|pct| *pct > 0.0)
+        {
+            let progress = gtk::ProgressBar::new();
+            progress.set_fraction((pct / 100.0).clamp(0.0, 1.0));
+            progress.set_hexpand(true);
+            progress.set_halign(gtk::Align::Fill);
+            progress.set_valign(gtk::Align::End);
+            progress.set_can_target(false);
+            progress.add_css_class("media-card-progress");
+            image_frame.add_overlay(&progress);
+            image_frame.set_measure_overlay(&progress, false);
+        }
+    }
+
+    let kicker_text = episode
+        .index_number
+        .map(|n| format!("EPISODE {n}"))
+        .unwrap_or_else(|| card::episode_label(episode));
+    let kicker = gtk::Label::new(Some(&kicker_text));
+    kicker.set_xalign(0.0);
+    kicker.add_css_class("episode-row-kicker");
+    kicker.add_css_class("numeric");
+
+    let detail_text = episode_detail(episode);
+    let meta_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    if !kicker_text.is_empty() {
+        meta_row.append(&kicker);
+    }
+    if !detail_text.is_empty() {
+        let sep = gtk::Label::new(Some("·"));
+        sep.add_css_class("dim-label");
+        let detail = gtk::Label::new(Some(&detail_text));
+        detail.set_xalign(0.0);
+        detail.add_css_class("dim-label");
+        detail.add_css_class("numeric");
+        if !kicker_text.is_empty() {
+            meta_row.append(&sep);
+        }
+        meta_row.append(&detail);
+    }
+
+    let title = gtk::Label::new(Some(episode.name.as_deref().unwrap_or("Episode")));
     title.set_xalign(0.0);
     title.set_ellipsize(gtk::pango::EllipsizeMode::End);
     title.set_max_width_chars(1);
-    title.add_css_class("heading");
-    let detail = gtk::Label::new(Some(&episode_detail(episode)));
-    detail.set_xalign(0.0);
-    detail.add_css_class("dim-label");
+    title.add_css_class("episode-row-title");
+
     let overview_text = episode
         .overview
         .as_deref()
@@ -291,18 +472,19 @@ pub(super) fn episode_row(
     overview.set_wrap(true);
     overview.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     overview.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    overview.set_lines(3);
+    overview.set_lines(2);
     overview.set_max_width_chars(1);
     overview.add_css_class("dim-label");
     overview.add_css_class("series-episode-overview");
+    overview.set_visible(!overview_text.is_empty());
 
-    let text = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let text = gtk::Box::new(gtk::Orientation::Vertical, 4);
     text.set_hexpand(true);
     text.set_valign(gtk::Align::Center);
+    text.append(&meta_row);
     text.append(&title);
-    text.append(&detail);
     text.append(&overview);
-    let content = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 16);
     content.append(&image_frame);
     content.append(&text);
 
@@ -310,8 +492,10 @@ pub(super) fn episode_row(
     button.set_child(Some(&content));
     button.set_has_frame(false);
     button.add_css_class("flat");
+    button.add_css_class("episode-row-button");
     button.set_hexpand(true);
     button.set_halign(gtk::Align::Fill);
+    button.set_cursor_from_name(Some("pointer"));
     if let Some(nav) = navigate {
         let item_id = episode.id.clone().unwrap_or_default();
         let item_name = episode.name.clone().unwrap_or_default();
@@ -322,6 +506,9 @@ pub(super) fn episode_row(
 
     let watched = gtk::Button::new();
     watched.add_css_class("circular");
+    watched.add_css_class("flat");
+    watched.add_css_class("episode-row-watched");
+    watched.set_margin_end(10);
     watched.set_valign(gtk::Align::Center);
     let indicator_widget = indicator.widget.clone();
     let on_watch_change = media.on_watch_change;
@@ -354,12 +541,12 @@ pub(super) fn episode_row(
     row.set_selectable(false);
     row.set_child(Some(&row_content));
     let id = episode.id.clone().unwrap_or_default();
-    image.load_item_image(api, &id, "Primary", episode.image_tag("Primary"), 240);
+    image.load_item_image(api, &id, "Primary", episode.image_tag("Primary"), 360);
     row
 }
 
 pub(super) fn episode_image_width(episodes: &[BaseItemDto]) -> i32 {
-    const IMAGE_HEIGHT: i32 = 120;
+    const IMAGE_HEIGHT: i32 = 112;
     (IMAGE_HEIGHT as f64 * episode_image_aspect_ratio(episodes) as f64).round() as i32
 }
 
@@ -369,7 +556,7 @@ pub(super) fn episode_image_aspect_ratio(episodes: &[BaseItemDto]) -> f32 {
         .filter_map(|episode| episode.primary_image_aspect_ratio)
         .filter(|ratio| *ratio > 0.0)
         .min_by(|left, right| left.total_cmp(right))
-        .unwrap_or(4.0 / 3.0) as f32
+        .unwrap_or(16.0 / 9.0) as f32
 }
 
 fn episode_detail(episode: &BaseItemDto) -> String {
