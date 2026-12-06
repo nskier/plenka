@@ -1,0 +1,617 @@
+use super::*;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+
+pub(crate) struct Request {
+    pub(crate) method: String,
+    pub(crate) target: String,
+    headers: Vec<(String, String)>,
+    pub(crate) body: String,
+}
+
+impl Request {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+pub(crate) async fn read_request(socket: &mut tokio::net::TcpStream) -> Request {
+    let mut request = Vec::new();
+    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+        request.push(socket.read_u8().await.unwrap());
+        assert!(request.len() < 32 * 1024);
+    }
+    let header_end = request
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap()
+        + 4;
+    let headers = String::from_utf8_lossy(&request[..header_end]);
+    let content_length = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length").then_some(value)
+        })
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    request.resize(header_end + content_length, 0);
+    socket.read_exact(&mut request[header_end..]).await.unwrap();
+    let head = String::from_utf8(request[..header_end].to_vec()).unwrap();
+    let mut lines = head.lines();
+    let mut request_line = lines.next().unwrap().split_whitespace();
+    let method = request_line.next().unwrap().to_string();
+    let target = request_line.next().unwrap().to_string();
+    let headers = lines
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            Some((name.to_string(), value.trim().to_string()))
+        })
+        .collect();
+    Request {
+        method,
+        target,
+        headers,
+        body: String::from_utf8(request[header_end..].to_vec()).unwrap(),
+    }
+}
+
+pub(crate) async fn respond(socket: &mut tokio::net::TcpStream, body: &str) {
+    socket
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn authenticate_sends_jellyfin_body_and_header_without_token_in_url() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut socket).await;
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.target, "/Users/AuthenticateByName");
+        let authorization = request.header("authorization").unwrap();
+        assert!(authorization.starts_with("MediaBrowser "));
+        assert!(authorization.contains("DeviceId=\"device\""));
+        assert!(authorization.contains("Token=\"\""));
+        assert!(!request.target.contains("secret-password"));
+        let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(body["username"], "alice");
+        assert_eq!(body["Pw"], "secret-password");
+        respond(
+            &mut socket,
+            r#"{"AccessToken":"fixture-token","User":{"Id":"user-a"},"ServerId":"server-a"}"#,
+        )
+        .await;
+    });
+    let (api, _) = Api::new(Client::new(&base, "device".into()));
+    let session = api.snapshot();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        api.authenticate_with(&session, "alice", "secret-password"),
+    )
+    .await
+    .expect("authentication request timed out")
+    .unwrap();
+    assert_eq!(result.access_token.as_deref(), Some("fixture-token"));
+    assert_eq!(result.user.unwrap().id.as_deref(), Some("user-a"));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn quick_connect_uses_candidate_server_and_exchanges_secret_for_validated_session() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        for (method, target, response) in [
+            ("GET", "/QuickConnect/Enabled", "true"),
+            (
+                "POST",
+                "/QuickConnect/Initiate",
+                r#"{"Authenticated":false,"Secret":"one-time-secret","Code":"123456"}"#,
+            ),
+            (
+                "GET",
+                "/QuickConnect/Connect?secret=one-time-secret",
+                r#"{"Authenticated":true}"#,
+            ),
+            (
+                "POST",
+                "/Users/AuthenticateWithQuickConnect",
+                r#"{"AccessToken":"fixture-token","User":{"Id":"user-a","Name":"alice"},"ServerId":"server-a"}"#,
+            ),
+        ] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut socket).await;
+            assert_eq!(request.method, method);
+            assert_eq!(request.target, target);
+            assert!(request
+                .header("authorization")
+                .unwrap()
+                .contains("DeviceId=\"device\""));
+            assert!(request
+                .header("authorization")
+                .unwrap()
+                .contains("Token=\"\""));
+            assert!(!request.target.contains("fixture-token"));
+            if target == "/Users/AuthenticateWithQuickConnect" {
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&request.body).unwrap()["Secret"],
+                    "one-time-secret"
+                );
+            }
+            respond(&mut socket, response).await;
+        }
+    });
+    let (api, _) = Api::new(Client::new("https://other-server.test", "device".into()));
+    let mut candidate = api.snapshot();
+    candidate.base_url = base.clone();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        assert!(api.quick_connect_enabled(&candidate).await.unwrap());
+        let initiation = api.quick_connect_initiate(&candidate).await.unwrap();
+        assert_eq!(initiation.code.as_deref(), Some("123456"));
+        let secret = initiation.secret.unwrap();
+        assert!(
+            api.quick_connect_status(&candidate, &secret)
+                .await
+                .unwrap()
+                .authenticated
+        );
+        let result = api
+            .authenticate_quick_connect(&candidate, &secret)
+            .await
+            .unwrap();
+        let (session, username) = candidate.authenticated(result, None).unwrap();
+        assert_eq!(session.base_url, base);
+        assert_eq!(session.user_id.as_deref(), Some("user-a"));
+        assert_eq!(session.token.as_deref(), Some("fixture-token"));
+        assert_eq!(username, "alice");
+        assert_eq!(api.snapshot().base_url, "https://other-server.test");
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn authentication_rejects_empty_tokens_and_user_ids() {
+    for body in [
+        r#"{"AccessToken":"","User":{"Id":"id","Name":"alice"}}"#,
+        r#"{"AccessToken":"token","User":{"Id":"","Name":"alice"}}"#,
+    ] {
+        let candidate = Client::new("https://server.test", "device".into()).session;
+        assert!(candidate
+            .authenticated(serde_json::from_str(body).unwrap(), None)
+            .is_err());
+    }
+}
+
+#[tokio::test]
+async fn quick_connect_status_errors_do_not_expose_the_secret() {
+    use tokio::io::AsyncWriteExt;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut socket).await;
+        assert!(request.target.contains("fixture-secret"));
+        socket
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    let (api, _) = Api::new(Client::new(&base, "device".into()));
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        api.quick_connect_status(&api.snapshot(), "fixture-secret"),
+    )
+    .await
+    .unwrap()
+    .err()
+    .expect("status request should fail");
+    assert!(!format!("{error:#}").contains("fixture-secret"));
+    assert!(!format!("{error:?}").contains("fixture-secret"));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn season_and_episode_lists_include_watched_data_for_the_active_user() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        for kind in ["Seasons", "Episodes"] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut socket).await;
+            let url = reqwest::Url::parse(&format!("http://test{}", request.target)).unwrap();
+            assert_eq!(url.path(), format!("/Shows/series-a/{kind}"));
+            let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+            assert_eq!(query.get("UserId").map(String::as_str), Some("user-a"));
+            assert_eq!(
+                query.get("EnableUserData").map(String::as_str),
+                Some("true")
+            );
+            assert!(request
+                .header("authorization")
+                .unwrap()
+                .contains("Token=\"fixture-token\""));
+            respond(
+                &mut socket,
+                r#"{"Items":[{"Id":"item-a","UserData":{"Played":true,"UnplayedItemCount":0}}]}"#,
+            )
+            .await;
+        }
+    });
+    let (api, _) = Api::new(Client::new(&base, "device".into()));
+    let mut session = api.snapshot();
+    session.user_id = Some("user-a".into());
+    session.token = Some("fixture-token".into());
+    api.set_session(session);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        assert_eq!(
+            api.seasons("series-a").await.unwrap()[0]
+                .user_data
+                .as_ref()
+                .unwrap()
+                .played,
+            Some(true)
+        );
+        assert_eq!(
+            api.episodes("series-a", None).await.unwrap()[0]
+                .user_data
+                .as_ref()
+                .unwrap()
+                .played,
+            Some(true)
+        );
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn sidebar_and_home_requests_use_authenticated_user_and_library_scope() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut socket).await;
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.target, "/Users/user-a/Views");
+        respond(
+            &mut socket,
+            r#"{"Items":[{"Id":"library-a","Name":"Movies","Type":"CollectionFolder"}]}"#,
+        )
+        .await;
+
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut socket).await;
+        let url = reqwest::Url::parse(&format!("http://test{}", request.target)).unwrap();
+        assert_eq!(request.method, "GET");
+        assert_eq!(url.path(), "/Users/user-a/Items");
+        let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(query.get("ParentId"), Some(&"library-a".to_string()));
+        assert_eq!(
+            query.get("IncludeItemTypes"),
+            Some(&"Movie,Series".to_string())
+        );
+        assert_eq!(query.get("Recursive"), Some(&"true".to_string()));
+        respond(&mut socket, r#"{"Items":[]}"#).await;
+    });
+    let (api, _) = Api::new(Client::new(&base, "device".into()));
+    let mut session = api.snapshot();
+    session.user_id = Some("user-a".into());
+    session.token = Some("fixture-token".into());
+    api.set_session(session);
+
+    let views = tokio::time::timeout(Duration::from_secs(5), api.views())
+        .await
+        .expect("views request timed out")
+        .unwrap();
+    assert_eq!(views[0].id.as_deref(), Some("library-a"));
+    let items = tokio::time::timeout(
+        Duration::from_secs(5),
+        api.items(
+            Some("library-a"),
+            &["Movie", "Series"],
+            true,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+    )
+    .await
+    .expect("library request timed out")
+    .unwrap();
+    assert!(items.is_empty());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn continue_watching_request_has_resume_filter_and_limit() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut socket).await;
+        let url = reqwest::Url::parse(&format!("http://test{}", request.target)).unwrap();
+        assert_eq!(request.method, "GET");
+        assert_eq!(url.path(), "/Users/user-a/Items");
+        let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(
+            query.get("IncludeItemTypes"),
+            Some(&"Episode,Movie".to_string())
+        );
+        assert_eq!(query.get("Filters"), Some(&"IsResumable".to_string()));
+        assert_eq!(query.get("Limit"), Some(&"15".to_string()));
+        assert_eq!(query.get("SortBy"), Some(&"DatePlayed".to_string()));
+        assert_eq!(query.get("SortOrder"), Some(&"Descending".to_string()));
+        respond(
+            &mut socket,
+            r#"{"Items":[{"Id":"episode-a","Type":"Episode"}]}"#,
+        )
+        .await;
+    });
+    let (api, _) = Api::new(Client::new(&base, "device".into()));
+    let mut session = api.snapshot();
+    session.user_id = Some("user-a".into());
+    api.set_session(session);
+    let items = tokio::time::timeout(Duration::from_secs(5), api.continue_watching(15))
+        .await
+        .expect("continue watching request timed out")
+        .unwrap();
+    assert_eq!(items[0].id.as_deref(), Some("episode-a"));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn latest_library_request_is_scoped_to_library_and_item_types() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut socket).await;
+        let url = reqwest::Url::parse(&format!("http://test{}", request.target)).unwrap();
+        assert_eq!(request.method, "GET");
+        assert_eq!(url.path(), "/Users/user-a/Items/Latest");
+        let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(query.get("ParentId"), Some(&"library-a".to_string()));
+        assert_eq!(query.get("IncludeItemTypes"), Some(&"Movie".to_string()));
+        assert_eq!(query.get("Limit"), Some(&"12".to_string()));
+        respond(
+            &mut socket,
+            r#"[{"Id":"movie-a","Name":"New Movie","Type":"Movie"}]"#,
+        )
+        .await;
+    });
+    let (api, _) = Api::new(Client::new(&base, "device".into()));
+    let mut session = api.snapshot();
+    session.user_id = Some("user-a".into());
+    api.set_session(session);
+    let items = tokio::time::timeout(
+        Duration::from_secs(5),
+        api.latest(Some("library-a"), 12, &["Movie"]),
+    )
+    .await
+    .expect("latest request timed out")
+    .unwrap();
+    assert_eq!(items[0].id.as_deref(), Some("movie-a"));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn search_request_is_authenticated_and_video_scoped() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut socket).await;
+        let url = reqwest::Url::parse(&format!("http://test{}", request.target)).unwrap();
+        let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(url.path(), "/Users/user-a/Items");
+        assert!(request
+            .header("authorization")
+            .unwrap()
+            .contains("Token=\"fixture-token\""));
+        assert_eq!(query.get("SearchTerm"), Some(&"alien".to_string()));
+        assert_eq!(query.get("Recursive"), Some(&"true".to_string()));
+        assert_eq!(
+            query.get("IncludeItemTypes"),
+            Some(&"Movie,Series,Video,MusicVideo,BoxSet".to_string())
+        );
+        assert_eq!(query.get("Limit"), Some(&"200".to_string()));
+        assert!(!query.contains_key("Fields"));
+        respond(
+            &mut socket,
+            r#"{"Items":[{"Id":"movie-a","Type":"Movie"}],"TotalRecordCount":42}"#,
+        )
+        .await;
+    });
+    let (api, _) = Api::new(Client::new(&base, "device".into()));
+    let mut session = api.snapshot();
+    session.user_id = Some("user-a".into());
+    session.token = Some("fixture-token".into());
+    api.set_session(session);
+
+    let (generation, items, total) = api.search_items("alien", 200).await.unwrap();
+    assert_eq!(generation, api.generation());
+    assert_eq!(items[0].id.as_deref(), Some("movie-a"));
+    assert_eq!(total, 42);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn season_playlist_requests_playback_details_for_the_selected_season() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut socket).await;
+        let url = reqwest::Url::parse(&format!("http://test{}", request.target)).unwrap();
+        let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(url.path(), "/Shows/series-a/Episodes");
+        assert_eq!(query.get("seasonId"), Some(&"season-a".to_string()));
+        assert!(query
+            .get("fields")
+            .is_some_and(|fields| fields.contains("Trickplay") && fields.contains("MediaStreams")));
+        assert!(request
+            .header("authorization")
+            .unwrap()
+            .contains("Token=\"fixture-token\""));
+        respond(
+            &mut socket,
+            r#"{"Items":[{"Id":"episode-a","Type":"Episode","IndexNumber":1}]}"#,
+        )
+        .await;
+    });
+    let (api, _) = Api::new(Client::new(&base, "device".into()));
+    let mut session = api.snapshot();
+    session.user_id = Some("user-a".into());
+    session.token = Some("fixture-token".into());
+    api.set_session(session);
+
+    let episodes = api
+        .episodes_for_playback("series-a", Some("season-a"))
+        .await
+        .unwrap();
+    assert_eq!(episodes[0].id.as_deref(), Some("episode-a"));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn whole_series_playlist_requests_all_recursive_episodes() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut socket).await;
+        let url = reqwest::Url::parse(&format!("http://test{}", request.target)).unwrap();
+        let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(url.path(), "/Users/user-a/Items");
+        assert_eq!(query.get("ParentId"), Some(&"series-a".to_string()));
+        assert_eq!(query.get("IncludeItemTypes"), Some(&"Episode".to_string()));
+        assert_eq!(query.get("Recursive"), Some(&"true".to_string()));
+        assert!(!query.contains_key("seasonId"));
+        respond(
+            &mut socket,
+            r#"{"Items":[{"Id":"episode-a","Type":"Episode"},{"Id":"episode-b","Type":"Episode"}]}"#,
+        )
+        .await;
+    });
+    let (api, _) = Api::new(Client::new(&base, "device".into()));
+    let mut session = api.snapshot();
+    session.user_id = Some("user-a".into());
+    session.token = Some("fixture-token".into());
+    api.set_session(session);
+
+    let episodes = api.episodes_for_playback("series-a", None).await.unwrap();
+    assert_eq!(episodes.len(), 2);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn views_keep_only_video_libraries_and_collections() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let _ = read_request(&mut socket).await;
+        respond(
+            &mut socket,
+            r#"{"Items":[
+                {"Id":"movies","Name":"Movies","Type":"CollectionFolder","CollectionType":"movies"},
+                {"Id":"shows","Name":"Shows","Type":"CollectionFolder","CollectionType":"tvshows"},
+                {"Id":"sets","Name":"Collections","Type":"CollectionFolder","CollectionType":"boxsets"},
+                {"Id":"music","Name":"Music","Type":"CollectionFolder","CollectionType":"music"},
+                {"Id":"books","Name":"Books","Type":"CollectionFolder","CollectionType":"books"},
+                {"Id":"playlists","Name":"Playlists","Type":"CollectionFolder","CollectionType":"playlists"},
+                {"Id":"photos","Name":"Photos","Type":"CollectionFolder","CollectionType":"photos"}
+            ]}"#,
+        )
+        .await;
+    });
+    let (api, _) = Api::new(Client::new(&base, "device".into()));
+    let mut session = api.snapshot();
+    session.user_id = Some("user-a".into());
+    session.token = Some("fixture-token".into());
+    api.set_session(session);
+
+    let views = tokio::time::timeout(Duration::from_secs(5), api.views())
+        .await
+        .expect("views request timed out")
+        .unwrap();
+    let ids: Vec<_> = views.iter().filter_map(|view| view.id.clone()).collect();
+    assert_eq!(ids, vec!["movies", "shows", "sets"]);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn old_session_unauthorized_response_cannot_emit_current_session_failure() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (received_tx, received_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let byte = socket.read_u8().await.unwrap();
+                request.push(byte);
+                assert!(request.len() < 16384);
+            }
+            let request = String::from_utf8(request).unwrap();
+            assert!(request.contains("Token=\"account-a-token\""));
+            assert!(!request.lines().next().unwrap().contains("account-a-token"));
+            received_tx.send(()).unwrap();
+            release_rx.await.unwrap();
+            socket
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        let (api, mut events) = Api::new(Client::new(&base, "device".into()));
+        let mut first = api.snapshot();
+        first.token = Some("account-a-token".into());
+        first.user_id = Some("account-a".into());
+        api.set_session(first);
+        let request_api = api.clone();
+        let request = tokio::spawn(async move {
+            request_api
+                .image_bytes("item-a", "Primary", None, 100)
+                .await
+        });
+        received_rx.await.unwrap();
+        let mut second = api.snapshot();
+        second.token = Some("account-b-token".into());
+        second.user_id = Some("account-b".into());
+        api.set_session(second);
+        release_tx.send(()).unwrap();
+        assert!(request.await.unwrap().is_err());
+        server.await.unwrap();
+        assert_eq!(api.snapshot().user_id.as_deref(), Some("account-b"));
+        assert!(
+            events.try_recv().is_err(),
+            "stale authorization failure escaped into the active session's event stream"
+        );
+    })
+    .await
+    .expect("session race test timed out");
+}
