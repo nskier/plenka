@@ -1198,7 +1198,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("jellyfin-mpv-lazy-{unique}"));
+        let dir = std::env::temp_dir().join(format!("plenka-lazy-{unique}"));
         crate::playback::process::create_private_dir(&dir).unwrap();
         let resources =
             PlaybackResources::new(dir.join("mpv.sock"), Vec::new(), None, Some(dir.clone()));

@@ -165,7 +165,7 @@ fn server_account_navigation_password_and_quick_connect() {
     config.save().unwrap();
 
     let application = adw::Application::builder()
-        .application_id("io.github.jellyfin-mpv.connection-test")
+        .application_id("com.nskier.plenka.connection-test")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
     application.register(None::<&gio::Cancellable>).unwrap();

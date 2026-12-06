@@ -147,10 +147,8 @@ pub fn create_runtime_dir(unique: u128) -> Result<(PathBuf, Option<PathBuf>)> {
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty()) {
         return Ok((PathBuf::from(dir), None));
     }
-    let fallback = std::env::temp_dir().join(format!(
-        "jellyfin-mpv-runtime-{}-{unique}",
-        std::process::id()
-    ));
+    let fallback =
+        std::env::temp_dir().join(format!("plenka-runtime-{}-{unique}", std::process::id()));
     create_private_dir(&fallback).context("creating fallback runtime directory")?;
     Ok((fallback.clone(), Some(fallback)))
 }
@@ -176,7 +174,7 @@ pub fn write_dynamic_playlist_file(
     label: &str,
     entries: &[PlaylistEntry],
 ) -> Result<PathBuf> {
-    let path = runtime_dir.join(format!("jellyfin-mpv-{unique}-{label}-{seq}.m3u8"));
+    let path = runtime_dir.join(format!("plenka-{unique}-{label}-{seq}.m3u8"));
     std::fs::write(&path, playlist_contents(entries, 0, entries.len()))
         .with_context(|| format!("writing dynamic {label} playlist"))?;
     Ok(path)
@@ -200,7 +198,7 @@ pub fn prepare_runtime_artifacts_with_trickplay(
 ) -> Result<(PlaybackResources, Option<TrickplayBuffers>)> {
     let (runtime_dir, runtime_fallback_dir) = create_runtime_dir(unique)?;
     let socket_path = runtime_dir.join(format!(
-        "jellyfin-mpv-{}-{}-{unique}.sock",
+        "plenka-{}-{}-{unique}.sock",
         std::process::id(),
         device_id
     ));
@@ -210,14 +208,14 @@ pub fn prepare_runtime_artifacts_with_trickplay(
     let mut resources = PlaybackResources::new(socket_path, Vec::new(), None, runtime_fallback_dir);
 
     if start_index > 0 {
-        let path = runtime_dir.join(format!("jellyfin-mpv-{unique}-before.m3u8"));
+        let path = runtime_dir.join(format!("plenka-{unique}-before.m3u8"));
         std::fs::write(&path, playlist_contents(entries, 0, start_index))
             .context("writing earlier season episodes")?;
         playlist_files.push((path, true));
         resources.playlist_files = playlist_files.clone();
     }
     if start_index + 1 < entries.len() {
-        let path = runtime_dir.join(format!("jellyfin-mpv-{unique}-after.m3u8"));
+        let path = runtime_dir.join(format!("plenka-{unique}-after.m3u8"));
         std::fs::write(
             &path,
             playlist_contents(entries, start_index + 1, entries.len()),
@@ -408,14 +406,14 @@ mod tests {
         let args = mpv_arguments(
             "https://server.test/video",
             "/tmp/mpv.sock",
-            "MediaBrowser Client=\"jellyfin-mpv\", Device=\"desktop\", DeviceId=\"id\", Version=\"0.1\", Token=\"fixture\"",
+            "MediaBrowser Client=\"Plenka\", Device=\"desktop\", DeviceId=\"id\", Version=\"0.1\", Token=\"fixture\"",
             &options(),
             None,
             true,
         );
 
         assert!(args.iter().any(|arg| {
-            arg == "--http-header-fields=Authorization: MediaBrowser Client=\"jellyfin-mpv\"\\, Device=\"desktop\"\\, DeviceId=\"id\"\\, Version=\"0.1\"\\, Token=\"fixture\""
+            arg == "--http-header-fields=Authorization: MediaBrowser Client=\"Plenka\"\\, Device=\"desktop\"\\, DeviceId=\"id\"\\, Version=\"0.1\"\\, Token=\"fixture\""
         }));
     }
 
@@ -447,10 +445,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "jellyfin-mpv-perm-test-{}-{unique}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("plenka-perm-test-{}-{unique}", std::process::id()));
         create_private_dir(&dir).unwrap();
         let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         let _ = std::fs::remove_dir_all(&dir);
@@ -463,10 +459,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let fallback_dir = std::env::temp_dir().join(format!(
-            "jellyfin-mpv-raii-test-{}-{unique}",
-            std::process::id()
-        ));
+        let fallback_dir =
+            std::env::temp_dir().join(format!("plenka-raii-test-{}-{unique}", std::process::id()));
         create_private_dir(&fallback_dir).unwrap();
         let socket_path = fallback_dir.join("mpv.sock");
         let playlist_path = fallback_dir.join("after.m3u8");
@@ -513,7 +507,7 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         let missing_socket = std::env::temp_dir().join(format!(
-            "jellyfin-mpv-missing-{}-{unique}.sock",
+            "plenka-missing-{}-{unique}.sock",
             std::process::id()
         ));
         let mut child = Command::new("sh").args(["-c", "exit 1"]).spawn().unwrap();

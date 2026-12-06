@@ -132,6 +132,7 @@ pub fn register_views(app: &adw::Application) {
 
 fn build_views(app: &adw::Application) -> AppRef {
     crate::ui::style::ensure_registered();
+    gtk::Window::set_default_icon_name("com.nskier.plenka");
     let config = StoredConfig::load();
     crate::ui::card::set_editorial_mode(config.immersive_ui);
     crate::ui::cache::schedule_cache_eviction(config.cache_size_mb);
@@ -144,7 +145,7 @@ fn build_views(app: &adw::Application) -> AppRef {
         .application(app)
         .default_width(1280)
         .default_height(800)
-        .title("Jellyfin")
+        .title("Plenka")
         .build();
 
     let toast = adw::ToastOverlay::new();
@@ -1770,7 +1771,7 @@ mod ui_mode_tests {
 
         adw::init().unwrap();
         let app = adw::Application::builder()
-            .application_id("org.example.jellyfin_mpv.ui_mode_test")
+            .application_id("org.example.plenka.ui_mode_test")
             .flags(gio::ApplicationFlags::NON_UNIQUE)
             .build();
         let app_ref = build_views(&app);

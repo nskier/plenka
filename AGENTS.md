@@ -2,7 +2,7 @@
 
 ## Product
 
-`jellyfin-mpv` is a Rust 2021 GTK4/libadwaita Jellyfin video client that launches the user's local `mpv` as a separate process. Preserve `~/.config/mpv/` and `uosc`; pass only the allowed integration flags (`--input-ipc-server`, `--http-header-fields`, `--aid`, `--sid`, `--sub-file`, `--start`, `--force-media-title`, `--script`) and never embed a player or override mpv config, filters, cache, terminal, screenshots, or shaders.
+`Plenka` (`plenka`) is a Rust 2021 GTK4/libadwaita Jellyfin video client that launches the user's local `mpv` as a separate process. Preserve `~/.config/mpv/` and `uosc`; pass only the allowed integration flags (`--input-ipc-server`, `--http-header-fields`, `--aid`, `--sid`, `--sub-file`, `--start`, `--force-media-title`, `--script`) and never embed a player or override mpv config, filters, cache, terminal, screenshots, or shaders.
 
 ## References
 
@@ -13,7 +13,7 @@
 
 ## Protocol & Security
 
-- Authenticate via `Authorization: MediaBrowser Client="jellyfin-mpv", Device=..., DeviceId=..., Version=..., Token=...`. Keep access tokens out of URLs, logs, diagnostics, normal config, and cache keys.
+- Authenticate via `Authorization: MediaBrowser Client="Plenka", Device=..., DeviceId=..., Version=..., Token=...`. Keep access tokens out of URLs, logs, diagnostics, normal config, and cache keys.
 - Jellyfin DTOs default to `#[serde(rename_all = "PascalCase")]`; map exceptions (`Type`, `ServerName`) explicitly.
 - Store credentials separately from preferences: write both OS keyring and a server/account-bound `0600` fallback file under `0o700` `tokens/`. Keep the fallback after keyring writes (`linux-native` keyutils does not survive reboot).
 - Sanitize all server-supplied playback and subtitle URLs with `Api::sanitize_server_url()` / `Api::sanitize_server_url_for()` (same origin, within base path, no credential query parameters).

@@ -1,8 +1,8 @@
 [package]
-name = "jellyfin-mpv"
+name = "plenka"
 version = "0.1.0"
 edition = "2021"
-description = "Native Jellyfin client that plays through your local mpv"
+description = "Native GTK4/libadwaita Jellyfin video client that launches your local mpv"
 
 [dependencies]
 adw = { package = "libadwaita", version = "0.9", features = ["v1_9"] }

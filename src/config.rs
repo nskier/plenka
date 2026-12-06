@@ -8,10 +8,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-pub const APP_NAME: &str = "jellyfin-mpv";
-pub const CLIENT_NAME: &str = "jellyfin-mpv";
+pub const APP_NAME: &str = "plenka";
+pub const CLIENT_NAME: &str = "Plenka";
 pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEVICE_NAME: &str = "Local machine";
+
+const LEGACY_APP_NAME: &str = "jellyfin-mpv";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SavedAccount {
@@ -181,14 +183,14 @@ fn generate_device_id() -> String {
     for b in bytes {
         hex.push_str(&format!("{b:02x}"));
     }
-    format!("jellyfin-mpv-{hex}")
+    format!("plenka-{hex}")
 }
 
-fn resolve_xdg_dir(var: &str, home_subdir: &str) -> Option<PathBuf> {
+fn resolve_xdg_dir_for(app_name: &str, var: &str, home_subdir: &str) -> Option<PathBuf> {
     if let Some(val) = std::env::var_os(var).filter(|v| !v.is_empty()) {
         let path = PathBuf::from(val);
         if path.is_absolute() {
-            return Some(path.join(APP_NAME));
+            return Some(path.join(app_name));
         }
     }
     let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
@@ -196,11 +198,19 @@ fn resolve_xdg_dir(var: &str, home_subdir: &str) -> Option<PathBuf> {
     if !home_path.is_absolute() {
         return None;
     }
-    Some(home_path.join(home_subdir).join(APP_NAME))
+    Some(home_path.join(home_subdir).join(app_name))
+}
+
+fn resolve_xdg_dir(var: &str, home_subdir: &str) -> Option<PathBuf> {
+    resolve_xdg_dir_for(APP_NAME, var, home_subdir)
 }
 
 fn resolve_config_dir() -> Option<PathBuf> {
     resolve_xdg_dir("XDG_CONFIG_HOME", ".config")
+}
+
+fn resolve_legacy_config_dir() -> Option<PathBuf> {
+    resolve_xdg_dir_for(LEGACY_APP_NAME, "XDG_CONFIG_HOME", ".config")
 }
 
 fn resolve_cache_dir() -> Option<PathBuf> {
@@ -301,12 +311,20 @@ fn collect_cache_files(dir: &Path, files: &mut Vec<(PathBuf, u64, SystemTime)>) 
 }
 
 /// The keyring service/username used to store the access token.
-fn token_keyring(server_url: &str, username: Option<&str>) -> String {
+fn token_keyring_for(app_name: &str, server_url: &str, username: Option<&str>) -> String {
     format!(
-        "jellyfin-mpv:{}@{}",
+        "{app_name}:{}@{}",
         username.unwrap_or_default(),
         server_url.trim_end_matches('/')
     )
+}
+
+fn token_keyring(server_url: &str, username: Option<&str>) -> String {
+    token_keyring_for(APP_NAME, server_url, username)
+}
+
+fn legacy_token_keyring(server_url: &str, username: Option<&str>) -> String {
+    token_keyring_for(LEGACY_APP_NAME, server_url, username)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -415,6 +433,20 @@ impl StoredConfig {
                 }
             },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(legacy_dir) = resolve_legacy_config_dir() {
+                    if let Ok(text) = fs::read_to_string(legacy_dir.join("config.json")) {
+                        if let Ok(mut config) = serde_json::from_str::<Self>(&text) {
+                            config.migrate_account();
+                            if config.device_id.as_deref().is_none_or(str::is_empty) {
+                                config.device_id = Some(generate_device_id());
+                            }
+                            if let Err(save_err) = config.save() {
+                                eprintln!("failed to persist migrated config: {save_err:#}");
+                            }
+                            return config;
+                        }
+                    }
+                }
                 let config = Self {
                     device_id: Some(generate_device_id()),
                     ..Self::default()
@@ -480,7 +512,8 @@ impl StoredConfig {
         Ok(())
     }
 
-    /// Load the durable fallback first, then try the OS keyring.
+    /// Load the durable fallback first, then try the OS keyring, with seamless
+    /// migration from the legacy `jellyfin-mpv` config/keyring identity.
     pub fn load_token(&self, skip_keyring: bool) -> Option<String> {
         let url = self.server_url.as_deref().unwrap_or_default();
         let expected_identity = token_keyring(url, self.username.as_deref());
@@ -501,6 +534,27 @@ impl StoredConfig {
                 }
             }
         }
+        let legacy_identity = legacy_token_keyring(url, self.username.as_deref());
+        let legacy_token = resolve_legacy_config_dir()
+            .and_then(|legacy_dir| {
+                read_fallback_token(
+                    &token_path_in(&legacy_dir, &legacy_identity),
+                    &legacy_identity,
+                )
+                .or_else(|| read_fallback_token(&legacy_dir.join("token"), &legacy_identity))
+            })
+            .or_else(|| {
+                if skip_keyring {
+                    return None;
+                }
+                keyring::Entry::new(&legacy_identity, "access-token")
+                    .ok()
+                    .and_then(|entry| entry.get_password().ok())
+            });
+        if let Some(token) = legacy_token {
+            let _ = self.store_token(&token, skip_keyring);
+            return Some(token);
+        }
         None
     }
 
@@ -513,14 +567,17 @@ impl StoredConfig {
     pub fn try_clear_token(&self, skip_keyring: bool) -> Result<()> {
         let url = self.server_url.as_deref().unwrap_or_default();
         let identity = token_keyring(url, self.username.as_deref());
+        let legacy_identity = legacy_token_keyring(url, self.username.as_deref());
         let mut errors = Vec::new();
         if !skip_keyring {
-            match keyring::Entry::new(&identity, "access-token") {
-                Ok(entry) => match entry.delete_credential() {
-                    Ok(()) | Err(keyring::Error::NoEntry) => {}
-                    Err(err) => errors.push(format!("keyring: {err}")),
-                },
-                Err(err) => errors.push(format!("keyring entry: {err}")),
+            for key in [&identity, &legacy_identity] {
+                match keyring::Entry::new(key, "access-token") {
+                    Ok(entry) => match entry.delete_credential() {
+                        Ok(()) | Err(keyring::Error::NoEntry) => {}
+                        Err(err) => errors.push(format!("keyring: {err}")),
+                    },
+                    Err(err) => errors.push(format!("keyring entry: {err}")),
+                }
             }
         }
         if let Some(cfg_dir) = resolve_config_dir() {
@@ -535,6 +592,22 @@ impl StoredConfig {
                 if let Err(err) = fs::remove_file(&legacy) {
                     if err.kind() != std::io::ErrorKind::NotFound {
                         errors.push(format!("removing {}: {err}", legacy.display()));
+                    }
+                }
+            }
+        }
+        if let Some(legacy_dir) = resolve_legacy_config_dir() {
+            let legacy_path = token_path_in(&legacy_dir, &legacy_identity);
+            if let Err(err) = fs::remove_file(&legacy_path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    errors.push(format!("removing {}: {err}", legacy_path.display()));
+                }
+            }
+            let legacy_single = legacy_dir.join("token");
+            if read_fallback_token(&legacy_single, &legacy_identity).is_some() {
+                if let Err(err) = fs::remove_file(&legacy_single) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        errors.push(format!("removing {}: {err}", legacy_single.display()));
                     }
                 }
             }
@@ -628,6 +701,11 @@ mod credential_contract_tests {
     }
 
     #[test]
+    fn legacy_jellyfin_mpv_config_and_tokens_migrate_to_plenka() {
+        isolated("legacy-app-name");
+    }
+
+    #[test]
     fn store_token_rejects_empty_server_or_username() {
         isolated("validate-token-inputs");
     }
@@ -695,18 +773,18 @@ mod credential_contract_tests {
             "empty-xdg" => {
                 assert_eq!(
                     config_dir(),
-                    PathBuf::from("/tmp/jellyfin-xdg-home-test/.config/jellyfin-mpv")
+                    PathBuf::from("/tmp/jellyfin-xdg-home-test/.config/plenka")
                 );
                 assert_eq!(
                     cache_dir(),
-                    PathBuf::from("/tmp/jellyfin-xdg-home-test/.cache/jellyfin-mpv")
+                    PathBuf::from("/tmp/jellyfin-xdg-home-test/.cache/plenka")
                 );
             }
             "unset-both" => {
                 assert!(config_dir().is_absolute());
                 assert!(cache_dir().is_absolute());
-                assert_ne!(config_dir(), PathBuf::from(".config/jellyfin-mpv"));
-                assert_ne!(cache_dir(), PathBuf::from(".cache/jellyfin-mpv"));
+                assert_ne!(config_dir(), PathBuf::from(".config/plenka"));
+                assert_ne!(cache_dir(), PathBuf::from(".cache/plenka"));
                 assert!(StoredConfig::default().save().is_err());
             }
             _ => panic!("unknown xdg test case"),
@@ -784,6 +862,34 @@ mod credential_contract_tests {
                 assert_eq!(restored.load_token(true).as_deref(), Some("legacy-token"));
                 restored.save().unwrap();
                 assert_eq!(StoredConfig::load().servers, restored.servers);
+            }
+            "legacy-app-name" => {
+                let legacy_dir = resolve_legacy_config_dir().unwrap();
+                fs::create_dir_all(&legacy_dir).unwrap();
+                let mut old_cfg = config.clone();
+                old_cfg.immersive_ui = true;
+                fs::write(
+                    legacy_dir.join("config.json"),
+                    serde_json::to_vec(&old_cfg).unwrap(),
+                )
+                .unwrap();
+                let old_id = legacy_token_keyring(
+                    old_cfg.server_url.as_deref().unwrap(),
+                    old_cfg.username.as_deref(),
+                );
+                store_fallback_token(&legacy_dir, old_id, "migrated-token").unwrap();
+
+                let restored = StoredConfig::load();
+                assert!(restored.immersive_ui);
+                assert_eq!(restored.server_url, old_cfg.server_url);
+                assert!(config_path().exists());
+                assert_eq!(restored.load_token(true).as_deref(), Some("migrated-token"));
+                assert!(path.exists(), "migrated token should persist under plenka");
+                restored.try_clear_token(true).unwrap();
+                assert!(
+                    restored.load_token(true).is_none(),
+                    "clearing token must also remove legacy token"
+                );
             }
             "restart-write" => {
                 // A successful in-memory keyring write must retain the disk
@@ -885,8 +991,8 @@ mod credential_contract_tests {
             "device-id" => {
                 let first = StoredConfig::load();
                 let id1 = first.device_id();
-                assert!(id1.starts_with("jellyfin-mpv-"));
-                assert_ne!(id1, "jellyfin-mpv-");
+                assert!(id1.starts_with("plenka-"));
+                assert_ne!(id1, "plenka-");
                 let second = StoredConfig::load();
                 assert_eq!(second.device_id(), id1);
 

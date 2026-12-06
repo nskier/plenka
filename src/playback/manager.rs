@@ -580,8 +580,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir1 = std::env::temp_dir().join(format!("jellyfin-mpv-mgr-1-{unique}"));
-        let dir2 = std::env::temp_dir().join(format!("jellyfin-mpv-mgr-2-{unique}"));
+        let dir1 = std::env::temp_dir().join(format!("plenka-mgr-1-{unique}"));
+        let dir2 = std::env::temp_dir().join(format!("plenka-mgr-2-{unique}"));
 
         let dir1_clone = dir1.clone();
         manager
@@ -670,7 +670,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("jellyfin-mpv-logout-{unique}"));
+        let dir = std::env::temp_dir().join(format!("plenka-logout-{unique}"));
         let dir_clone = dir.clone();
 
         manager
