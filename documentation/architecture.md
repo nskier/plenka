@@ -61,16 +61,16 @@ saved credentials so a temporary connection failure does not erase the account.
 
 ## Playback
 
-- `playback::prepare_item_playback()` (`src/playback/negotiate.rs`) fetches item/trickplay metadata if missing, orders season or whole-series episode queues, negotiates each entry (`negotiate()`), resolves external subtitles, and selects the trickplay manifest.
-- `PlaybackManager::play()` and `PlaybackManager::play_playlist()` (`src/playback/manager.rs`) pin `(Session, generation)` once before launch, prepare `PlaybackResources` RAII ownership (`src/playback/process.rs`), spawn external `mpv` with only the allowed integration flags (`--force-media-title`, `--input-ipc-server`, `--http-header-fields`, `--sid`, `--sub-file`, `--start`, `--script`), and fast-fail `wait_for_socket()` if `mpv` exits early.
+- `playback::prepare_item_playback()` (`src/playback/negotiate.rs`) fetches item/trickplay metadata if missing, orders season or whole-series episode queues, negotiates only the starting entry upfront (`negotiate()`), resolves external subtitles, and selects the trickplay manifest.
+- `PlaybackManager::play_prepared()`, `play()`, and `play_playlist()` (`src/playback/manager.rs`) pin `(Session, generation)` once before launch, prepare `PlaybackResources` RAII ownership (`src/playback/process.rs`), spawn external `mpv` with only the allowed integration flags (`--force-media-title`, `--input-ipc-server`, `--http-header-fields`, `--sid`, `--sub-file`, `--start`, `--script`), and fast-fail `wait_for_socket()` if `mpv` exits early.
 - The General preferences switch controls whether episode playback queues the current season or every episode in the series. It defaults to the current season and is persisted in `StoredConfig`.
-- `ipc::playlist_reader()` (`src/playback/ipc.rs`) owns the single persistent IPC connection for observations and outbound commands, using monotonic `request_id`s and resolving both `--aid` (omitted on transcode) and `--sid` via `track-list` `ff-index` -> mpv `id`.
-- `report::report_loop()` (`src/playback/report.rs`) drives a non-blocking FIFO `SessionReporter` calling `Api::report_playing_with`, `Api::report_progress_with` (~10s), and `Api::report_stopped_with` with bounded timeouts against the pinned `(Session, generation)`.
+- `ipc::playlist_reader_with_ids()` (`src/playback/ipc.rs`) owns the single persistent IPC connection for observations and outbound commands, using stable entry IDs across dynamic `AppendPlaylist`/`PrependPlaylist` updates, monotonic `request_id`s, and `track-list` `ff-index` -> mpv `id` resolution for both `--aid` (omitted on transcode) and `--sid`.
+- `report::report_loop()` (`src/playback/report.rs`) drives a non-blocking FIFO `SessionReporter` calling `Api::report_playing_with`, `Api::report_progress_with` (~10s), and `Api::report_stopped_with` with bounded timeouts against the pinned `(Session, generation)`, and lazily negotiates deferred `after` (nearest-next first) and `before` episodes in the background via `Api::playback_info_with` while attaching dynamic `.m3u8` batches over persistent IPC.
 - Playback completion emits `ContentChanged` only if its originating API generation is still current.
 - Trickplay is documented separately in `documentation/trickplay.md`.
 
 ## Testing
 
-- Automated unit/contract tests live next to code across `api`, `config`, `playback`, `ipc`, `trickplay`, `ui::cache`, `ui::task`, `ui::card`, and `ui::media` (107 offline tests).
+- Automated unit/contract tests live next to code across `api`, `config`, `playback`, `ipc`, `trickplay`, `ui::async_image`, `ui::cache`, `ui::task`, `ui::card`, and `ui::media` (111 offline tests).
 - Six opt-in GTK tests (run individually in separate processes under `gtk4-broadwayd` with `GDK_BACKEND=broadway` and `BROADWAY_DISPLAY`) cover server/account navigation, password/Quick Connect login, credential isolation, media-card widths, detail movie/episode artwork aspect ratios, rounded clipping + watched-indicator contrast/accent tracking, season thumbnail allocations, and series viewport layout.
 - Other GTK interactions, real desktop keyring durability across restart, real-server discovery/Quick Connect, and live `mpv`/`uosc` process end-to-end playback still require manual verification.

@@ -1,15 +1,21 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use futures::{stream, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::api::{Api, Session};
 
 use super::ipc;
-use super::negotiate::{PlayOptions, PlaylistEntry};
-use super::process::PlaybackResources;
+use super::negotiate::{
+    build_ipc_config, prepare_playlist_entry_with, DeferredEpisodeQueue, PendingPlaylistEpisode,
+    PlayOptions, PlaylistEntry, TrackPreferences,
+};
+use super::process::{write_dynamic_playlist_file, PlaybackResources};
 use super::trickplay::{
     fetch_trickplay_window, send_trickplay_clear, TrickplayBuffers, TrickplayFetchRequest,
     TrickplayTarget, TrickplayTileCache, TrickplayWindow,
@@ -19,13 +25,16 @@ const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 const HTTP_REPORT_TIMEOUT: Duration = Duration::from_secs(5);
 const STOPPED_REPORT_TIMEOUT: Duration = Duration::from_millis(1200);
 const GRACEFUL_QUIT_TIMEOUT: Duration = Duration::from_millis(1500);
+const DEFERRED_BATCH_SIZE: usize = 8;
+const DEFERRED_CONCURRENCY: usize = 4;
 
 pub struct ReportContext {
     pub api: Api,
     pub session: Session,
     pub generation: u64,
-    pub entries: Vec<PlaylistEntry>,
-    pub initial_index: usize,
+    pub entries: HashMap<usize, PlaylistEntry>,
+    pub initial_entry_id: usize,
+    pub deferred: Option<DeferredEpisodeQueue>,
     pub rx: mpsc::Receiver<ipc::MpvEvent>,
     pub ipc_commands: mpsc::Sender<ipc::MpvCommand>,
     pub resources: PlaybackResources,
@@ -282,16 +291,207 @@ impl TrickplayController {
     }
 }
 
+#[derive(Clone, Copy)]
+enum BatchDirection {
+    Append,
+    Prepend,
+}
+
+struct DeferredBatch {
+    direction: BatchDirection,
+    entries: Vec<(usize, PlaylistEntry)>,
+    playlist_file: PathBuf,
+}
+
+async fn recv_deferred_batch(
+    rx: &mut Option<mpsc::Receiver<DeferredBatch>>,
+) -> Option<DeferredBatch> {
+    match rx.as_mut() {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn chunk_after_episodes(
+    mut after: Vec<PendingPlaylistEpisode>,
+) -> Vec<Vec<PendingPlaylistEpisode>> {
+    let mut chunks = Vec::new();
+    if after.is_empty() {
+        return chunks;
+    }
+    // Negotiate the immediate next episode by itself first so "Next" / EOF is ready ASAP.
+    let rest = after.split_off(1);
+    chunks.push(after);
+    let mut iter = rest.into_iter();
+    loop {
+        let batch: Vec<_> = iter.by_ref().take(DEFERRED_BATCH_SIZE).collect();
+        if batch.is_empty() {
+            break;
+        }
+        chunks.push(batch);
+    }
+    chunks
+}
+
+fn chunk_before_episodes(
+    mut before: Vec<PendingPlaylistEpisode>,
+) -> Vec<Vec<PendingPlaylistEpisode>> {
+    // Emit chunks from closest-to-start backwards, keeping each chunk in ascending order
+    // so repeated `loadlist <file> insert-at 0` builds the exact original playlist order.
+    let mut chunks = Vec::new();
+    if before.is_empty() {
+        return chunks;
+    }
+    let last = before.split_off(before.len() - 1);
+    chunks.push(last);
+    while !before.is_empty() {
+        let split_at = before.len().saturating_sub(DEFERRED_BATCH_SIZE);
+        let chunk = before.split_off(split_at);
+        chunks.push(chunk);
+    }
+    chunks
+}
+
+async fn negotiate_deferred_chunk(
+    api: &Api,
+    session: &Session,
+    generation: u64,
+    tracks: &TrackPreferences,
+    chunk: Vec<PendingPlaylistEpisode>,
+) -> Vec<(usize, PlaylistEntry)> {
+    stream::iter(chunk)
+        .map(|pending| {
+            let api = api.clone();
+            let session = session.clone();
+            let tracks = tracks.clone();
+            async move {
+                if api.generation() != generation {
+                    return None;
+                }
+                match prepare_playlist_entry_with(
+                    &api,
+                    &session,
+                    generation,
+                    pending.item,
+                    &tracks,
+                    None,
+                    false,
+                )
+                .await
+                {
+                    Ok(entry) => Some((pending.entry_id, entry)),
+                    Err(err) => {
+                        eprintln!("deferred episode negotiation failed: {err:#}");
+                        None
+                    }
+                }
+            }
+        })
+        .buffered(DEFERRED_CONCURRENCY)
+        .filter_map(|item| async move { item })
+        .collect()
+        .await
+}
+
+fn spawn_deferred_episode_loader(
+    api: Api,
+    session: Session,
+    generation: u64,
+    deferred: DeferredEpisodeQueue,
+    runtime_dir: PathBuf,
+) -> (mpsc::Receiver<DeferredBatch>, tokio::task::JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel(4);
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let handle = tokio::spawn(async move {
+        let mut seq = 0usize;
+        let batches: Vec<(BatchDirection, Vec<PendingPlaylistEpisode>)> =
+            chunk_after_episodes(deferred.after)
+                .into_iter()
+                .map(|chunk| (BatchDirection::Append, chunk))
+                .chain(
+                    chunk_before_episodes(deferred.before)
+                        .into_iter()
+                        .map(|chunk| (BatchDirection::Prepend, chunk)),
+                )
+                .collect();
+
+        for (direction, chunk) in batches {
+            if api.generation() != generation || tx.is_closed() {
+                break;
+            }
+            let negotiated =
+                negotiate_deferred_chunk(&api, &session, generation, &deferred.tracks, chunk).await;
+            if negotiated.is_empty() || api.generation() != generation || tx.is_closed() {
+                continue;
+            }
+            seq += 1;
+            let label = match direction {
+                BatchDirection::Append => "after",
+                BatchDirection::Prepend => "before",
+            };
+            let plain_entries: Vec<PlaylistEntry> =
+                negotiated.iter().map(|(_, entry)| entry.clone()).collect();
+            let dir = runtime_dir.clone();
+            let playlist_file = match tokio::task::spawn_blocking(move || {
+                write_dynamic_playlist_file(&dir, unique, seq, label, &plain_entries)
+            })
+            .await
+            {
+                Ok(Ok(path)) => path,
+                Ok(Err(err)) => {
+                    eprintln!("failed writing deferred playlist batch: {err:#}");
+                    continue;
+                }
+                Err(_) => break,
+            };
+
+            if tx
+                .send(DeferredBatch {
+                    direction,
+                    entries: negotiated,
+                    playlist_file: playlist_file.clone(),
+                })
+                .await
+                .is_err()
+            {
+                let _ = std::fs::remove_file(&playlist_file);
+                break;
+            }
+        }
+    });
+    (rx, handle)
+}
+
 pub async fn report_loop(mut ctx: ReportContext) {
     let reporter = SessionReporter::spawn(ctx.api.clone(), ctx.session.clone(), ctx.generation);
     let mut active = true;
-    let initial_entry = &mut ctx.entries[ctx.initial_index];
+    let initial_entry = ctx
+        .entries
+        .get_mut(&ctx.initial_entry_id)
+        .expect("initial entry must exist");
     let initial_resume_ticks = initial_entry.options.resume_ticks.take();
     let mut opts = initial_entry.options.clone();
     let mut media_source_id = initial_entry.decision.media_source.id.clone();
     let mut position = initial_resume_ticks.unwrap_or(0) as f64 / 10_000_000.0;
     let mut paused = false;
     let mut next_report = tokio::time::Instant::now() + PROGRESS_REPORT_INTERVAL;
+
+    let (mut deferred_rx, mut deferred_task) = match ctx.deferred.take() {
+        Some(deferred) => {
+            let (rx, task) = spawn_deferred_episode_loader(
+                ctx.api.clone(),
+                ctx.session.clone(),
+                ctx.generation,
+                deferred,
+                ctx.resources.runtime_dir(),
+            );
+            (Some(rx), Some(task))
+        }
+        None => (None, None),
+    };
 
     reporter.send_nonblocking(
         ReportKind::Playing,
@@ -334,6 +534,33 @@ pub async fn report_loop(mut ctx: ReportContext) {
                 }
                 break;
             }
+            batch = recv_deferred_batch(&mut deferred_rx), if deferred_rx.is_some() => {
+                match batch {
+                    Some(batch) => {
+                        let is_before = matches!(batch.direction, BatchDirection::Prepend);
+                        ctx.resources
+                            .track_playlist_file(batch.playlist_file.clone(), is_before);
+                        let playlist_file = batch.playlist_file.to_string_lossy().into_owned();
+                        let mut ipc_entries = Vec::with_capacity(batch.entries.len());
+                        for (entry_id, entry) in batch.entries {
+                            ipc_entries.push((entry_id, build_ipc_config(&entry, false)));
+                            ctx.entries.insert(entry_id, entry);
+                        }
+                        let cmd = match batch.direction {
+                            BatchDirection::Append => ipc::MpvCommand::AppendPlaylist {
+                                entries: ipc_entries,
+                                playlist_file,
+                            },
+                            BatchDirection::Prepend => ipc::MpvCommand::PrependPlaylist {
+                                entries: ipc_entries,
+                                playlist_file,
+                            },
+                        };
+                        let _ = ctx.ipc_commands.send(cmd).await;
+                    }
+                    None => deferred_rx = None,
+                }
+            }
             ev = ctx.rx.recv() => {
                 let Some(ev) = ev else {
                     break;
@@ -366,8 +593,8 @@ pub async fn report_loop(mut ctx: ReportContext) {
                             }
                         }
                     }
-                    ipc::MpvEvent::Loaded(index) => {
-                        let Some(entry) = ctx.entries.get_mut(index) else {
+                    ipc::MpvEvent::Loaded(entry_id) => {
+                        let Some(entry) = ctx.entries.get_mut(&entry_id) else {
                             continue;
                         };
                         if active {
@@ -491,6 +718,15 @@ pub async fn report_loop(mut ctx: ReportContext) {
         }
     }
 
+    if let Some(task) = deferred_task.take() {
+        task.abort();
+    }
+    if let Some(mut rx) = deferred_rx.take() {
+        rx.close();
+        while let Ok(batch) = rx.try_recv() {
+            let _ = std::fs::remove_file(&batch.playlist_file);
+        }
+    }
     trickplay.cancel();
     ctx.resources.terminate_and_reap().await;
 
@@ -695,8 +931,9 @@ mod tests {
             api: api.clone(),
             session,
             generation,
-            entries: vec![entry("ep1", None), entry("ep2", None)],
-            initial_index: 0,
+            entries: HashMap::from([(0, entry("ep1", None)), (1, entry("ep2", None))]),
+            initial_entry_id: 0,
+            deferred: None,
             rx: ev_rx,
             ipc_commands: cmd_tx,
             resources,
@@ -789,8 +1026,9 @@ mod tests {
             api: api.clone(),
             session,
             generation,
-            entries: vec![entry("ep1", None)],
-            initial_index: 0,
+            entries: HashMap::from([(0, entry("ep1", None))]),
+            initial_entry_id: 0,
+            deferred: None,
             rx: ev_rx,
             ipc_commands: cmd_tx,
             resources,
@@ -835,8 +1073,9 @@ mod tests {
             api,
             session,
             generation,
-            entries: vec![entry("ep1", None), entry("ep2", None)],
-            initial_index: 0,
+            entries: HashMap::from([(0, entry("ep1", None)), (1, entry("ep2", None))]),
+            initial_entry_id: 0,
+            deferred: None,
             rx: ev_rx,
             ipc_commands: cmd_tx,
             resources,
@@ -862,5 +1101,212 @@ mod tests {
             .unwrap();
         handle.await.unwrap();
         assert!(exit_start.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn deferred_chunking_prioritizes_adjacent_episodes_and_preserves_exact_order() {
+        let make = |id: usize| PendingPlaylistEpisode {
+            entry_id: id,
+            item: crate::api::models::BaseItemDto {
+                id: Some(format!("ep-{id}")),
+                ..Default::default()
+            },
+        };
+        let before: Vec<_> = (0..11).map(make).collect();
+        let after: Vec<_> = (12..23).map(make).collect();
+
+        let after_chunks = chunk_after_episodes(after);
+        assert_eq!(after_chunks[0].len(), 1);
+        assert_eq!(after_chunks[0][0].entry_id, 12);
+
+        let before_chunks = chunk_before_episodes(before);
+        assert_eq!(before_chunks[0].len(), 1);
+        assert_eq!(before_chunks[0][0].entry_id, 10);
+
+        // Simulate mpv playlist starting at [11], appending after_chunks, then prepending before_chunks.
+        let mut simulated = vec![11usize];
+        for chunk in after_chunks {
+            simulated.extend(chunk.into_iter().map(|e| e.entry_id));
+        }
+        for chunk in before_chunks {
+            let ids: Vec<usize> = chunk.into_iter().map(|e| e.entry_id).collect();
+            simulated.splice(0..0, ids);
+        }
+        assert_eq!(simulated, (0..23).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn report_loop_lazily_negotiates_after_then_before_and_cleans_up_temp_playlists() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut negotiated_order = Vec::new();
+            let mut reported_items = Vec::new();
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (line, body) = read_http_request(&mut socket).await;
+                if line.starts_with("POST /Items/ep-3/PlaybackInfo") {
+                    negotiated_order.push("ep-3".to_string());
+                    let resp = r#"{"PlaySessionId":"s3","MediaSources":[{"Id":"src-3","SupportsDirectPlay":true}]}"#;
+                    socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                resp.len(),
+                                resp
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                } else if line.starts_with("POST /Items/ep-1/PlaybackInfo") {
+                    negotiated_order.push("ep-1".to_string());
+                    let resp = r#"{"PlaySessionId":"s1","MediaSources":[{"Id":"src-1","SupportsDirectPlay":true}]}"#;
+                    socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                resp.len(),
+                                resp
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                } else if line.starts_with("POST /Sessions/Playing") {
+                    if let Some(id) = body.get("ItemId").and_then(Value::as_str) {
+                        reported_items.push((line, id.to_string()));
+                    }
+                    respond_empty(&mut socket).await;
+                    if reported_items.len() >= 4 {
+                        break;
+                    }
+                } else {
+                    respond_empty(&mut socket).await;
+                }
+            }
+            (negotiated_order, reported_items)
+        });
+
+        let (api, _) = Api::new(Client::new(&base, "device".into()));
+        let mut session = api.snapshot();
+        session.user_id = Some("user-a".into());
+        session.token = Some("token-a".into());
+        api.set_session(session.clone());
+        let generation = api.generation();
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("jellyfin-mpv-lazy-{unique}"));
+        crate::playback::process::create_private_dir(&dir).unwrap();
+        let resources =
+            PlaybackResources::new(dir.join("mpv.sock"), Vec::new(), None, Some(dir.clone()));
+
+        let deferred = DeferredEpisodeQueue {
+            before: vec![PendingPlaylistEpisode {
+                entry_id: 0,
+                item: crate::api::models::BaseItemDto {
+                    id: Some("ep-1".into()),
+                    name: Some("One".into()),
+                    type_field: Some("Episode".into()),
+                    index_number: Some(1),
+                    ..Default::default()
+                },
+            }],
+            after: vec![PendingPlaylistEpisode {
+                entry_id: 2,
+                item: crate::api::models::BaseItemDto {
+                    id: Some("ep-3".into()),
+                    name: Some("Three".into()),
+                    type_field: Some("Episode".into()),
+                    index_number: Some(3),
+                    ..Default::default()
+                },
+            }],
+            tracks: TrackPreferences::default(),
+        };
+
+        let (ev_tx, ev_rx) = mpsc::channel(16);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(16);
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (finished_tx, mut finished_rx) = watch::channel(false);
+
+        let handle = tokio::spawn(report_loop(ReportContext {
+            api,
+            session,
+            generation,
+            entries: HashMap::from([(1, entry("ep-2", None))]),
+            initial_entry_id: 1,
+            deferred: Some(deferred),
+            rx: ev_rx,
+            ipc_commands: cmd_tx,
+            resources,
+            trickplay_buffers: None,
+            shutdown_rx,
+            finished_tx: Some(finished_tx),
+        }));
+
+        // First IPC command must append ep-3 (entry_id = 2).
+        let append_cmd = tokio::time::timeout(Duration::from_secs(3), cmd_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let after_path = match append_cmd {
+            ipc::MpvCommand::AppendPlaylist {
+                entries,
+                playlist_file,
+            } => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].0, 2);
+                assert!(std::path::Path::new(&playlist_file).exists());
+                PathBuf::from(playlist_file)
+            }
+            other => panic!("expected AppendPlaylist, got {other:?}"),
+        };
+
+        // Second IPC command must prepend ep-1 (entry_id = 0).
+        let prepend_cmd = tokio::time::timeout(Duration::from_secs(3), cmd_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let before_path = match prepend_cmd {
+            ipc::MpvCommand::PrependPlaylist {
+                entries,
+                playlist_file,
+            } => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].0, 0);
+                assert!(std::path::Path::new(&playlist_file).exists());
+                PathBuf::from(playlist_file)
+            }
+            other => panic!("expected PrependPlaylist, got {other:?}"),
+        };
+
+        // Transition onto the lazily-negotiated ep-3 (entry_id = 2) and close.
+        ev_tx.send(ipc::MpvEvent::Loaded(2)).await.unwrap();
+        ev_tx.send(ipc::MpvEvent::Position(4.0)).await.unwrap();
+        ev_tx.send(ipc::MpvEvent::Closed).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), finished_rx.wait_for(|done| *done))
+            .await
+            .unwrap()
+            .unwrap();
+        handle.await.unwrap();
+
+        assert!(!after_path.exists(), "after m3u8 must be cleaned up");
+        assert!(!before_path.exists(), "before m3u8 must be cleaned up");
+        assert!(!dir.exists(), "fallback dir must be cleaned up");
+
+        let (negotiated_order, reported_items) =
+            tokio::time::timeout(Duration::from_secs(3), server)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(negotiated_order, vec!["ep-3", "ep-1"]);
+        assert_eq!(reported_items[0].1, "ep-2");
+        assert_eq!(reported_items[1].1, "ep-2");
+        assert_eq!(reported_items[2].1, "ep-3");
+        assert_eq!(reported_items[3].1, "ep-3");
     }
 }

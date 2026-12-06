@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
-use futures::{stream, StreamExt, TryStreamExt};
 
-use crate::api::{models::*, Api};
+use crate::api::{models::*, Api, Session};
 
 use super::ipc;
 
@@ -69,9 +68,49 @@ pub struct PlaybackRequest {
 }
 
 #[derive(Clone, Debug)]
+pub struct PendingPlaylistEpisode {
+    pub entry_id: usize,
+    pub item: BaseItemDto,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeferredEpisodeQueue {
+    pub before: Vec<PendingPlaylistEpisode>,
+    pub after: Vec<PendingPlaylistEpisode>,
+    pub tracks: TrackPreferences,
+}
+
+#[derive(Clone, Debug)]
 pub struct PreparedPlayback {
     pub entries: Vec<PlaylistEntry>,
     pub start_index: usize,
+    pub start_entry_id: usize,
+    pub deferred: Option<DeferredEpisodeQueue>,
+}
+
+impl PreparedPlayback {
+    pub fn has_any_trickplay(&self) -> bool {
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.options.trickplay.is_some())
+        {
+            return true;
+        }
+        self.deferred.as_ref().is_some_and(|deferred| {
+            deferred
+                .before
+                .iter()
+                .chain(deferred.after.iter())
+                .any(|pending| {
+                    pending
+                        .item
+                        .trickplay
+                        .as_ref()
+                        .is_some_and(|by_source| !by_source.is_empty())
+                })
+        })
+    }
 }
 
 /// Pick the highest-quality media source, preferring direct-play capability.
@@ -99,6 +138,29 @@ pub async fn negotiate(
     subtitle_stream_index: Option<i64>,
     subtitle_off: bool,
 ) -> Result<StreamDecision> {
+    let (session, generation) = api.snapshot_with_generation();
+    negotiate_with(
+        api,
+        &session,
+        generation,
+        item,
+        audio_stream_index,
+        subtitle_stream_index,
+        subtitle_off,
+    )
+    .await
+}
+
+/// Session-pinned variant of [`negotiate`] for background playlist preparation.
+pub async fn negotiate_with(
+    api: &Api,
+    session: &Session,
+    generation: u64,
+    item: &BaseItemDto,
+    audio_stream_index: Option<i64>,
+    subtitle_stream_index: Option<i64>,
+    subtitle_off: bool,
+) -> Result<StreamDecision> {
     let item_id = item.id.as_deref().context("item has no id")?;
 
     let preferred_source = item
@@ -107,7 +169,9 @@ pub async fn negotiate(
         .and_then(best_media_source)
         .and_then(|source| source.id.as_deref());
     let info = api
-        .playback_info(
+        .playback_info_with(
+            session,
+            generation,
             item_id,
             preferred_source,
             audio_stream_index,
@@ -130,13 +194,13 @@ pub async fn negotiate(
     } else {
         PLAY_DIRECT_STREAM
     };
-    let mut decision = stream_decision(api, item, src, method, is_direct_play);
+    let mut decision = stream_decision_for(session, item, src, method, is_direct_play);
     if !can_direct {
         let transcode_url = src
             .transcoding_url
             .clone()
             .context("server offered no transcode URL")?;
-        decision.url = api.sanitize_server_url(&transcode_url)?;
+        decision.url = Api::sanitize_server_url_for(session, &transcode_url)?;
         decision.play_method = PLAY_TRANSCODE.to_string();
     }
     decision.play_session_id = play_session_id;
@@ -151,13 +215,24 @@ pub fn stream_decision(
     play_method: &str,
     static_stream: bool,
 ) -> StreamDecision {
+    let session = api.snapshot();
+    stream_decision_for(&session, item, src, play_method, static_stream)
+}
+
+pub fn stream_decision_for(
+    session: &Session,
+    item: &BaseItemDto,
+    src: &MediaSourceInfo,
+    play_method: &str,
+    static_stream: bool,
+) -> StreamDecision {
     let item_id = item.id.as_deref().unwrap_or_default();
     let src_id = src.id.as_deref().unwrap_or_default();
     let mut query = vec![format!("MediaSourceId={src_id}")];
     if let Some(live) = &src.live_stream_id {
         query.push(format!("LiveStreamId={live}"));
     }
-    let url = api.build_url(&format!(
+    let url = session.url(&format!(
         "/Videos/{item_id}/stream?static={static_stream}&{}",
         query.join("&")
     ));
@@ -206,6 +281,38 @@ pub fn audio_selection(
     embedded_track_selection(source, "Audio", selected_stream_index)
 }
 
+pub(crate) fn build_ipc_config(entry: &PlaylistEntry, use_ipc_resume: bool) -> ipc::PlaylistConfig {
+    let allow_client_tracks = entry.decision.play_method != PLAY_TRANSCODE;
+    let external_subtitles = if allow_client_tracks {
+        entry.options.external_subtitles.clone()
+    } else {
+        Vec::new()
+    };
+    let selected_external = external_subtitles.iter().any(|subtitle| subtitle.selected);
+    let audio = allow_client_tracks
+        .then(|| audio_selection(&entry.decision.media_source, entry.options.aid))
+        .flatten();
+    let subtitle = (allow_client_tracks && !selected_external)
+        .then(|| subtitle_selection(&entry.decision.media_source, entry.options.sid))
+        .flatten();
+    ipc::PlaylistConfig {
+        url: entry.decision.url.clone(),
+        title: entry.options.title.clone(),
+        audio,
+        subtitle,
+        external_subtitles,
+        subtitle_off: entry.options.subtitle_off,
+        resume_seconds: use_ipc_resume
+            .then(|| {
+                entry
+                    .options
+                    .resume_ticks
+                    .map(|ticks| ticks as f64 / 10_000_000.0)
+            })
+            .flatten(),
+    }
+}
+
 pub fn select_trickplay(
     item: &BaseItemDto,
     media_source_id: Option<&str>,
@@ -235,6 +342,15 @@ pub fn resolve_external_subtitles(
     fallback: Option<&str>,
 ) -> Result<Vec<ExternalSubtitle>> {
     let session = api.snapshot();
+    resolve_external_subtitles_for(&session, source, selected_index, fallback)
+}
+
+pub fn resolve_external_subtitles_for(
+    session: &Session,
+    source: &MediaSourceInfo,
+    selected_index: Option<i64>,
+    fallback: Option<&str>,
+) -> Result<Vec<ExternalSubtitle>> {
     let mut subtitles = source
         .media_streams
         .as_deref()
@@ -248,7 +364,7 @@ pub fn resolve_external_subtitles(
         .filter_map(|stream| {
             stream.delivery_url.as_ref().map(|url| {
                 Ok(ExternalSubtitle {
-                    url: Api::sanitize_server_url_for(&session, url)?,
+                    url: Api::sanitize_server_url_for(session, url)?,
                     title: stream.display_label(),
                     selected: stream.index == selected_index,
                 })
@@ -258,7 +374,7 @@ pub fn resolve_external_subtitles(
     if !subtitles.iter().any(|subtitle| subtitle.selected) {
         if let Some(url) = fallback {
             subtitles.push(ExternalSubtitle {
-                url: Api::sanitize_server_url_for(&session, url)?,
+                url: Api::sanitize_server_url_for(session, url)?,
                 title: "Subtitle".to_string(),
                 selected: true,
             });
@@ -301,9 +417,40 @@ pub async fn prepare_playlist_entry(
     resume_ticks: Option<i64>,
     use_negotiated_resume: bool,
 ) -> Result<PlaylistEntry> {
-    let decision = negotiate(api, &item, tracks.aid, tracks.sid, tracks.subtitle_off).await?;
-    let external_subtitles = resolve_external_subtitles(
+    let (session, generation) = api.snapshot_with_generation();
+    prepare_playlist_entry_with(
         api,
+        &session,
+        generation,
+        item,
+        tracks,
+        resume_ticks,
+        use_negotiated_resume,
+    )
+    .await
+}
+
+pub async fn prepare_playlist_entry_with(
+    api: &Api,
+    session: &Session,
+    generation: u64,
+    item: BaseItemDto,
+    tracks: &TrackPreferences,
+    resume_ticks: Option<i64>,
+    use_negotiated_resume: bool,
+) -> Result<PlaylistEntry> {
+    let decision = negotiate_with(
+        api,
+        session,
+        generation,
+        &item,
+        tracks.aid,
+        tracks.sid,
+        tracks.subtitle_off,
+    )
+    .await?;
+    let external_subtitles = resolve_external_subtitles_for(
+        session,
         &decision.media_source,
         tracks.sid,
         tracks.external_subtitle_url.as_deref(),
@@ -361,6 +508,8 @@ pub async fn prepare_item_playback(
     Ok(PreparedPlayback {
         entries: vec![entry],
         start_index: 0,
+        start_entry_id: 0,
+        deferred: None,
     })
 }
 
@@ -405,42 +554,60 @@ pub async fn prepare_episode_playlist(
         episodes.sort_by_key(sort_key);
     }
 
-    let start_index = episodes
+    let start_pos = episodes
         .iter()
         .position(|episode| episode.id.as_deref() == Some(&current_id))
         .context("selected episode is missing from season")?;
-    let entries = stream::iter(episodes.into_iter().enumerate())
-        .map(|(index, episode)| {
-            let is_start = index == start_index;
-            let tracks = TrackPreferences {
-                aid: request.tracks.aid,
-                sid: request.tracks.sid,
-                subtitle_off: request.tracks.subtitle_off,
-                external_subtitle_url: is_start
-                    .then(|| request.tracks.external_subtitle_url.clone())
-                    .flatten(),
-            };
-            let resume_ticks = (is_start && request.resume)
-                .then_some(request.resume_ticks)
-                .flatten();
-            async move {
-                prepare_playlist_entry(
-                    api,
-                    episode,
-                    &tracks,
-                    resume_ticks,
-                    is_start && request.resume,
-                )
-                .await
-            }
-        })
-        .buffered(4)
-        .try_collect::<Vec<_>>()
-        .await?;
+
+    // Negotiate ONLY the starting episode upfront so mpv launches immediately
+    // even on 100+ episode whole-series queues; remaining episodes negotiate in
+    // the background and attach over persistent IPC.
+    let mut before = Vec::with_capacity(start_pos);
+    let mut after = Vec::with_capacity(episodes.len().saturating_sub(start_pos + 1));
+    let mut start_episode = None;
+    for (entry_id, episode) in episodes.into_iter().enumerate() {
+        if entry_id < start_pos {
+            before.push(PendingPlaylistEpisode {
+                entry_id,
+                item: episode,
+            });
+        } else if entry_id == start_pos {
+            start_episode = Some(episode);
+        } else {
+            after.push(PendingPlaylistEpisode {
+                entry_id,
+                item: episode,
+            });
+        }
+    }
+
+    let start_episode = start_episode.context("selected episode is missing from season")?;
+    let resume_ticks = request.resume.then_some(request.resume_ticks).flatten();
+    let start_entry = prepare_playlist_entry(
+        api,
+        start_episode,
+        &request.tracks,
+        resume_ticks,
+        request.resume,
+    )
+    .await?;
+
+    let deferred = (!before.is_empty() || !after.is_empty()).then_some(DeferredEpisodeQueue {
+        before,
+        after,
+        tracks: TrackPreferences {
+            aid: request.tracks.aid,
+            sid: request.tracks.sid,
+            subtitle_off: request.tracks.subtitle_off,
+            external_subtitle_url: None,
+        },
+    });
 
     Ok(PreparedPlayback {
-        entries,
-        start_index,
+        entries: vec![start_entry],
+        start_index: 0,
+        start_entry_id: start_pos,
+        deferred,
     })
 }
 
@@ -777,11 +944,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepare_episode_playlist_orders_season_and_applies_resume_only_to_start() {
+    async fn prepare_episode_playlist_negotiates_only_start_upfront_and_defers_rest() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
-            for _ in 0..3 {
+            // Expect ONLY 2 requests: 1 episodes GET + 1 PlaybackInfo POST for ep-2.
+            for _ in 0..2 {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let request = read_http_request(&mut socket).await;
                 let line = request.lines().next().unwrap();
@@ -790,17 +958,12 @@ mod tests {
                         &mut socket,
                         &json!({
                             "Items": [
+                                {"Id": "ep-3", "Name": "Three", "Type": "Episode", "SeriesId": "series-1", "SeasonId": "season-1", "SeriesName": "Show", "IndexNumber": 3},
                                 {"Id": "ep-2", "Name": "Two", "Type": "Episode", "SeriesId": "series-1", "SeasonId": "season-1", "SeriesName": "Show", "IndexNumber": 2},
                                 {"Id": "ep-1", "Name": "One", "Type": "Episode", "SeriesId": "series-1", "SeasonId": "season-1", "SeriesName": "Show", "IndexNumber": 1}
                             ]
                         })
                         .to_string(),
-                    )
-                    .await;
-                } else if line.contains("/Items/ep-1/PlaybackInfo") {
-                    respond_json(
-                        &mut socket,
-                        r#"{"PlaySessionId":"s1","UserData":{"PlaybackPositionTicks":50000000},"MediaSources":[{"Id":"src-1","SupportsDirectPlay":true}]}"#,
                     )
                     .await;
                 } else if line.contains("/Items/ep-2/PlaybackInfo") {
@@ -810,7 +973,7 @@ mod tests {
                     )
                     .await;
                 } else {
-                    panic!("unexpected request: {line}");
+                    panic!("unexpected upfront request: {line}");
                 }
             }
         });
@@ -838,7 +1001,12 @@ mod tests {
             PlaybackRequest {
                 item_id: "ep-2".into(),
                 item: Some(ep2),
-                tracks: TrackPreferences::default(),
+                tracks: TrackPreferences {
+                    aid: Some(1),
+                    sid: Some(2),
+                    subtitle_off: false,
+                    external_subtitle_url: Some("/Subs/start.vtt".into()),
+                },
                 resume_ticks: Some(77_000_000),
                 resume: true,
                 play_whole_series: false,
@@ -847,13 +1015,23 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(prepared.start_index, 1);
-        assert_eq!(prepared.entries.len(), 2);
-        assert_eq!(prepared.entries[0].options.item_id, "ep-1");
-        assert_eq!(prepared.entries[0].options.resume_ticks, None);
-        assert_eq!(prepared.entries[1].options.item_id, "ep-2");
-        assert_eq!(prepared.entries[1].options.resume_ticks, Some(77_000_000));
-        assert_eq!(prepared.entries[1].options.title, "Show  ·  E02  ·  Two");
+        assert_eq!(prepared.start_index, 0);
+        assert_eq!(prepared.start_entry_id, 1);
+        assert_eq!(prepared.entries.len(), 1);
+        assert_eq!(prepared.entries[0].options.item_id, "ep-2");
+        assert_eq!(prepared.entries[0].options.resume_ticks, Some(77_000_000));
+        assert_eq!(prepared.entries[0].options.title, "Show  ·  E02  ·  Two");
+
+        let deferred = prepared.deferred.expect("deferred queue must exist");
+        assert_eq!(deferred.before.len(), 1);
+        assert_eq!(deferred.before[0].entry_id, 0);
+        assert_eq!(deferred.before[0].item.id.as_deref(), Some("ep-1"));
+        assert_eq!(deferred.after.len(), 1);
+        assert_eq!(deferred.after[0].entry_id, 2);
+        assert_eq!(deferred.after[0].item.id.as_deref(), Some("ep-3"));
+        assert_eq!(deferred.tracks.aid, Some(1));
+        assert_eq!(deferred.tracks.sid, Some(2));
+        assert!(deferred.tracks.external_subtitle_url.is_none());
         server.await.unwrap();
     }
 }

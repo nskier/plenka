@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,10 +10,11 @@ use crate::api::{Api, Session};
 
 use super::ipc;
 use super::negotiate::{
-    audio_selection, subtitle_selection, PlayOptions, PlaylistEntry, StreamDecision, PLAY_TRANSCODE,
+    build_ipc_config, PlayOptions, PlaylistEntry, PreparedPlayback, StreamDecision,
 };
 use super::process::{
-    mpv_arguments, prepare_runtime_artifacts, spawn_mpv, wait_for_socket, PlaybackResources,
+    mpv_arguments, prepare_runtime_artifacts_with_trickplay, spawn_mpv, wait_for_socket,
+    PlaybackResources,
 };
 use super::report::{report_loop, ReportContext};
 use super::trickplay::TrickplayBuffers;
@@ -79,14 +81,28 @@ impl PlaybackManager {
 
     /// Spawn mpv for a single item, replacing any active playback.
     pub async fn play(&self, api: &Api, decision: StreamDecision, opts: PlayOptions) -> Result<()> {
-        self.play_playlist(
+        self.play_prepared(
             api,
-            vec![PlaylistEntry {
-                decision,
-                options: opts,
-            }],
-            0,
+            PreparedPlayback {
+                entries: vec![PlaylistEntry {
+                    decision,
+                    options: opts,
+                }],
+                start_index: 0,
+                start_entry_id: 0,
+                deferred: None,
+            },
         )
+        .await
+    }
+
+    /// Spawn mpv for a prepared playback (single item or episode queue with
+    /// lazy background negotiation), replacing any active playback first.
+    pub async fn play_prepared(&self, api: &Api, prepared: PreparedPlayback) -> Result<()> {
+        let force_trickplay = prepared.has_any_trickplay();
+        self.play_prepared_with_launcher(api, prepared, move |entries, start_index, session| {
+            launch_mpv(entries, start_index, session, force_trickplay)
+        })
         .await
     }
 
@@ -98,8 +114,16 @@ impl PlaybackManager {
         entries: Vec<PlaylistEntry>,
         start_index: usize,
     ) -> Result<()> {
-        self.play_playlist_with_launcher(api, entries, start_index, launch_mpv)
-            .await
+        self.play_prepared(
+            api,
+            PreparedPlayback {
+                entries,
+                start_index,
+                start_entry_id: start_index,
+                deferred: None,
+            },
+        )
+        .await
     }
 
     /// Stop any in-flight startup or active playback, awaiting `/Sessions/Playing/Stopped`
@@ -149,6 +173,7 @@ impl PlaybackManager {
         self.startup.lock().unwrap().generation == generation
     }
 
+    #[cfg(test)]
     pub(crate) async fn play_playlist_with_launcher<F, Fut>(
         &self,
         api: &Api,
@@ -160,6 +185,35 @@ impl PlaybackManager {
         F: FnOnce(Vec<PlaylistEntry>, usize, Session) -> Fut,
         Fut: std::future::Future<Output = Result<LaunchedMpv>>,
     {
+        self.play_prepared_with_launcher(
+            api,
+            PreparedPlayback {
+                entries,
+                start_index,
+                start_entry_id: start_index,
+                deferred: None,
+            },
+            launcher,
+        )
+        .await
+    }
+
+    pub(crate) async fn play_prepared_with_launcher<F, Fut>(
+        &self,
+        api: &Api,
+        prepared: PreparedPlayback,
+        launcher: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(Vec<PlaylistEntry>, usize, Session) -> Fut,
+        Fut: std::future::Future<Output = Result<LaunchedMpv>>,
+    {
+        let PreparedPlayback {
+            entries,
+            start_index,
+            start_entry_id,
+            deferred,
+        } = prepared;
         if entries.get(start_index).is_none() {
             return Err(anyhow!("playlist start entry is missing"));
         }
@@ -196,14 +250,23 @@ impl PlaybackManager {
         } = launched;
 
         let (tx, mut rx) = mpsc::channel(64);
-        let (ipc_commands, ipc_command_rx) = mpsc::channel(8);
-        let ipc_playlist = build_ipc_playlist(&entries);
+        let (ipc_commands, ipc_command_rx) = mpsc::channel(32);
+        let initial_ids: Vec<usize> = if entries.len() == 1 {
+            vec![start_entry_id]
+        } else {
+            (0..entries.len()).collect()
+        };
+        let ipc_playlist: Vec<(usize, ipc::PlaylistConfig)> = initial_ids
+            .iter()
+            .copied()
+            .zip(build_ipc_playlist(&entries))
+            .collect();
         let playlist_files = resources
             .playlist_files()
             .iter()
             .map(|(path, before)| (path.to_string_lossy().into_owned(), *before))
             .collect();
-        tokio::spawn(ipc::playlist_reader(
+        tokio::spawn(ipc::playlist_reader_with_ids(
             stream,
             tx.clone(),
             ipc_playlist,
@@ -223,8 +286,8 @@ impl PlaybackManager {
             res = wait_for_loaded(&mut rx) => res,
         };
 
-        let active_index = match startup {
-            Ok(index) => index,
+        let active_entry_id = match startup {
+            Ok(entry_id) => entry_id,
             Err(error) => {
                 resources.terminate_and_reap().await;
                 drop(trickplay_buffers);
@@ -240,6 +303,9 @@ impl PlaybackManager {
             return Ok(());
         }
 
+        let entries_by_id: HashMap<usize, PlaylistEntry> =
+            initial_ids.into_iter().zip(entries).collect();
+
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let (finished_tx, finished_rx) = watch::channel(false);
 
@@ -247,8 +313,9 @@ impl PlaybackManager {
             api: api.clone(),
             session,
             generation,
-            entries,
-            initial_index: active_index,
+            entries: entries_by_id,
+            initial_entry_id: active_entry_id,
+            deferred,
             rx,
             ipc_commands,
             resources,
@@ -269,6 +336,7 @@ async fn launch_mpv(
     entries: Vec<PlaylistEntry>,
     start_index: usize,
     session: Session,
+    force_trickplay: bool,
 ) -> Result<LaunchedMpv> {
     let start = entries
         .get(start_index)
@@ -277,8 +345,13 @@ async fn launch_mpv(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let (mut resources, trickplay_buffers) =
-        prepare_runtime_artifacts(&entries, start_index, &session.device_id, unique)?;
+    let (mut resources, trickplay_buffers) = prepare_runtime_artifacts_with_trickplay(
+        &entries,
+        start_index,
+        &session.device_id,
+        unique,
+        force_trickplay,
+    )?;
 
     let socket_str = resources.socket_path().to_string_lossy().into_owned();
     let auth_header = session.auth_header_value();
@@ -318,37 +391,7 @@ fn build_ipc_playlist(entries: &[PlaylistEntry]) -> Vec<ipc::PlaylistConfig> {
     let use_ipc_resume = entries.len() > 1;
     entries
         .iter()
-        .map(|entry| {
-            let allow_client_tracks = entry.decision.play_method != PLAY_TRANSCODE;
-            let external_subtitles = if allow_client_tracks {
-                entry.options.external_subtitles.clone()
-            } else {
-                Vec::new()
-            };
-            let selected_external = external_subtitles.iter().any(|subtitle| subtitle.selected);
-            let audio = allow_client_tracks
-                .then(|| audio_selection(&entry.decision.media_source, entry.options.aid))
-                .flatten();
-            let subtitle = (allow_client_tracks && !selected_external)
-                .then(|| subtitle_selection(&entry.decision.media_source, entry.options.sid))
-                .flatten();
-            ipc::PlaylistConfig {
-                url: entry.decision.url.clone(),
-                title: entry.options.title.clone(),
-                audio,
-                subtitle,
-                external_subtitles,
-                subtitle_off: entry.options.subtitle_off,
-                resume_seconds: use_ipc_resume
-                    .then(|| {
-                        entry
-                            .options
-                            .resume_ticks
-                            .map(|ticks| ticks as f64 / 10_000_000.0)
-                    })
-                    .flatten(),
-            }
-        })
+        .map(|entry| build_ipc_config(entry, use_ipc_resume))
         .collect()
 }
 
@@ -376,7 +419,7 @@ mod tests {
     use super::*;
     use crate::api::models::{MediaSourceInfo, MediaStream};
     use crate::api::Client;
-    use crate::playback::negotiate::{PLAY_DIRECT, PLAY_DIRECT_STREAM};
+    use crate::playback::negotiate::{PLAY_DIRECT, PLAY_DIRECT_STREAM, PLAY_TRANSCODE};
     use crate::playback::process::create_private_dir;
     use serde_json::Value;
     use std::path::PathBuf;

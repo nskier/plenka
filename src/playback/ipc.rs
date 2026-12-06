@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -40,7 +42,18 @@ pub struct PlaylistConfig {
 
 #[derive(Debug, Clone)]
 pub enum MpvCommand {
-    ScriptMessageTo { target: String, args: Vec<String> },
+    ScriptMessageTo {
+        target: String,
+        args: Vec<String>,
+    },
+    AppendPlaylist {
+        entries: Vec<(usize, PlaylistConfig)>,
+        playlist_file: String,
+    },
+    PrependPlaylist {
+        entries: Vec<(usize, PlaylistConfig)>,
+        playlist_file: String,
+    },
     Quit,
 }
 
@@ -52,13 +65,20 @@ impl MpvCommand {
                 command.extend(args.iter().cloned());
                 json!({ "command": command }).to_string()
             }
+            Self::AppendPlaylist { playlist_file, .. } => {
+                json!({ "command": ["loadlist", playlist_file, "append"] }).to_string()
+            }
+            Self::PrependPlaylist { playlist_file, .. } => {
+                json!({ "command": ["loadlist", playlist_file, "insert-at", 0] }).to_string()
+            }
             Self::Quit => json!({ "command": ["quit"] }).to_string(),
         }
     }
 }
 
 struct IpcState {
-    playlist: Vec<PlaylistConfig>,
+    configs: HashMap<usize, PlaylistConfig>,
+    mpv_order: Vec<usize>,
     loaded: bool,
     ever_loaded: bool,
     playlist_pos: usize,
@@ -70,12 +90,19 @@ struct IpcState {
 }
 
 impl IpcState {
-    fn new(playlist: Vec<PlaylistConfig>, start_index: usize) -> Self {
+    fn new(initial: Vec<(usize, PlaylistConfig)>, start_pos: usize) -> Self {
+        let mut configs = HashMap::with_capacity(initial.len());
+        let mut mpv_order = Vec::with_capacity(initial.len());
+        for (id, config) in initial {
+            mpv_order.push(id);
+            configs.insert(id, config);
+        }
         Self {
-            playlist,
+            configs,
+            mpv_order,
             loaded: false,
             ever_loaded: false,
-            playlist_pos: start_index,
+            playlist_pos: start_pos,
             path: None,
             active_audio: None,
             active_subtitle: None,
@@ -87,6 +114,24 @@ impl IpcState {
     fn allocate_request_id(&mut self) -> i64 {
         self.next_request_id += 1;
         self.next_request_id
+    }
+
+    fn append_entries(&mut self, entries: Vec<(usize, PlaylistConfig)>) {
+        for (id, config) in entries {
+            self.mpv_order.push(id);
+            self.configs.insert(id, config);
+        }
+    }
+
+    fn prepend_entries(&mut self, entries: Vec<(usize, PlaylistConfig)>) {
+        let added = entries.len();
+        let mut ids = Vec::with_capacity(added);
+        for (id, config) in entries {
+            ids.push(id);
+            self.configs.insert(id, config);
+        }
+        self.mpv_order.splice(0..0, ids);
+        self.playlist_pos += added;
     }
 }
 
@@ -125,6 +170,18 @@ pub async fn playlist_reader(
     playlist: Vec<PlaylistConfig>,
     playlist_files: Vec<(String, bool)>,
     start_index: usize,
+    commands: mpsc::Receiver<MpvCommand>,
+) {
+    let initial = playlist.into_iter().enumerate().collect();
+    playlist_reader_with_ids(stream, tx, initial, playlist_files, start_index, commands).await;
+}
+
+pub async fn playlist_reader_with_ids(
+    stream: UnixStream,
+    tx: mpsc::Sender<MpvEvent>,
+    initial: Vec<(usize, PlaylistConfig)>,
+    playlist_files: Vec<(String, bool)>,
+    start_pos: usize,
     mut commands: mpsc::Receiver<MpvCommand>,
 ) {
     let (read, mut write) = stream.into_split();
@@ -137,7 +194,7 @@ pub async fn playlist_reader(
     }
 
     let mut lines = BufReader::new(read).lines();
-    let mut state = IpcState::new(playlist, start_index);
+    let mut state = IpcState::new(initial, start_pos);
     let mut commands_open = true;
 
     loop {
@@ -185,7 +242,17 @@ pub async fn playlist_reader(
             command = commands.recv(), if commands_open => {
                 match command {
                     Some(command) => {
-                        if write_raw_line(&mut write, &command.to_json()).await.is_err() {
+                        let json_line = command.to_json();
+                        match command {
+                            MpvCommand::AppendPlaylist { entries, .. } => {
+                                state.append_entries(entries);
+                            }
+                            MpvCommand::PrependPlaylist { entries, .. } => {
+                                state.prepend_entries(entries);
+                            }
+                            MpvCommand::ScriptMessageTo { .. } | MpvCommand::Quit => {}
+                        }
+                        if write_raw_line(&mut write, &json_line).await.is_err() {
                             break;
                         }
                         let _ = write.flush().await;
@@ -269,13 +336,25 @@ async fn handle_file_loaded(
 ) -> Result<bool> {
     state.loaded = true;
     state.ever_loaded = true;
-    let index = state
+    let entry_id = state
         .path
         .as_deref()
-        .and_then(|path| state.playlist.iter().position(|entry| entry.url == path))
-        .unwrap_or(state.playlist_pos)
-        .min(state.playlist.len().saturating_sub(1));
-    let Some(config) = state.playlist.get_mut(index) else {
+        .and_then(|path| {
+            state
+                .mpv_order
+                .iter()
+                .copied()
+                .find(|id| state.configs.get(id).is_some_and(|cfg| cfg.url == path))
+        })
+        .or_else(|| state.mpv_order.get(state.playlist_pos).copied())
+        .or_else(|| state.mpv_order.last().copied());
+    let Some(entry_id) = entry_id else {
+        let _ = tx
+            .send(MpvEvent::Error("playlist entry is missing".into()))
+            .await;
+        return Ok(true);
+    };
+    let Some(config) = state.configs.get_mut(&entry_id) else {
         let _ = tx
             .send(MpvEvent::Error("playlist entry is missing".into()))
             .await;
@@ -328,7 +407,7 @@ async fn handle_file_loaded(
     }
 
     write.flush().await?;
-    Ok(tx.send(MpvEvent::Loaded(index)).await.is_ok())
+    Ok(tx.send(MpvEvent::Loaded(entry_id)).await.is_ok())
 }
 
 async fn handle_track_list_response(
@@ -1016,5 +1095,110 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dynamic_append_and_prepend_keep_stable_entry_ids() {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (server, client) = UnixStream::pair().unwrap();
+            let (tx, mut rx) = mpsc::channel(16);
+            let (cmd_tx, cmd_rx) = mpsc::channel(8);
+            let config = |number: usize| PlaylistConfig {
+                url: format!("https://server.test/episode-{number}"),
+                title: format!("Episode {number}"),
+                audio: None,
+                subtitle: None,
+                external_subtitles: Vec::new(),
+                subtitle_off: false,
+                resume_seconds: None,
+            };
+
+            // Start with only episode 2 (entry_id = 1).
+            let task = tokio::spawn(playlist_reader_with_ids(
+                server,
+                tx,
+                vec![(1, config(2))],
+                Vec::new(),
+                0,
+                cmd_rx,
+            ));
+            let (read, mut write) = client.into_split();
+            let mut lines = BufReader::new(read).lines();
+            drain_initial_observes(&mut lines).await;
+
+            // Load start episode -> reports stable entry_id = 1.
+            write
+                .write_all(
+                    b"{\"event\":\"property-change\",\"name\":\"path\",\"data\":\"https://server.test/episode-2\"}\n{\"event\":\"file-loaded\"}\n",
+                )
+                .await
+                .unwrap();
+            assert!(matches!(rx.recv().await, Some(MpvEvent::Loaded(1))));
+            let title_cmd: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(
+                title_cmd["command"],
+                json!(["set_property", "force-media-title", "Episode 2"])
+            );
+
+            // Lazily append episode 3 (entry_id = 2).
+            cmd_tx
+                .send(MpvCommand::AppendPlaylist {
+                    entries: vec![(2, config(3))],
+                    playlist_file: "/tmp/after-1.m3u8".into(),
+                })
+                .await
+                .unwrap();
+            let append_cmd: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(
+                append_cmd["command"],
+                json!(["loadlist", "/tmp/after-1.m3u8", "append"])
+            );
+
+            // Lazily prepend episode 1 (entry_id = 0).
+            cmd_tx
+                .send(MpvCommand::PrependPlaylist {
+                    entries: vec![(0, config(1))],
+                    playlist_file: "/tmp/before-2.m3u8".into(),
+                })
+                .await
+                .unwrap();
+            let prepend_cmd: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(
+                prepend_cmd["command"],
+                json!(["loadlist", "/tmp/before-2.m3u8", "insert-at", 0])
+            );
+
+            // Skip to episode 3 -> resolves stable entry_id = 2.
+            write
+                .write_all(
+                    b"{\"event\":\"end-file\",\"reason\":\"eof\"}\n{\"event\":\"property-change\",\"name\":\"playlist-pos\",\"data\":2}\n{\"event\":\"property-change\",\"name\":\"path\",\"data\":\"https://server.test/episode-3\"}\n{\"event\":\"file-loaded\"}\n",
+                )
+                .await
+                .unwrap();
+            assert!(matches!(rx.recv().await, Some(MpvEvent::Ended)));
+            assert!(matches!(rx.recv().await, Some(MpvEvent::Loaded(2))));
+
+            // Skip back to prepended episode 1 -> resolves stable entry_id = 0.
+            write
+                .write_all(
+                    b"{\"event\":\"end-file\",\"reason\":\"redirect\"}\n{\"event\":\"property-change\",\"name\":\"playlist-pos\",\"data\":0}\n{\"event\":\"property-change\",\"name\":\"path\",\"data\":\"https://server.test/episode-1\"}\n{\"event\":\"file-loaded\"}\n",
+                )
+                .await
+                .unwrap();
+            assert!(matches!(rx.recv().await, Some(MpvEvent::Ended)));
+            assert!(matches!(rx.recv().await, Some(MpvEvent::Loaded(0))));
+
+            write
+                .write_all(b"{\"event\":\"shutdown\"}\n")
+                .await
+                .unwrap();
+            assert!(matches!(rx.recv().await, Some(MpvEvent::Closed)));
+            task.await.unwrap();
+        })
+        .await
+        .expect("dynamic playlist test timed out");
     }
 }

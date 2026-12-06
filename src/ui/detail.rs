@@ -1200,16 +1200,7 @@ fn trigger_play(
             if api_task.generation() != generation {
                 return Ok(());
             }
-            if prepared.entries.len() == 1 && prepared.start_index == 0 {
-                let entry = prepared.entries.into_iter().next().expect("one entry");
-                playback
-                    .play(&api_task, entry.decision, entry.options)
-                    .await?;
-            } else {
-                playback
-                    .play_playlist(&api_task, prepared.entries, prepared.start_index)
-                    .await?;
-            }
+            playback.play_prepared(&api_task, prepared).await?;
             Ok(())
         }
         .await;

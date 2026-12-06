@@ -818,6 +818,29 @@ impl Api {
         subtitle_off: bool,
     ) -> Result<PlaybackInfo> {
         let (session, generation) = self.snapshot_with_generation();
+        self.playback_info_with(
+            &session,
+            generation,
+            item_id,
+            media_source_id,
+            audio_stream_index,
+            subtitle_stream_index,
+            subtitle_off,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn playback_info_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        item_id: &str,
+        media_source_id: Option<&str>,
+        audio_stream_index: Option<i64>,
+        subtitle_stream_index: Option<i64>,
+        subtitle_off: bool,
+    ) -> Result<PlaybackInfo> {
         let item_id = encode_path_segment(item_id);
         let mut body = json!({
             "UserId": session.user_id.as_deref().unwrap_or_default(),
@@ -868,7 +891,7 @@ impl Api {
             body["SubtitleStreamIndex"] = json!(subtitle);
         }
         self.send_authed(
-            &session,
+            session,
             Some(generation),
             Method::POST,
             &format!("/Items/{item_id}/PlaybackInfo"),

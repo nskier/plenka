@@ -45,6 +45,18 @@ impl PlaybackResources {
         &self.playlist_files
     }
 
+    pub fn runtime_dir(&self) -> PathBuf {
+        self.socket_path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir)
+    }
+
+    pub fn track_playlist_file(&mut self, path: PathBuf, before: bool) {
+        self.playlist_files.push((path, before));
+    }
+
     pub fn trickplay_dir(&self) -> Option<&Path> {
         self.trickplay_dir.as_deref()
     }
@@ -157,11 +169,34 @@ pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
     }
 }
 
+pub fn write_dynamic_playlist_file(
+    runtime_dir: &Path,
+    unique: u128,
+    seq: usize,
+    label: &str,
+    entries: &[PlaylistEntry],
+) -> Result<PathBuf> {
+    let path = runtime_dir.join(format!("jellyfin-mpv-{unique}-{label}-{seq}.m3u8"));
+    std::fs::write(&path, playlist_contents(entries, 0, entries.len()))
+        .with_context(|| format!("writing dynamic {label} playlist"))?;
+    Ok(path)
+}
+
 pub fn prepare_runtime_artifacts(
     entries: &[PlaylistEntry],
     start_index: usize,
     device_id: &str,
     unique: u128,
+) -> Result<(PlaybackResources, Option<TrickplayBuffers>)> {
+    prepare_runtime_artifacts_with_trickplay(entries, start_index, device_id, unique, false)
+}
+
+pub fn prepare_runtime_artifacts_with_trickplay(
+    entries: &[PlaylistEntry],
+    start_index: usize,
+    device_id: &str,
+    unique: u128,
+    force_trickplay: bool,
 ) -> Result<(PlaybackResources, Option<TrickplayBuffers>)> {
     let (runtime_dir, runtime_fallback_dir) = create_runtime_dir(unique)?;
     let socket_path = runtime_dir.join(format!(
@@ -192,9 +227,10 @@ pub fn prepare_runtime_artifacts(
         resources.playlist_files = playlist_files;
     }
 
-    let has_trickplay = entries
-        .iter()
-        .any(|entry| entry.options.trickplay.is_some());
+    let has_trickplay = force_trickplay
+        || entries
+            .iter()
+            .any(|entry| entry.options.trickplay.is_some());
     let trickplay_buffers = if has_trickplay {
         let buffers = super::trickplay::create_trickplay_buffers()?;
         if buffers.is_some() {
