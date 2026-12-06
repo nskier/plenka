@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::glib;
@@ -14,10 +14,86 @@ use crate::ui::media::{fully_watched, rounded_image_frame, WatchedIndicator};
 use crate::ui::media_page::{MediaPage, PageLayout};
 use crate::ui::{card, runtime, Navigate};
 
+struct ThumbnailEntry {
+    frame: glib::WeakRef<gtk::Overlay>,
+    full_width: i32,
+    full_height: i32,
+    compact_width: i32,
+    compact_height: i32,
+}
+
+/// Shared responsive thumbnail tracker attached to a single `adw::BreakpointBin`
+/// rather than allocating a `BreakpointBin` per episode row.
+#[derive(Clone)]
+pub(super) struct CompactThumbnails {
+    compact: Rc<Cell<bool>>,
+    entries: Rc<RefCell<Vec<ThumbnailEntry>>>,
+}
+
+impl CompactThumbnails {
+    pub(super) fn new(bin: &adw::BreakpointBin) -> Self {
+        let compact = Rc::new(Cell::new(false));
+        let entries = Rc::new(RefCell::new(Vec::new()));
+        let tracker = Self { compact, entries };
+
+        let breakpoint =
+            adw::Breakpoint::new(adw::BreakpointCondition::parse("max-width: 460px").unwrap());
+        {
+            let tracker = tracker.clone();
+            breakpoint.connect_apply(move |_| tracker.set_compact(true));
+        }
+        {
+            let tracker = tracker.clone();
+            breakpoint.connect_unapply(move |_| tracker.set_compact(false));
+        }
+        bin.add_breakpoint(breakpoint);
+        tracker
+    }
+
+    fn set_compact(&self, is_compact: bool) {
+        self.compact.set(is_compact);
+        let mut entries = self.entries.borrow_mut();
+        entries.retain(|entry| {
+            let Some(frame) = entry.frame.upgrade() else {
+                return false;
+            };
+            let (width, height) = if is_compact {
+                (entry.compact_width, entry.compact_height)
+            } else {
+                (entry.full_width, entry.full_height)
+            };
+            frame.set_size_request(width, height);
+            true
+        });
+    }
+
+    pub(super) fn clear(&self) {
+        self.entries.borrow_mut().clear();
+    }
+
+    fn register(&self, frame: &gtk::Overlay, full_width: i32, full_height: i32, aspect_ratio: f32) {
+        let compact_width = 80;
+        let compact_height = (80.0 / aspect_ratio).round() as i32;
+        if self.compact.get() {
+            frame.set_size_request(compact_width, compact_height);
+        }
+        let mut entries = self.entries.borrow_mut();
+        entries.retain(|entry| entry.frame.upgrade().is_some());
+        entries.push(ThumbnailEntry {
+            frame: frame.downgrade(),
+            full_width,
+            full_height,
+            compact_width,
+            compact_height,
+        });
+    }
+}
+
 pub struct SeasonView {
     pub widget: gtk::Box,
     api: Api,
     page: MediaPage,
+    compact_thumbs: CompactThumbnails,
     title: gtk::Label,
     subtitle: gtk::Label,
     episodes: gtk::ListBox,
@@ -56,6 +132,7 @@ impl SeasonView {
         body.append(&episodes_title);
         body.append(&episodes);
         let page = MediaPage::new(&info, &body, PageLayout::Text);
+        let compact_thumbs = CompactThumbnails::new(&page.widget);
 
         let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
         outer.set_vexpand(true);
@@ -65,6 +142,7 @@ impl SeasonView {
             widget: outer,
             api,
             page,
+            compact_thumbs,
             title,
             subtitle,
             episodes,
@@ -82,6 +160,7 @@ impl SeasonView {
         self.title.set_text(name);
         self.subtitle.set_text("");
         self.spinner.start();
+        self.compact_thumbs.clear();
         clear_list(&self.episodes);
 
         let api = self.api.clone();
@@ -112,11 +191,14 @@ impl SeasonView {
         let spinner = self.spinner.clone();
         let navigate = self.navigate.borrow().clone();
         let page = self.page.clone();
+        let compact_thumbs = self.compact_thumbs.clone();
         glib::spawn_future_local(async move {
             let Ok(result) = rx.recv().await else {
                 return;
             };
-            if !load.is_current(&api) { return; }
+            if !load.is_current(&api) {
+                return;
+            }
             spinner.stop();
             let Ok((season, series, mut episodes)) = result else {
                 return;
@@ -132,10 +214,13 @@ impl SeasonView {
                     &api,
                     &episode,
                     navigate.clone(),
-                    image_width,
-                    image_aspect_ratio,
-                    None,
-                    None,
+                    EpisodeRowMedia {
+                        image_width,
+                        image_aspect_ratio,
+                        compact_thumbs: Some(&compact_thumbs),
+                        on_watch_change: None,
+                        indicator: None,
+                    },
                 );
                 episodes_list.append(&row);
             }
@@ -143,81 +228,19 @@ impl SeasonView {
     }
 }
 
-#[cfg(test)]
-mod thumbnail_tests {
-    use super::*;
-
-    #[test]
-    #[ignore = "requires a GTK display"]
-    fn mixed_artwork_fills_equal_thumbnail_allocations() {
-        gtk::init().unwrap();
-        let (api, _) = Api::new(crate::api::Client::new("http://127.0.0.1:1", "test".into()));
-        let list = gtk::ListBox::new();
-        let mut pictures = Vec::new();
-        for (width, height) in [(1600, 900), (800, 600)] {
-            let row = episode_row(
-                &api,
-                &BaseItemDto::default(),
-                None,
-                160,
-                4.0 / 3.0,
-                None,
-                None,
-            );
-            let row_content = row.child().unwrap();
-            let button = row_content
-                .first_child()
-                .unwrap()
-                .downcast::<gtk::Button>()
-                .unwrap();
-            let content = button.child().unwrap();
-            let frame = content.first_child().unwrap();
-            let picture = crate::ui::children(&frame)
-                .into_iter()
-                .find_map(|child| child.downcast::<gtk::Picture>().ok())
-                .unwrap();
-            let bytes = adw::glib::Bytes::from_owned(vec![255u8; width * height * 4]);
-            let texture = gtk::gdk::MemoryTexture::new(
-                width as i32,
-                height as i32,
-                gtk::gdk::MemoryFormat::R8g8b8a8,
-                &bytes,
-                width * 4,
-            );
-            picture.set_paintable(Some(&texture));
-            list.append(&row);
-            pictures.push((frame, picture));
-        }
-        let window = gtk::Window::builder()
-            .default_width(730)
-            .child(&list)
-            .build();
-        window.present();
-        let context = adw::glib::MainContext::default();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
-        while std::time::Instant::now() < deadline {
-            while context.pending() {
-                context.iteration(false);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        for (frame, picture) in pictures {
-            assert_eq!((frame.width(), frame.height()), (160, 120));
-            assert_eq!((picture.width(), picture.height()), (160, 120));
-            assert_eq!(picture.content_fit(), gtk::ContentFit::Cover);
-        }
-        window.close();
-    }
+pub(super) struct EpisodeRowMedia<'a> {
+    pub image_width: i32,
+    pub image_aspect_ratio: f32,
+    pub compact_thumbs: Option<&'a CompactThumbnails>,
+    pub on_watch_change: Option<Rc<dyn Fn(String, bool)>>,
+    pub indicator: Option<WatchedIndicator>,
 }
 
 pub(super) fn episode_row(
     api: &Api,
     episode: &BaseItemDto,
     navigate: Option<Navigate>,
-    image_width: i32,
-    image_aspect_ratio: f32,
-    on_watch_change: Option<Rc<dyn Fn(String, bool)>>,
-    indicator: Option<WatchedIndicator>,
+    media: EpisodeRowMedia<'_>,
 ) -> gtk::ListBoxRow {
     let image = AsyncImage::new();
     image.picture.set_content_fit(gtk::ContentFit::Cover);
@@ -226,11 +249,21 @@ pub(super) fn episode_row(
     image.picture.set_valign(gtk::Align::Fill);
     image.picture.set_hexpand(false);
     image.picture.set_vexpand(false);
-    let image_height = (image_width as f32 / image_aspect_ratio).round() as i32;
-    let image_frame = rounded_image_frame(&image.picture, image_width, image_height);
+    let image_height = (media.image_width as f32 / media.image_aspect_ratio).round() as i32;
+    let image_frame = rounded_image_frame(&image.picture, media.image_width, image_height);
     image_frame.set_hexpand(false);
     image_frame.set_vexpand(false);
-    let indicator = indicator.unwrap_or_else(|| WatchedIndicator::new(fully_watched(episode)));
+    if let Some(compact_thumbs) = media.compact_thumbs {
+        compact_thumbs.register(
+            &image_frame,
+            media.image_width,
+            image_height,
+            media.image_aspect_ratio,
+        );
+    }
+    let indicator = media
+        .indicator
+        .unwrap_or_else(|| WatchedIndicator::new(fully_watched(episode)));
     image_frame.add_overlay(&indicator.widget);
     image_frame.set_measure_overlay(&indicator.widget, false);
 
@@ -291,6 +324,7 @@ pub(super) fn episode_row(
     watched.add_css_class("circular");
     watched.set_valign(gtk::Align::Center);
     let indicator_widget = indicator.widget.clone();
+    let on_watch_change = media.on_watch_change;
     let watch_change = {
         let id = episode.id.clone().unwrap_or_default();
         Rc::new(move |watched| {
@@ -316,16 +350,9 @@ pub(super) fn episode_row(
     row_content.append(&watched);
 
     let row = gtk::ListBoxRow::new();
-    row.set_activatable(true);
+    row.set_activatable(false);
     row.set_selectable(false);
-    let responsive = adw::BreakpointBin::new();
-    responsive.set_size_request(160, 1);
-    responsive.set_child(Some(&row_content));
-    let compact = adw::Breakpoint::new(adw::BreakpointCondition::parse("max-width: 420px").unwrap());
-    compact.add_setter(&image_frame, "width-request", Some(&80i32.to_value()));
-    compact.add_setter(&image_frame, "height-request", Some(&((80.0 / image_aspect_ratio).round() as i32).to_value()));
-    responsive.add_breakpoint(compact);
-    row.set_child(Some(&responsive));
+    row.set_child(Some(&row_content));
     let id = episode.id.clone().unwrap_or_default();
     image.load_item_image(api, &id, "Primary", episode.image_tag("Primary"), 240);
     row
@@ -359,5 +386,76 @@ fn episode_detail(episode: &BaseItemDto) -> String {
 fn clear_list(list: &gtk::ListBox) {
     for child in crate::ui::children(list) {
         list.remove(&child);
+    }
+}
+
+#[cfg(test)]
+mod thumbnail_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn mixed_artwork_fills_equal_thumbnail_allocations() {
+        gtk::init().unwrap();
+        let (api, _) = Api::new(crate::api::Client::new("http://127.0.0.1:1", "test".into()));
+        let list = gtk::ListBox::new();
+        let mut pictures = Vec::new();
+        for (width, height) in [(1600, 900), (800, 600)] {
+            let row = episode_row(
+                &api,
+                &BaseItemDto::default(),
+                None,
+                EpisodeRowMedia {
+                    image_width: 160,
+                    image_aspect_ratio: 4.0 / 3.0,
+                    compact_thumbs: None,
+                    on_watch_change: None,
+                    indicator: None,
+                },
+            );
+            assert!(!row.is_activatable());
+            let row_content = row.child().unwrap().downcast::<gtk::Box>().unwrap();
+            let button = row_content
+                .first_child()
+                .unwrap()
+                .downcast::<gtk::Button>()
+                .unwrap();
+            let content = button.child().unwrap();
+            let frame = content.first_child().unwrap();
+            let picture = crate::ui::children(&frame)
+                .into_iter()
+                .find_map(|child| child.downcast::<gtk::Picture>().ok())
+                .unwrap();
+            let bytes = adw::glib::Bytes::from_owned(vec![255u8; width * height * 4]);
+            let texture = gtk::gdk::MemoryTexture::new(
+                width as i32,
+                height as i32,
+                gtk::gdk::MemoryFormat::R8g8b8a8,
+                &bytes,
+                width * 4,
+            );
+            picture.set_paintable(Some(&texture));
+            list.append(&row);
+            pictures.push((frame, picture));
+        }
+        let window = gtk::Window::builder()
+            .default_width(730)
+            .child(&list)
+            .build();
+        window.present();
+        let context = adw::glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        while std::time::Instant::now() < deadline {
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for (frame, picture) in pictures {
+            assert_eq!((frame.width(), frame.height()), (160, 120));
+            assert_eq!((picture.width(), picture.height()), (160, 120));
+            assert_eq!(picture.content_fit(), gtk::ContentFit::Cover);
+        }
+        window.close();
     }
 }
