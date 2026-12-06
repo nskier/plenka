@@ -1,22 +1,20 @@
 # Current Status
 
-Implemented:
+## Implemented
 
-- GTK4/libadwaita browse UI: login, discovery, search, home shelves, root libraries, folders/collections, series/seasons, details, preferences, and lazy poster cards.
-- Multiple saved server instances and accounts per server, with Servers/Accounts selection pages, add dialogs, automatic discovery on Add Server, and Quick Connect code approval on Add Account. Root Back navigation preserves saved credentials.
-- Atomic config writes (`StoredConfig::save`), persisted generated `device_id`, `0o700` token directory, and token persistence through Linux native keyring plus server/account-bound `0600` fallback files with legacy single-account migration.
-- Session generation guards across all authenticated HTTP endpoints (`Api::snapshot_with_generation` + `AuthFailed` on 401), generation-watched WebSocket sync (`src/api/websocket.rs`), and cancellable session-tagged view loads (`ui::task::{TaskSlot, TaskGroup, TaskGuard}`).
-- Account-scoped non-blocking disk caches (`ui::cache::CacheScope` + `tokio::task::spawn_blocking` + debounced eviction) for images, libraries, series, and item details; `refresh_cached_*` reads only the active `(server_url, user_id)` directory.
-- Consolidated CSS registration (`ui::style::ensure_registered`) using `var(--accent-bg-color)`, cycle-free GTK signal/widget ownership (`Weak` / `Rc::downgrade`), and tracked navigation entry cleanup (`nav.connect_popped`).
-- Series/season/detail pages use foreground GTK layouts after removal of the old backdrop implementation. Movie artwork stays portrait-shaped across wide/compact layouts; episode thumbnails remain rounded 16:9 images. Fully watched items have accent circles (`var(--accent-bg-color)`). Image-card circles have a thin dark rim and soft shadow; season buttons use smaller flat circles.
-- Application-level `PlaybackManager` enforcing single-active `mpv` playback, clean replacement on new play, and deterministic shutdown (`quit` + bounded `/Sessions/Playing/Stopped` + child reap + RAII `PlaybackResources` cleanup) on Sign Out, account/server switch, `AuthFailed`, and window destroy.
-- Playback preparation (`prepare_item_playback`), negotiation, season/series playlists, persistent IPC (monotonic `request_id`, `ff-index` audio/subtitle track resolution), session-pinned `Api` reporting (`SessionReporter`), and Linux trickplay previews (`MFD_CLOEXEC` + `pre_exec`, `spawn_blocking` decode/`memfd` writes, double-buffer ack gating).
-- Automated unit/contract tests across API, config, playback, IPC, trickplay, cache, and task modules, plus 6 opt-in Broadway GTK tests (connection navigation/auth, card width, detail artwork aspect, watched marker rendering, season thumbnail allocation, series viewport layout).
+- **Browse & Navigation**: GTK4/libadwaita UI with login, LAN discovery, Quick Connect, search, home shelves, root libraries, folders/collections, series/seasons, details, preferences, and lazy poster cards.
+- **Dual UI with Live Switching**:
+  - **Clean Canvas** (default, `src/ui/clean/`): top ambient backdrop fade into `@window_bg_color`, poster/16:9 side-by-side detail/series heroes, centered `adw::Clamp` grids, and standard libadwaita chrome.
+  - **Immersive layout** (opt-in via **Preferences → General → Appearance**, `src/ui/editorial/` + `src/ui/palette.rs`): full-bleed backdrops with seam-free edge dissolves, OKLab k-means++ adaptive canvas colors and WCAG AAA light/dark ink polarity, Clear Logos, Home Hero Spotlight, transparent floating top bar, palette-tinted bottom bar, bottom-anchored short pages, wide-but-short viewport adaptation, and live view/chrome switching without restart.
+  - Flush bottom-edge progress bars and accent-tracking watched circles across both layouts.
+- **Accounts & Credentials**: Multi-server and multi-account persistence, atomic `StoredConfig::save()`, persisted `device_id`, `0o700` `tokens/` directory, keyring + server/account-bound `0600` fallback storage with legacy migration, and root Back preserving saved credentials.
+- **Session Isolation & Caching**: Atomic `Api::snapshot_with_generation()` with 401 `AuthFailed` generation guards, generation-watched WebSocket sync (`src/api/websocket.rs`), cancellable session-tagged view loads (`ui::task`), off-thread image decoding (`ui::async_image`), and account-scoped non-blocking disk caches (`ui::cache`) with debounced size eviction.
+- **Playback & Trickplay**: Single-session `PlaybackManager`, direct play/remux/transcode negotiation, lazy background episode playlist negotiation, persistent mpv IPC (`ff-index` audio/subtitle resolution, stable dynamic playlist IDs), session-pinned FIFO progress reporting, deterministic shutdown/RAII cleanup, and Linux `memfd` double-buffered trickplay previews (`thumbfast.lua`).
+- **Automated Tests**: `116` offline unit/contract tests across API, config, playback, IPC, trickplay, cache, task, media, and palette modules, plus `18` opt-in Broadway GTK tests covering CSS parsing, live UI switching, auth/navigation, card widths, flush progress bars, watched indicators, and both Clean Canvas and Immersive layouts.
 
-Not complete or not proven:
+## Known Gaps & Manual Verification Needed
 
-- Backdrop rebuilding has not started. The current pages are a no-backdrop baseline.
-- Automatic cache cleanup is size-based only; files from removed/unused accounts remain on disk until size-evicted (though `CacheScope` prevents cross-account reads).
-- Token fallback behavior is tested, but persistence through a real desktop keyring across restart has not been verified.
-- Automated playback tests use fake sockets and dummy sleep processes rather than a real `mpv`/`uosc` binary. Real-server discovery, password/Quick Connect login, rapid account/server switching, restart durability, watched-state synchronization, and live `mpv`/trickplay playback still need manual verification.
-- Trickplay `memfd` transport is Linux-only (non-Linux compiles with a stub `TrickplayBuffers`).
+- **Cache eviction**: Size-based only; cached files from removed/unused accounts remain on disk until evicted by size (though `CacheScope` prevents cross-account reads).
+- **Desktop keyring durability**: Fallback persistence is tested automatically, but survival through a real desktop Secret Service keyring across system reboot is not verified automatically.
+- **Real `mpv`/`uosc` & live server E2E**: Playback and trickplay tests use fake sockets and dummy processes. Real-server discovery, password/Quick Connect login, rapid account switching, watched-state sync, and live `mpv`/`uosc`/trickplay playback require manual verification.
+- **Non-Linux trickplay**: `memfd` transport is Linux-only; non-Linux targets compile with a stub `TrickplayBuffers`.
