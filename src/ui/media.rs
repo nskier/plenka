@@ -226,7 +226,8 @@ mod rendering_tests {
         adw::init().unwrap();
         let provider = gtk::CssProvider::new();
         provider.load_from_string(
-            "@define-color window_bg_color #000000; @define-color accent_bg_color #ff00ff;",
+            ":root { --window-bg-color: #000000; --accent-bg-color: #ff00ff; } \
+             @define-color window_bg_color #000000; @define-color accent_bg_color #ff00ff;",
         );
         gtk::style_context_add_provider_for_display(
             &gtk::gdk::Display::default().unwrap(),
@@ -262,7 +263,8 @@ mod rendering_tests {
         );
         assert_ne!(marked.1, plain.1);
         provider.load_from_string(
-            "@define-color window_bg_color #000000; @define-color accent_bg_color #00ff00;",
+            ":root { --window-bg-color: #000000; --accent-bg-color: #00ff00; } \
+             @define-color window_bg_color #000000; @define-color accent_bg_color #00ff00;",
         );
         indicator.widget.queue_draw();
         settle();

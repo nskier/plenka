@@ -19,7 +19,7 @@ const APP_CSS: &str = "\
 .media-card-progress progress { min-height: 8px; border-radius: 0 0 0 8px; }
 .series-episode-overview { font-size: 0.9em; }
 .media-image-frame { border-radius: 8px; }
-.watched-indicator { min-width: 14px; min-height: 14px; border: 1px solid alpha(black, 0.65); border-radius: 999px; background: @accent_bg_color; box-shadow: 0 1px 3px alpha(black, 0.45); }
+.watched-indicator { min-width: 14px; min-height: 14px; border: 1px solid alpha(black, 0.65); border-radius: 999px; background: var(--accent-bg-color); box-shadow: 0 1px 3px alpha(black, 0.45); }
 .watched-indicator.season-watched-indicator { min-width: 10px; min-height: 10px; border: 0; box-shadow: none; }
 .media-page-background { color: @window_bg_color; }
 .media-page-scroll, .media-page-scroll > viewport { background: transparent; }
@@ -29,6 +29,7 @@ const APP_CSS: &str = "\
 .media-page-artwork { border-radius: 8px; background: alpha(@window_fg_color, 0.06); }
 .media-page-title { padding: 0; border: 0; background: transparent; box-shadow: none; }
 .preference-drag-preview { background-color: rgba(0, 0, 0, 0.25); border-radius: 8px; }
+.current-episode-card { border-radius: 10px; outline: 2px solid var(--accent-bg-color); outline-offset: 2px; }
 ";
 
 /// Register the application's shared CSS provider once for the default display.

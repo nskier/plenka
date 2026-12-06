@@ -10,7 +10,7 @@ use tokio::task::AbortHandle;
 
 use crate::api::models::BaseItemDto;
 use crate::api::{Api, Session};
-use crate::config::{cache_dir, cache_key, enforce_cache_limit, StoredConfig};
+use crate::ui::cache::{self, CacheScope};
 use crate::ui::media::{fully_watched, season_fully_watched, WatchedIndicator};
 use crate::ui::media_page::{MediaPage, PageLayout};
 use crate::ui::season::{CompactThumbnails, EpisodeRowMedia};
@@ -61,10 +61,6 @@ impl Drop for SeriesInner {
 
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 struct SeriesCache {
-    #[serde(default)]
-    server_url: String,
-    #[serde(default)]
-    user_id: String,
     series: BaseItemDto,
     seasons: Vec<BaseItemDto>,
     next_up: Vec<BaseItemDto>,
@@ -386,27 +382,17 @@ async fn fetch_series_data(
     id: &str,
     use_cache: bool,
 ) -> anyhow::Result<SeriesCache> {
+    let scope = CacheScope::from_session(session);
     if use_cache {
-        let cache_session = session.clone();
-        let cache_id = id.to_string();
-        let cached =
-            tokio::task::spawn_blocking(move || load_series_cache(&cache_session, &cache_id))
-                .await
-                .ok()
-                .flatten();
-        if let Some(mut cache) = cached {
-            if cache.episodes.len() < cache.seasons.len() || cache.episodes.is_empty() {
-                let episodes = api.episodes(id, None).await?;
-                cache.episodes = episodes_by_season(episodes);
-                let save_session = session.clone();
-                let save_id = id.to_string();
-                let save_cache = cache.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    save_series_cache(&save_session, &save_id, save_cache);
-                })
-                .await;
+        if let Some(scope) = scope.as_ref() {
+            if let Some(mut cache) = cache::read_json::<SeriesCache>(scope, "series", &[id]).await {
+                if cache.episodes.len() < cache.seasons.len() || cache.episodes.is_empty() {
+                    let episodes = api.episodes(id, None).await?;
+                    cache.episodes = episodes_by_season(episodes);
+                    cache::write_json(scope, "series", &[id], cache.clone()).await;
+                }
+                return Ok(cache);
             }
-            return Ok(cache);
         }
     }
 
@@ -417,20 +403,14 @@ async fn fetch_series_data(
         api.episodes(id, None),
     )?;
     let cache = SeriesCache {
-        server_url: session.base_url.clone(),
-        user_id: session.user_id.clone().unwrap_or_default(),
         series,
         seasons,
         next_up,
         episodes: episodes_by_season(episodes),
     };
-    let save_session = session.clone();
-    let save_id = id.to_string();
-    let save_cache = cache.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        save_series_cache(&save_session, &save_id, save_cache);
-    })
-    .await;
+    if let Some(scope) = scope.as_ref() {
+        cache::write_json(scope, "series", &[id], cache.clone()).await;
+    }
     Ok(cache)
 }
 
@@ -690,25 +670,25 @@ impl SeriesInner {
         let season_id = season_id.to_string();
         let (tx, rx) = bounded(1);
         let join = runtime().spawn(async move {
-            let cached_session = session.clone();
-            let cached_id = id.clone();
-            let cached_season = season_id.clone();
-            let cached = tokio::task::spawn_blocking(move || {
-                load_series_episodes(&cached_session, &cached_id, &cached_season)
-            })
-            .await
-            .ok()
-            .flatten();
+            let scope = CacheScope::from_session(&session);
+            let cached = if let Some(scope) = scope.as_ref() {
+                cache::read_json::<SeriesCache>(scope, "series", &[&id])
+                    .await
+                    .and_then(|cached| cached.episodes.get(&season_id).cloned())
+            } else {
+                None
+            };
             let result = if let Some(items) = cached {
                 Ok(items)
             } else {
                 let res = api_task.episodes(&id, Some(&season_id)).await;
-                if let Ok(items) = &res {
-                    let save_items = items.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        save_series_episodes(&session, &id, &season_id, &save_items);
-                    })
-                    .await;
+                if let (Ok(items), Some(scope)) = (&res, scope.as_ref()) {
+                    if let Some(mut cached) =
+                        cache::read_json::<SeriesCache>(scope, "series", &[&id]).await
+                    {
+                        cached.episodes.insert(season_id.clone(), items.clone());
+                        cache::write_json(scope, "series", &[&id], cached).await;
+                    }
                 }
                 res
             };
@@ -851,43 +831,17 @@ fn pick_fallback_episode(mut episodes: Vec<BaseItemDto>) -> Option<(BaseItemDto,
         .or_else(|| episodes.into_iter().next().map(|episode| (episode, true)))
 }
 
-fn series_cache_path(session: &Session, series_id: &str) -> std::path::PathBuf {
-    cache_dir().join("series").join(format!(
-        "{}.json",
-        cache_key(&[
-            &session.base_url,
-            session.user_id.as_deref().unwrap_or_default(),
-            series_id,
-        ])
-    ))
-}
-
-fn load_series_cache(session: &Session, series_id: &str) -> Option<SeriesCache> {
-    let bytes = std::fs::read(series_cache_path(session, series_id)).ok()?;
-    let cache: SeriesCache = serde_json::from_slice(&bytes).ok()?;
-    let expected_user = session.user_id.as_deref().unwrap_or_default();
-    (cache.server_url == session.base_url && cache.user_id == expected_user).then_some(cache)
-}
-
 pub async fn refresh_cached_series(api: &Api) {
     let (session, generation) = api.snapshot_with_generation();
-    let expected_user = session.user_id.clone().unwrap_or_default();
-    let base_url = session.base_url.clone();
-    let cached_ids = tokio::task::spawn_blocking(move || {
-        let Ok(entries) = std::fs::read_dir(cache_dir().join("series")) else {
-            return Vec::new();
-        };
-        entries
-            .filter_map(Result::ok)
-            .filter_map(|entry| std::fs::read(entry.path()).ok())
-            .filter_map(|bytes| serde_json::from_slice::<SeriesCache>(&bytes).ok())
-            .filter(|cache| cache.server_url == base_url && cache.user_id == expected_user)
-            .filter_map(|cache| cache.series.id)
-            .filter(|id| !id.is_empty())
-            .collect::<Vec<_>>()
-    })
-    .await
-    .unwrap_or_default();
+    let Some(scope) = CacheScope::from_session(&session) else {
+        return;
+    };
+    let cached_ids: Vec<String> = cache::list_json::<SeriesCache>(&scope, "series")
+        .await
+        .into_iter()
+        .filter_map(|cache| cache.series.id)
+        .filter(|id| !id.is_empty())
+        .collect();
 
     if cached_ids.is_empty() || api.generation() != generation {
         return;
@@ -915,61 +869,14 @@ pub async fn refresh_cached_series(api: &Api) {
             .filter(|episode| episode.series_id.as_deref() == Some(&id))
             .cloned()
             .collect();
-        let save_session = session.clone();
-        let save_id = id.clone();
         let cache = SeriesCache {
-            server_url: session.base_url.clone(),
-            user_id: session.user_id.clone().unwrap_or_default(),
             series,
             seasons,
             next_up,
             episodes: episodes_by_season(episodes),
         };
-        let _ = tokio::task::spawn_blocking(move || {
-            save_series_cache(&save_session, &save_id, cache);
-        })
-        .await;
+        cache::write_json(&scope, "series", &[&id], cache).await;
     }
-}
-
-fn save_series_cache(session: &Session, series_id: &str, mut cache: SeriesCache) {
-    cache.server_url = session.base_url.clone();
-    cache.user_id = session.user_id.clone().unwrap_or_default();
-    let path = series_cache_path(session, series_id);
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    let _ = std::fs::create_dir_all(parent);
-    if let Ok(bytes) = serde_json::to_vec(&cache) {
-        let _ = std::fs::write(path, bytes);
-        enforce_cache_limit(StoredConfig::load().cache_size_mb);
-    }
-}
-
-fn load_series_episodes(
-    session: &Session,
-    series_id: &str,
-    season_id: &str,
-) -> Option<Vec<BaseItemDto>> {
-    load_series_cache(session, series_id)?
-        .episodes
-        .get(season_id)
-        .cloned()
-}
-
-fn save_series_episodes(
-    session: &Session,
-    series_id: &str,
-    season_id: &str,
-    episodes: &[BaseItemDto],
-) {
-    let Some(mut cache) = load_series_cache(session, series_id) else {
-        return;
-    };
-    cache
-        .episodes
-        .insert(season_id.to_string(), episodes.to_vec());
-    save_series_cache(session, series_id, cache);
 }
 
 fn episodes_by_season(episodes: Vec<BaseItemDto>) -> HashMap<String, Vec<BaseItemDto>> {
