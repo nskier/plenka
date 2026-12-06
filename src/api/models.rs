@@ -23,14 +23,14 @@ pub struct DiscoveredServer {
 #[serde(rename_all = "PascalCase")]
 pub struct AuthenticationResult {
     pub user: Option<UserDto>,
-    #[serde(rename = "AccessToken")]
     pub access_token: Option<String>,
     pub server_id: Option<String>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct QuickConnectResult {
+    #[serde(default)]
     pub authenticated: bool,
     pub secret: Option<String>,
     pub code: Option<String>,
@@ -40,7 +40,6 @@ pub struct QuickConnectResult {
 #[serde(rename_all = "PascalCase")]
 pub struct QueryResult<T> {
     pub items: Option<Vec<T>>,
-    #[serde(rename = "TotalRecordCount")]
     pub total_record_count: Option<i64>,
 }
 
@@ -50,7 +49,6 @@ pub struct UserDto {
     pub name: Option<String>,
     pub id: Option<String>,
     pub server_id: Option<String>,
-    #[serde(rename = "HasPassword")]
     pub has_password: Option<bool>,
 }
 
@@ -59,7 +57,6 @@ pub struct UserDto {
 pub struct BaseItemDto {
     pub name: Option<String>,
     pub original_title: Option<String>,
-    #[serde(rename = "ServerId")]
     pub server_id: Option<String>,
     pub id: Option<String>,
     pub etag: Option<String>,
@@ -67,46 +64,28 @@ pub struct BaseItemDto {
     pub genres: Option<Vec<String>>,
     pub tags: Option<Vec<String>>,
     pub studios: Option<Vec<NameIdDto>>,
-    #[serde(rename = "ParentId")]
     pub parent_id: Option<String>,
     #[serde(rename = "Type")]
     pub type_field: Option<String>,
-    #[serde(rename = "CollectionType")]
     pub collection_type: Option<String>,
-    #[serde(rename = "ProductionYear")]
     pub production_year: Option<i64>,
-    #[serde(rename = "CommunityRating")]
     pub community_rating: Option<f64>,
-    #[serde(rename = "OfficialRating")]
     pub official_rating: Option<String>,
-    #[serde(rename = "PremiereDate")]
     pub premiere_date: Option<String>,
-    #[serde(rename = "DateLastSaved")]
     pub date_last_saved: Option<String>,
-    #[serde(rename = "RunTimeTicks")]
     pub run_time_ticks: Option<i64>,
-    #[serde(rename = "PlayAccess")]
     pub play_access: Option<String>,
-    #[serde(rename = "SeriesName")]
     pub series_name: Option<String>,
-    #[serde(rename = "SeasonName")]
     pub season_name: Option<String>,
-    #[serde(rename = "ParentIndexNumber")]
     pub parent_index_number: Option<i64>,
-    #[serde(rename = "IndexNumber")]
     pub index_number: Option<i64>,
-    #[serde(rename = "IndexNumberEnd")]
     pub index_number_end: Option<i64>,
-    #[serde(rename = "ParentIndexNumberEnd")]
     pub parent_index_number_end: Option<i64>,
-    #[serde(rename = "Container")]
     pub container: Option<String>,
     pub height: Option<i64>,
     pub width: Option<i64>,
-    #[serde(rename = "PrimaryImageAspectRatio")]
     pub primary_image_aspect_ratio: Option<f64>,
     pub path: Option<String>,
-    #[serde(rename = "ImageTags")]
     pub image_tags: Option<HashMap<String, String>>,
     pub backdrop_image_tags: Option<Vec<String>>,
     pub parent_backdrop_image_tags: Option<Vec<String>>,
@@ -116,19 +95,13 @@ pub struct BaseItemDto {
     pub chapters: Option<Vec<ChapterInfo>>,
     pub trickplay: Option<HashMap<String, HashMap<String, TrickplayInfo>>>,
     pub child_count: Option<i64>,
-    #[serde(rename = "SeasonId")]
     pub season_id: Option<String>,
-    #[serde(rename = "SeriesId")]
     pub series_id: Option<String>,
     pub is_folder: Option<bool>,
     pub remote_trailers: Option<Vec<MediaUrl>>,
-    #[serde(rename = "ParentBackdropItemId")]
     pub parent_backdrop_item_id: Option<String>,
-    #[serde(rename = "LocalTrailerCount")]
     pub local_trailer_count: Option<i64>,
-    #[serde(rename = "SeriesCount")]
     pub series_count: Option<i64>,
-    #[serde(rename = "MovieCount")]
     pub movie_count: Option<i64>,
 }
 
@@ -162,17 +135,23 @@ impl BaseItemDto {
     /// Music, books, photos, playlists, and other non-video views are
     /// excluded from the app and from sync.
     pub fn is_video_library(&self) -> bool {
-        match self
-            .collection_type
-            .as_deref()
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "" | "unknown" | "mixed" | "folders" | "movies" | "tvshows" | "homevideos"
-            | "musicvideos" | "trailers" | "boxsets" | "collections" => true,
-            _ => false,
-        }
+        matches!(
+            self.collection_type
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str(),
+            "" | "unknown"
+                | "mixed"
+                | "folders"
+                | "movies"
+                | "tvshows"
+                | "homevideos"
+                | "musicvideos"
+                | "trailers"
+                | "boxsets"
+                | "collections"
+        )
     }
 }
 
@@ -194,13 +173,9 @@ pub const LIBRARY_BROWSE_ITEM_TYPES: &[&str] =
 #[serde(rename_all = "PascalCase")]
 pub struct UserDataDto {
     pub played: Option<bool>,
-    #[serde(rename = "PlaybackPositionTicks")]
     pub playback_position_ticks: Option<i64>,
-    #[serde(rename = "PlayCount")]
     pub play_count: Option<i64>,
-    #[serde(rename = "PlayedPercentage")]
     pub played_percentage: Option<f64>,
-    #[serde(rename = "UnplayedItemCount")]
     pub unplayed_item_count: Option<i64>,
 }
 
@@ -210,27 +185,18 @@ pub struct MediaSourceInfo {
     pub id: Option<String>,
     pub name: Option<String>,
     pub path: Option<String>,
-    #[serde(rename = "Protocol")]
     pub protocol: Option<String>,
     pub container: Option<String>,
     pub size: Option<i64>,
     pub bitrate: Option<i64>,
-    #[serde(rename = "RunTimeTicks")]
     pub run_time_ticks: Option<i64>,
-    #[serde(rename = "SupportsDirectPlay")]
     pub supports_direct_play: Option<bool>,
-    #[serde(rename = "SupportsDirectStream")]
     pub supports_direct_stream: Option<bool>,
-    #[serde(rename = "SupportsTranscoding")]
     pub supports_transcoding: Option<bool>,
-    #[serde(rename = "TranscodingUrl")]
     pub transcoding_url: Option<String>,
     pub media_streams: Option<Vec<MediaStream>>,
-    #[serde(rename = "DefaultAudioStreamIndex")]
     pub default_audio_stream_index: Option<i64>,
-    #[serde(rename = "DefaultSubtitleStreamIndex")]
     pub default_subtitle_stream_index: Option<i64>,
-    #[serde(rename = "LiveStreamId")]
     pub live_stream_id: Option<String>,
     pub video_type: Option<String>,
 }
@@ -238,7 +204,7 @@ pub struct MediaSourceInfo {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct MediaStream {
-    #[serde(rename = "Type")]
+    #[serde(rename = "Type", default)]
     pub stream_type: String,
     pub index: Option<i64>,
     pub codec: Option<String>,
@@ -246,19 +212,12 @@ pub struct MediaStream {
     pub title: Option<String>,
     pub channels: Option<i64>,
     pub bit_rate: Option<i64>,
-    #[serde(rename = "IsDefault")]
     pub is_default: Option<bool>,
-    #[serde(rename = "IsExternal")]
     pub is_external: Option<bool>,
-    #[serde(rename = "IsForced")]
     pub is_forced: Option<bool>,
-    #[serde(rename = "IsExternalUrl")]
     pub is_external_url: Option<bool>,
-    #[serde(rename = "DeliveryMethod")]
     pub delivery_method: Option<String>,
-    #[serde(rename = "DeliveryUrl")]
     pub delivery_url: Option<String>,
-    #[serde(rename = "DisplayTitle")]
     pub display_title: Option<String>,
     pub width: Option<i64>,
     pub height: Option<i64>,
@@ -299,10 +258,8 @@ impl MediaStream {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct ChapterInfo {
-    #[serde(rename = "StartPositionTicks")]
     pub start_position_ticks: Option<i64>,
     pub name: Option<String>,
-    #[serde(rename = "ImageTag")]
     pub image_tag: Option<String>,
 }
 
@@ -312,13 +269,9 @@ pub struct TrickplayInfo {
     pub width: Option<i64>,
     pub height: Option<i64>,
     pub interval: Option<i64>,
-    #[serde(rename = "TileWidth")]
     pub tile_width: Option<i64>,
-    #[serde(rename = "TileHeight")]
     pub tile_height: Option<i64>,
-    #[serde(rename = "TileCount")]
     pub tile_count: Option<i64>,
-    #[serde(rename = "ThumbnailCount")]
     pub thumbnail_count: Option<i64>,
     pub bandwidth: Option<i64>,
 }
@@ -334,26 +287,9 @@ pub struct MediaUrl {
 #[serde(rename_all = "PascalCase")]
 pub struct PlaybackInfo {
     pub media_sources: Option<Vec<MediaSourceInfo>>,
-    #[serde(rename = "PlaySessionId")]
     pub play_session_id: Option<String>,
     pub user_data: Option<UserDataDto>,
     pub item_id: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct SessionInfoDto {
-    #[serde(rename = "PlayState", default)]
-    pub play_state: Option<serde_json::Value>,
-    #[serde(rename = "AdditionalUsers", default)]
-    pub additional_users: Option<Vec<serde_json::Value>>,
-    #[serde(rename = "Capabilities")]
-    pub capabilities: Option<serde_json::Value>,
-    pub now_playing_item: Option<BaseItemDto>,
-    #[serde(rename = "NowPlayingQueue")]
-    pub now_playing_queue: Option<Vec<serde_json::Value>>,
-    #[serde(rename = "LastPlaybackCheckIn")]
-    pub last_playback_check_in: Option<String>,
 }
 
 #[cfg(test)]
@@ -422,6 +358,25 @@ mod tests {
         let info = &item.trickplay.unwrap()["source-1"]["320"];
         assert_eq!(info.thumbnail_count, Some(123));
         assert_eq!(info.tile_width, Some(10));
+    }
+
+    #[test]
+    fn defaults_missing_quick_connect_authenticated_and_stream_type() {
+        let qc: QuickConnectResult = serde_json::from_value(serde_json::json!({
+            "Secret": "sec",
+            "Code": "123456"
+        }))
+        .unwrap();
+        assert!(!qc.authenticated);
+        assert_eq!(qc.secret.as_deref(), Some("sec"));
+
+        let stream: MediaStream = serde_json::from_value(serde_json::json!({
+            "Index": 2,
+            "Codec": "aac"
+        }))
+        .unwrap();
+        assert_eq!(stream.stream_type, "");
+        assert_eq!(stream.index, Some(2));
     }
 
     #[test]

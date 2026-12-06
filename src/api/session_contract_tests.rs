@@ -220,8 +220,7 @@ async fn quick_connect_status_errors_do_not_expose_the_secret() {
     )
     .await
     .unwrap()
-    .err()
-    .expect("status request should fail");
+    .expect_err("status request should fail");
     assert!(!format!("{error:#}").contains("fixture-secret"));
     assert!(!format!("{error:?}").contains("fixture-secret"));
     server.await.unwrap();
@@ -614,4 +613,170 @@ async fn old_session_unauthorized_response_cannot_emit_current_session_failure()
     })
     .await
     .expect("session race test timed out");
+}
+
+#[test]
+fn sanitize_server_url_enforces_origin_subpath_traversal_fragments_and_credentials() {
+    let root_session = Session {
+        base_url: "https://media.example.com".into(),
+        token: Some("secret-tok".into()),
+        user_id: Some("user-1".into()),
+        server_id: None,
+        server_name: None,
+        device_id: "dev-1".into(),
+    };
+    let subpath_session = Session {
+        base_url: "https://media.example.com/jellyfin/".into(),
+        ..root_session.clone()
+    };
+
+    // Subpath double-prefix prevention and clean prefixing.
+    assert_eq!(
+        Api::sanitize_server_url_for(
+            &subpath_session,
+            "/jellyfin/Videos/1/master.m3u8?ApiKey=abc&quality=high#frag"
+        )
+        .unwrap(),
+        "https://media.example.com/jellyfin/Videos/1/master.m3u8?quality=high"
+    );
+    assert_eq!(
+        Api::sanitize_server_url_for(
+            &subpath_session,
+            "/Videos/1/master.m3u8?access-token=a&x_emby_token=b&secret=c&keep=1#sec"
+        )
+        .unwrap(),
+        "https://media.example.com/jellyfin/Videos/1/master.m3u8?keep=1"
+    );
+    assert_eq!(
+        Api::sanitize_server_url_for(&root_session, "/Videos/1/stream?token=x&keep=2#ignored")
+            .unwrap(),
+        "https://media.example.com/Videos/1/stream?keep=2"
+    );
+
+    // Path traversal escaping base path or root must be rejected.
+    for bad in [
+        "/../other-app",
+        "/jellyfin/../other-app",
+        "/%2e%2e/other-app",
+        "https://media.example.com/other-app",
+        "https://media.example.com/jellyfin-other/Videos/1",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "ftp://media.example.com/Videos/1",
+        "//evil.example.com/Videos/1",
+        "https://user:pass@media.example.com/jellyfin/Videos/1",
+        "",
+    ] {
+        assert!(
+            Api::sanitize_server_url_for(&subpath_session, bad).is_err(),
+            "expected rejection for {bad:?}"
+        );
+    }
+
+    // Root base URL also rejects leading .. traversal.
+    assert!(Api::sanitize_server_url_for(&root_session, "/../other-app").is_err());
+    assert!(Api::sanitize_server_url_for(&root_session, "/%2E%2E/other-app").is_err());
+}
+
+#[tokio::test]
+async fn current_session_401_emits_auth_failed_across_authenticated_endpoints() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        for _ in 0..8 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_request(&mut socket).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        }
+    });
+
+    let (api, mut events) = Api::new(Client::new(&base, "device".into()));
+    let mut session = api.snapshot();
+    session.user_id = Some("user-a".into());
+    session.token = Some("fixture-token".into());
+    api.set_session(session.clone());
+    let expected_gen = api.generation();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        assert!(api.views().await.is_err());
+        assert!(api.next_up(10).await.is_err());
+        assert!(api.seasons("series-1").await.is_err());
+        assert!(api.episodes("series-1", None).await.is_err());
+        assert!(api
+            .playback_info("item-1", None, None, None, false)
+            .await
+            .is_err());
+        assert!(api.mark_watched("item-1", false).await.is_err());
+        assert!(api
+            .report_playing_with(&session, expected_gen, json!({}))
+            .await
+            .is_err());
+        assert!(api
+            .get_bytes_with(&session, expected_gen, "/Videos/1/Trickplay/320/0.jpg")
+            .await
+            .is_err());
+    })
+    .await
+    .expect("401 endpoint checks timed out");
+
+    for _ in 0..8 {
+        match events.recv().await {
+            Some(ApiEvent::AuthFailed(gen)) => assert_eq!(gen, expected_gen),
+            other => panic!("expected AuthFailed({expected_gen}), got {other:?}"),
+        }
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn session_pinned_methods_use_snapshot_and_mark_unwatched_reports_correct_context() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let r1 = read_request(&mut s1).await;
+        assert_eq!(r1.target, "/Sessions/Playing/Progress");
+        assert!(r1
+            .header("authorization")
+            .unwrap()
+            .contains("Token=\"tok-a\""));
+        respond(&mut s1, "{}").await;
+
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let r2 = read_request(&mut s2).await;
+        assert_eq!(r2.method, "DELETE");
+        assert_eq!(r2.target, "/Users/user-b/PlayedItems/item%2F1");
+        s2.write_all(
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    });
+
+    let (api, _) = Api::new(Client::new(&base, "dev\"ice\n".into()));
+    let mut session_a = api.snapshot();
+    session_a.user_id = Some("user-a".into());
+    session_a.token = Some("tok-a".into());
+    api.set_session(session_a.clone());
+    let gen_a = api.generation();
+
+    let mut session_b = api.snapshot();
+    session_b.user_id = Some("user-b".into());
+    session_b.token = Some("tok-b".into());
+    api.set_session(session_b);
+
+    // Pinned call still uses session_a even after active session switched to session_b.
+    api.report_progress_with(&session_a, gen_a, json!({"ItemId": "m1"}))
+        .await
+        .unwrap();
+
+    // Unwatched error message says "marking unwatched" and percent-encodes item_id.
+    let err = api.mark_watched("item/1", false).await.unwrap_err();
+    assert!(format!("{err:#}").contains("marking unwatched"));
+    server.await.unwrap();
 }

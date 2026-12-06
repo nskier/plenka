@@ -1,26 +1,42 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use std::{
-    collections::hash_map::DefaultHasher,
-    hash::{Hash, Hasher},
-};
 
 use anyhow::{bail, Context, Result};
-use futures::{SinkExt, StreamExt};
 use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::Method;
 use serde_json::json;
-use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+use tokio::sync::{mpsc, watch};
 
+pub mod discovery;
 pub mod models;
 #[cfg(test)]
 pub(crate) mod session_contract_tests;
+mod websocket;
+
 use self::models::*;
 use crate::config::{CLIENT_NAME, CLIENT_VERSION, DEVICE_NAME};
 
 pub const FIELD_INFO: &str = "Path,Genres,SortName,Studios,Writer,Taglines,LocalTrailerCount,OfficialRating,CumulativeRunTimeTicks,ItemCounts,Metascore,AirTime,DateCreated,People,Overview,CriticRating,CriticRatingSummary,Etag,ShortOverview,ProductionLocations,Tags,ProviderIds,ParentId,RemoteTrailers,SpecialEpisodeNumbers,MediaSources,VoteCount,RecursiveItemCount,PrimaryImageAspectRatio";
-pub const FIELD_BASIC: &str = "Etag";
-pub const FIELD_DETAIL: &str = "Path,Mediasources,MediaStreams,Overview,Chapters,Trickplay,People,Studios,Genres,Taglines,ProviderIds,CriticRating,CommunityRating,OfficialRating,ProductionLocations,RunTimeTicks,DateCreated,PremiereDate,ParentId,ParentBackdropItemId,SeriesId,SeasonId,SeriesName,SeasonName,IndexNumber,ParentIndexNumber,Container,ImageTags,RecursiveItemCount,Episodes";
+pub const FIELD_DETAIL: &str = "Path,MediaSources,MediaStreams,Overview,Chapters,Trickplay,People,Studios,Genres,Taglines,ProviderIds,CriticRating,CommunityRating,OfficialRating,ProductionLocations,RunTimeTicks,DateCreated,PremiereDate,ParentId,ParentBackdropItemId,SeriesId,SeasonId,SeriesName,SeasonName,IndexNumber,ParentIndexNumber,Container,ImageTags,RecursiveItemCount";
+
+/// Query options for listing items under the active user's library.
+#[derive(Clone, Debug, Default)]
+pub struct ItemsQuery<'a> {
+    pub parent_id: Option<&'a str>,
+    pub item_types: &'a [&'a str],
+    pub recursive: bool,
+    pub sort_by: Option<&'a str>,
+    pub sort_order: Option<&'a str>,
+    pub filters: Option<&'a str>,
+    pub search_term: Option<&'a str>,
+    pub limit: Option<u32>,
+}
+
+impl<'a> ItemsQuery<'a> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
 
 /// A snapshot of the connection settings, safe to send across threads.
 #[derive(Clone, Debug)]
@@ -59,17 +75,28 @@ impl Session {
         Ok((self, username))
     }
 
+    pub fn is_authenticated(&self) -> bool {
+        self.user_id.as_deref().is_some_and(|id| !id.is_empty())
+            && self.token.as_deref().is_some_and(|token| !token.is_empty())
+    }
+
     pub fn auth_header_value(&self) -> String {
-        let token = self.token.as_deref().unwrap_or("");
+        let token = sanitize_header_param(self.token.as_deref().unwrap_or(""));
+        let device_id = sanitize_header_param(&self.device_id);
         format!(
             "MediaBrowser Client=\"{}\", Device=\"{}\", DeviceId=\"{}\", Version=\"{}\", Token=\"{}\"",
-            CLIENT_NAME, DEVICE_NAME, self.device_id, CLIENT_VERSION, token
+            CLIENT_NAME, DEVICE_NAME, device_id, CLIENT_VERSION, token
         )
     }
 
     /// Absolute URL for an API path (path expected to start with `/`).
     pub fn url(&self, path: &str) -> String {
-        format!("{}{}", self.base_url.trim_end_matches('/'), path)
+        let base = self.base_url.trim_end_matches('/');
+        if path.is_empty() || path.starts_with('/') {
+            format!("{base}{path}")
+        } else {
+            format!("{base}/{path}")
+        }
     }
 }
 
@@ -77,9 +104,8 @@ impl Session {
 #[derive(Clone)]
 pub struct Client {
     pub session: Session,
-    pub http: reqwest::Client,
+    http: reqwest::Client,
     generation: u64,
-    websocket_generation: Option<u64>,
 }
 
 impl Client {
@@ -98,7 +124,6 @@ impl Client {
                 .build()
                 .expect("building http client"),
             generation: 0,
-            websocket_generation: None,
         }
     }
 }
@@ -106,14 +131,14 @@ impl Client {
 /// The shareable API handle used from async tasks.
 #[derive(Clone)]
 pub struct Api {
-    pub inner: Arc<Mutex<Client>>,
+    inner: Arc<Mutex<Client>>,
     /// Sender for events bubbling up to the UI main loop.
-    pub events: mpsc::UnboundedSender<ApiEvent>,
+    events: mpsc::UnboundedSender<ApiEvent>,
+    generation_tx: watch::Sender<u64>,
 }
 
 #[derive(Debug, Clone)]
 pub enum ApiEvent {
-    Connected(Session),
     AuthFailed(u64),
     ContentChanged,
     LocalContentChanged,
@@ -123,10 +148,12 @@ pub enum ApiEvent {
 impl Api {
     pub fn new(client: Client) -> (Api, mpsc::UnboundedReceiver<ApiEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
+        let (generation_tx, _) = watch::channel(client.generation);
         (
             Api {
                 inner: Arc::new(Mutex::new(client)),
                 events: tx,
+                generation_tx,
             },
             rx,
         )
@@ -136,7 +163,7 @@ impl Api {
         self.inner.lock().unwrap().session.clone()
     }
 
-    pub(crate) fn snapshot_with_generation(&self) -> (Session, u64) {
+    pub fn snapshot_with_generation(&self) -> (Session, u64) {
         let client = self.inner.lock().unwrap();
         (client.session.clone(), client.generation)
     }
@@ -145,13 +172,7 @@ impl Api {
         let mut c = self.inner.lock().unwrap();
         c.session = session;
         c.generation = c.generation.wrapping_add(1);
-        c.websocket_generation = None;
-    }
-
-    fn emit_auth_failed_if_current(&self, generation: u64) {
-        if self.snapshot_with_generation().1 == generation {
-            let _ = self.events.send(ApiEvent::AuthFailed(generation));
-        }
+        let _ = self.generation_tx.send(c.generation);
     }
 
     pub fn generation(&self) -> u64 {
@@ -168,151 +189,84 @@ impl Api {
         let _ = self.events.send(ApiEvent::LocalContentChanged);
     }
 
-    fn emit_websocket_connected_if_current(&self, generation: u64) {
+    pub fn is_authenticated(&self) -> bool {
+        self.snapshot().is_authenticated()
+    }
+
+    pub(crate) fn subscribe_generation(&self) -> watch::Receiver<u64> {
+        self.generation_tx.subscribe()
+    }
+
+    pub(crate) fn events_is_closed(&self) -> bool {
+        self.events.is_closed()
+    }
+
+    pub(crate) async fn events_closed(&self) {
+        self.events.closed().await;
+    }
+
+    pub(crate) fn emit_auth_failed_if_current(&self, generation: u64) {
+        if self.snapshot_with_generation().1 == generation {
+            let _ = self.events.send(ApiEvent::AuthFailed(generation));
+        }
+    }
+
+    pub(crate) fn emit_websocket_connected_if_current(&self, generation: u64) {
         if self.snapshot_with_generation().1 == generation {
             let _ = self.events.send(ApiEvent::WebSocketConnected);
         }
     }
 
-    pub fn is_authenticated(&self) -> bool {
-        let session = self.snapshot();
-        session.user_id.as_deref().is_some_and(|id| !id.is_empty())
-            && session
-                .token
-                .as_deref()
-                .is_some_and(|token| !token.is_empty())
-    }
-
-    pub fn is_websocket_connected(&self) -> bool {
-        let client = self.inner.lock().unwrap();
-        client.websocket_generation == Some(client.generation)
-    }
-
-    fn set_websocket_connected_if_current(&self, generation: u64, connected: bool) {
-        let mut client = self.inner.lock().unwrap();
-        if client.generation == generation {
-            client.websocket_generation = connected.then_some(generation);
-        }
-    }
-
-    /// Keep a single socket for the active session. Credentials are sent in
-    /// the HTTP Upgrade header and never added to the WebSocket URL.
-    pub async fn websocket_sync_loop(&self) {
-        loop {
-            if !self.is_authenticated() {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
-            }
-            let (session, generation) = self.snapshot_with_generation();
-            let was_connected = self.websocket_once(session, generation).await.is_ok();
-            self.set_websocket_connected_if_current(generation, false);
-            if was_connected {
-                self.emit_content_changed_if_current(generation);
-            }
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        }
-    }
-
-    async fn websocket_once(&self, session: Session, generation: u64) -> Result<()> {
-        let mut url = reqwest::Url::parse(&session.url("/socket"))
-            .context("active Jellyfin server URL is invalid")?;
-        match url.scheme() {
-            "http" => url.set_scheme("ws").expect("valid WebSocket scheme"),
-            "https" => url.set_scheme("wss").expect("valid WebSocket scheme"),
-            _ => bail!("Jellyfin server URL must use HTTP or HTTPS"),
-        }
-        url.set_query(None);
-        let mut request = url
-            .as_str()
-            .into_client_request()
-            .context("building Jellyfin WebSocket request")?;
-        request.headers_mut().insert(
-            "authorization",
-            session
-                .auth_header_value()
-                .parse()
-                .context("building Jellyfin WebSocket authorization header")?,
-        );
-        let (mut socket, _) = tokio_tungstenite::connect_async(request)
-            .await
-            .context("connecting Jellyfin WebSocket")?;
-        self.set_websocket_connected_if_current(generation, true);
-        self.emit_websocket_connected_if_current(generation);
-
-        loop {
-            tokio::select! {
-                message = socket.next() => match message {
-                    Some(Ok(Message::Text(text))) => {
-                        if websocket_message_changes_content(&text) {
-                            self.emit_content_changed_if_current(generation);
-                        }
-                    }
-                    Some(Ok(Message::Ping(payload))) => {
-                        socket.send(Message::Pong(payload)).await.context("replying to Jellyfin WebSocket ping")?;
-                    }
-                    Some(Ok(Message::Close(_))) | None => return Ok(()),
-                    Some(Ok(_)) => {}
-                    Some(Err(error)) => return Err(error).context("reading Jellyfin WebSocket"),
-                },
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {
-                    if self.generation() != generation || !self.is_authenticated() {
-                        return Ok(());
-                    }
-                }
-            }
-        }
-    }
-
-    /// A compact view of server content used by the periodic synchronizer.
-    /// It covers the shelves rendered on Home without transferring images.
-    pub async fn content_fingerprint(&self) -> Result<(u64, u64)> {
-        let generation = self.generation();
-        let (views, continue_watching, next_up, last_saved) = tokio::try_join!(
-            self.views(),
-            self.continue_watching(15),
-            self.next_up(15),
-            self.items(
-                None,
-                &[],
-                true,
-                Some("DateLastSaved"),
-                Some("Descending"),
-                None,
-                None,
-                Some(1),
-            ),
-        )?;
-        let latest = futures::future::try_join_all(views.iter().filter_map(|view| {
-            let id = view.id.clone()?;
-            let api = self.clone();
-            Some(async move { api.latest(Some(&id), 1, VIDEO_LIBRARY_ITEM_TYPES).await })
-        }))
-        .await?;
-        if self.generation() != generation {
-            bail!("session changed while synchronizing content");
-        }
-
-        let mut hasher = DefaultHasher::new();
-        hash_items(&mut hasher, &views);
-        hash_items(&mut hasher, &continue_watching);
-        hash_items(&mut hasher, &next_up);
-        hash_items(&mut hasher, &last_saved);
-        for items in latest {
-            hash_items(&mut hasher, &items);
-        }
-        Ok((generation, hasher.finish()))
-    }
-
-    pub fn http(&self) -> reqwest::Client {
+    fn http(&self) -> reqwest::Client {
         self.inner.lock().unwrap().http.clone()
     }
 
-    // -- Authentication -------------------------------------------------
-
-    pub async fn public_info(&self) -> Result<PublicInfo> {
-        let session = self.snapshot();
-        check_public_info(&session.base_url).await
+    async fn send_authed_url(
+        &self,
+        session: &Session,
+        generation: Option<u64>,
+        method: Method,
+        url: String,
+        build: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+        context_msg: &str,
+    ) -> Result<reqwest::Response> {
+        let auth = HeaderValue::from_str(&session.auth_header_value())
+            .context("building Jellyfin authorization header")?;
+        let req = self.http().request(method, url).header(AUTHORIZATION, auth);
+        let res = build(req)
+            .send()
+            .await
+            .with_context(|| context_msg.to_string())?;
+        if res.status() == reqwest::StatusCode::UNAUTHORIZED {
+            if let Some(gen) = generation {
+                self.emit_auth_failed_if_current(gen);
+            }
+        }
+        res.error_for_status()
+            .with_context(|| context_msg.to_string())
     }
+
+    async fn send_authed(
+        &self,
+        session: &Session,
+        generation: Option<u64>,
+        method: Method,
+        path: &str,
+        build: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+        context_msg: &str,
+    ) -> Result<reqwest::Response> {
+        self.send_authed_url(
+            session,
+            generation,
+            method,
+            session.url(path),
+            build,
+            context_msg,
+        )
+        .await
+    }
+
+    // -- Authentication -------------------------------------------------
 
     pub async fn authenticate_with(
         &self,
@@ -320,17 +274,16 @@ impl Api {
         username: &str,
         password: &str,
     ) -> Result<AuthenticationResult> {
-        let body = serde_json::json!({
+        let body = json!({
             "username": username,
             "Pw": password,
         });
+        let auth = HeaderValue::from_str(&session.auth_header_value())
+            .context("building Jellyfin authorization header")?;
         let res = self
             .http()
             .post(session.url("/Users/AuthenticateByName"))
-            .header(
-                AUTHORIZATION,
-                session.auth_header_value().parse::<HeaderValue>()?,
-            )
+            .header(AUTHORIZATION, auth)
             .json(&body)
             .send()
             .await
@@ -338,46 +291,39 @@ impl Api {
         if res.status() == reqwest::StatusCode::UNAUTHORIZED {
             bail!("Invalid username or password");
         }
-        let result = res
-            .error_for_status()
+        res.error_for_status()
             .context("authenticating")?
             .json::<AuthenticationResult>()
             .await
-            .context("parsing authentication result")?;
-        Ok(result)
+            .context("parsing authentication result")
     }
 
     pub async fn quick_connect_enabled(&self, session: &Session) -> Result<bool> {
-        Ok(self
-            .http()
-            .get(session.url("/QuickConnect/Enabled"))
-            .header(
-                AUTHORIZATION,
-                session.auth_header_value().parse::<HeaderValue>()?,
-            )
-            .send()
-            .await
-            .context("checking Quick Connect availability")?
-            .error_for_status()
-            .context("checking Quick Connect availability")?
-            .json()
-            .await
-            .context("parsing Quick Connect availability")?)
+        self.send_authed(
+            session,
+            None,
+            Method::GET,
+            "/QuickConnect/Enabled",
+            |req| req,
+            "checking Quick Connect availability",
+        )
+        .await?
+        .json()
+        .await
+        .context("parsing Quick Connect availability")
     }
 
     pub async fn quick_connect_initiate(&self, session: &Session) -> Result<QuickConnectResult> {
         let result: QuickConnectResult = self
-            .http()
-            .post(session.url("/QuickConnect/Initiate"))
-            .header(
-                AUTHORIZATION,
-                session.auth_header_value().parse::<HeaderValue>()?,
+            .send_authed(
+                session,
+                None,
+                Method::POST,
+                "/QuickConnect/Initiate",
+                |req| req,
+                "starting Quick Connect",
             )
-            .send()
-            .await
-            .context("starting Quick Connect")?
-            .error_for_status()
-            .context("starting Quick Connect")?
+            .await?
             .json()
             .await
             .context("parsing Quick Connect code")?;
@@ -399,12 +345,11 @@ impl Api {
     ) -> Result<QuickConnectResult> {
         // Jellyfin requires this one-time secret as a query parameter. Strip
         // request URLs from errors so it cannot appear in diagnostics.
+        let auth = HeaderValue::from_str(&session.auth_header_value())
+            .context("building Jellyfin authorization header")?;
         self.http()
             .get(session.url("/QuickConnect/Connect"))
-            .header(
-                AUTHORIZATION,
-                session.auth_header_value().parse::<HeaderValue>()?,
-            )
+            .header(AUTHORIZATION, auth)
             .query(&[("secret", secret)])
             .send()
             .await
@@ -424,21 +369,18 @@ impl Api {
         session: &Session,
         secret: &str,
     ) -> Result<AuthenticationResult> {
-        self.http()
-            .post(session.url("/Users/AuthenticateWithQuickConnect"))
-            .header(
-                AUTHORIZATION,
-                session.auth_header_value().parse::<HeaderValue>()?,
-            )
-            .json(&json!({"Secret": secret}))
-            .send()
-            .await
-            .context("signing in with Quick Connect")?
-            .error_for_status()
-            .context("signing in with Quick Connect")?
-            .json()
-            .await
-            .context("parsing Quick Connect authentication")
+        self.send_authed(
+            session,
+            None,
+            Method::POST,
+            "/Users/AuthenticateWithQuickConnect",
+            |req| req.json(&json!({"Secret": secret})),
+            "signing in with Quick Connect",
+        )
+        .await?
+        .json()
+        .await
+        .context("parsing Quick Connect authentication")
     }
 
     pub fn build_url(&self, url: &str) -> String {
@@ -446,20 +388,32 @@ impl Api {
     }
 
     /// Resolve a server-supplied URL without allowing credentials to leave the
-    /// active Jellyfin origin.
+    /// active Jellyfin origin or escape the configured base path.
     pub fn sanitize_server_url(&self, url: &str) -> Result<String> {
         let session = self.snapshot();
+        Self::sanitize_server_url_for(&session, url)
+    }
+
+    /// Resolve a server-supplied URL against an immutable `Session` snapshot.
+    pub fn sanitize_server_url_for(session: &Session, raw: &str) -> Result<String> {
+        let raw = raw.trim();
+        anyhow::ensure!(!raw.is_empty(), "server URL is empty");
         let base = reqwest::Url::parse(&session.base_url)
             .context("active Jellyfin server URL is invalid")?;
-        let candidate = match reqwest::Url::parse(url) {
+        anyhow::ensure!(
+            matches!(base.scheme(), "http" | "https"),
+            "active Jellyfin server URL must use HTTP or HTTPS"
+        );
+        let base_path = base.path().trim_end_matches('/');
+
+        let mut candidate = match reqwest::Url::parse(raw) {
             Ok(candidate) => candidate,
-            Err(_) if url.starts_with("//") => base.join(url).context("server URL is invalid")?,
-            Err(_) => {
-                reqwest::Url::parse(&session.url(&format!("/{}", url.trim_start_matches('/'))))
-                    .context("server URL is invalid")?
-            }
+            Err(_) if raw.starts_with("//") => base.join(raw).context("server URL is invalid")?,
+            Err(_) => resolve_relative_server_url(&base, base_path, raw)?,
         };
-        if base.scheme() != candidate.scheme()
+
+        if !matches!(candidate.scheme(), "http" | "https")
+            || base.scheme() != candidate.scheme()
             || base.host() != candidate.host()
             || base.port_or_known_default() != candidate.port_or_known_default()
             || !candidate.username().is_empty()
@@ -467,12 +421,16 @@ impl Api {
         {
             bail!("server URL is not served by the active Jellyfin server");
         }
+        if !path_within_base(candidate.path(), base_path) {
+            bail!("server URL escapes the configured Jellyfin base path");
+        }
+
+        candidate.set_fragment(None);
         let query: Vec<_> = candidate
             .query_pairs()
             .filter(|(key, _)| !credential_query_key(key))
             .map(|(key, value)| (key.into_owned(), value.into_owned()))
             .collect();
-        let mut candidate = candidate;
         candidate.set_query(None);
         if !query.is_empty() {
             candidate
@@ -482,64 +440,31 @@ impl Api {
         Ok(candidate.to_string())
     }
 
-    async fn get_items_raw(
-        &self,
-        user_id: &str,
-        params: &[(&str, String)],
-        fields: &str,
-        extra: &[(&str, String)],
-    ) -> Result<QueryResult<BaseItemDto>> {
-        let (_, generation) = self.snapshot_with_generation();
-        let mut query: Vec<(&str, String)> = vec![("Fields", fields.to_string())];
-        query.extend_from_slice(params);
-        query.extend_from_slice(extra);
-        let res = self
-            .http()
-            .get(self.url_with_user(user_id, "/Items"))
-            .header(
-                AUTHORIZATION,
-                self.snapshot().auth_header_value().parse::<HeaderValue>()?,
-            )
-            .query(&query)
-            .send()
-            .await
-            .context("listing items")?;
-        if res.status() == reqwest::StatusCode::UNAUTHORIZED {
-            self.emit_auth_failed_if_current(generation);
-        }
-        let r = res
-            .error_for_status()
-            .context("listing items")?
-            .json::<QueryResult<BaseItemDto>>()
-            .await
-            .context("parsing item list")?;
-        Ok(r)
-    }
-
     pub async fn views(&self) -> Result<Vec<BaseItemDto>> {
-        let session = self.snapshot();
-        self.views_with(&session).await
+        let (session, generation) = self.snapshot_with_generation();
+        self.views_with_generation(&session, Some(generation)).await
     }
 
     pub async fn views_with(&self, session: &Session) -> Result<Vec<BaseItemDto>> {
-        let user_id = session
-            .user_id
-            .as_deref()
-            .filter(|id| !id.is_empty())
-            .context("missing Jellyfin user ID")?;
-        let res = self
-            .http()
-            .get(session.url(&format!("/Users/{user_id}/Views")))
-            .header(
-                AUTHORIZATION,
-                session.auth_header_value().parse::<HeaderValue>()?,
+        self.views_with_generation(session, None).await
+    }
+
+    async fn views_with_generation(
+        &self,
+        session: &Session,
+        generation: Option<u64>,
+    ) -> Result<Vec<BaseItemDto>> {
+        let user_id = encode_path_segment(require_user_id(session)?);
+        let r = self
+            .send_authed(
+                session,
+                generation,
+                Method::GET,
+                &format!("/Users/{user_id}/Views"),
+                |req| req,
+                "fetching views",
             )
-            .send()
-            .await
-            .context("fetching views")?;
-        let r = res
-            .error_for_status()
-            .context("fetching views")?
+            .await?
             .json::<QueryResult<BaseItemDto>>()
             .await
             .context("parsing views")?;
@@ -550,6 +475,63 @@ impl Api {
             .collect())
     }
 
+    pub async fn query_items(&self, query: &ItemsQuery<'_>) -> Result<Vec<BaseItemDto>> {
+        self.query_items_with_total(query)
+            .await
+            .map(|(items, _)| items)
+    }
+
+    pub async fn query_items_with_total(
+        &self,
+        params: &ItemsQuery<'_>,
+    ) -> Result<(Vec<BaseItemDto>, usize)> {
+        let (session, generation) = self.snapshot_with_generation();
+        let user_id = encode_path_segment(require_user_id(&session)?);
+        let mut query: Vec<(&str, String)> = Vec::new();
+        if let Some(p) = params.parent_id {
+            query.push(("ParentId", p.to_string()));
+        }
+        if !params.item_types.is_empty() {
+            query.push(("IncludeItemTypes", params.item_types.join(",")));
+        }
+        query.push(("Recursive", params.recursive.to_string()));
+        if let Some(s) = params.sort_by {
+            query.push(("SortBy", s.to_string()));
+        }
+        if let Some(s) = params.sort_order {
+            query.push(("SortOrder", s.to_string()));
+        }
+        if let Some(f) = params.filters {
+            query.push(("Filters", f.to_string()));
+        }
+        if let Some(t) = params.search_term {
+            query.push(("searchTerm", t.to_string()));
+        }
+        if let Some(l) = params.limit {
+            query.push(("Limit", l.to_string()));
+        }
+        let r = self
+            .send_authed(
+                &session,
+                Some(generation),
+                Method::GET,
+                &format!("/Users/{user_id}/Items"),
+                |req| req.query(&query),
+                "listing items",
+            )
+            .await?
+            .json::<QueryResult<BaseItemDto>>()
+            .await
+            .context("parsing item list")?;
+        let items = r.items.unwrap_or_default();
+        let total = r
+            .total_record_count
+            .and_then(|total| usize::try_from(total).ok())
+            .unwrap_or(items.len());
+        Ok((items, total))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub async fn items(
         &self,
         parent_id: Option<&str>,
@@ -561,7 +543,7 @@ impl Api {
         search_term: Option<&str>,
         limit: Option<u32>,
     ) -> Result<Vec<BaseItemDto>> {
-        self.items_with_total(
+        self.query_items(&ItemsQuery {
             parent_id,
             item_types,
             recursive,
@@ -570,9 +552,8 @@ impl Api {
             filters,
             search_term,
             limit,
-        )
+        })
         .await
-        .map(|(items, _)| items)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -587,58 +568,17 @@ impl Api {
         search_term: Option<&str>,
         limit: Option<u32>,
     ) -> Result<(Vec<BaseItemDto>, usize)> {
-        let (_, generation) = self.snapshot_with_generation();
-        let user_id = self.snapshot().user_id.unwrap_or_default();
-        let mut query: Vec<(&str, String)> = Vec::new();
-        if let Some(p) = parent_id {
-            query.push(("ParentId", p.to_string()));
-        }
-        if !item_types.is_empty() {
-            let value = item_types.join(",");
-            query.push(("IncludeItemTypes", value));
-        }
-        query.push(("Recursive", recursive.to_string()));
-        if let Some(s) = sort_by {
-            query.push(("SortBy", s.to_string()));
-        }
-        if let Some(s) = sort_order {
-            query.push(("SortOrder", s.to_string()));
-        }
-        if let Some(f) = filters {
-            query.push(("Filters", f.to_string()));
-        }
-        if let Some(t) = search_term {
-            query.push(("searchTerm", t.to_string()));
-        }
-        if let Some(l) = limit {
-            query.push(("Limit", l.to_string()));
-        }
-        let res = self
-            .http()
-            .get(self.url_with_user(&user_id, "/Items"))
-            .header(
-                AUTHORIZATION,
-                self.snapshot().auth_header_value().parse::<HeaderValue>()?,
-            )
-            .query(&query)
-            .send()
-            .await
-            .context("listing items")?;
-        if res.status() == reqwest::StatusCode::UNAUTHORIZED {
-            self.emit_auth_failed_if_current(generation);
-        }
-        let r = res
-            .error_for_status()
-            .context("listing items")?
-            .json::<QueryResult<BaseItemDto>>()
-            .await
-            .context("parsing item list")?;
-        let items = r.items.unwrap_or_default();
-        let total = r
-            .total_record_count
-            .and_then(|total| usize::try_from(total).ok())
-            .unwrap_or(items.len());
-        Ok((items, total))
+        self.query_items_with_total(&ItemsQuery {
+            parent_id,
+            item_types,
+            recursive,
+            sort_by,
+            sort_order,
+            filters,
+            search_term,
+            limit,
+        })
+        .await
     }
 
     pub async fn search_items(
@@ -647,34 +587,25 @@ impl Api {
         limit: u32,
     ) -> Result<(u64, Vec<BaseItemDto>, usize)> {
         let (session, generation) = self.snapshot_with_generation();
-        let user_id = session
-            .user_id
-            .as_deref()
-            .filter(|id| !id.is_empty())
-            .context("missing Jellyfin user ID")?;
-        let res = self
-            .http()
-            .get(session.url(&format!("/Users/{user_id}/Items")))
-            .header(
-                AUTHORIZATION,
-                session.auth_header_value().parse::<HeaderValue>()?,
+        let user_id = encode_path_segment(require_user_id(&session)?);
+        let result = self
+            .send_authed(
+                &session,
+                Some(generation),
+                Method::GET,
+                &format!("/Users/{user_id}/Items"),
+                |req| {
+                    req.query(&[
+                        ("IncludeItemTypes", LIBRARY_BROWSE_ITEM_TYPES.join(",")),
+                        ("Recursive", "true".to_string()),
+                        ("SearchTerm", query.to_string()),
+                        ("Limit", limit.to_string()),
+                        ("EnableTotalRecordCount", "true".to_string()),
+                    ])
+                },
+                "searching items",
             )
-            .query(&[
-                ("IncludeItemTypes", LIBRARY_BROWSE_ITEM_TYPES.join(",")),
-                ("Recursive", "true".to_string()),
-                ("SearchTerm", query.to_string()),
-                ("Limit", limit.to_string()),
-                ("EnableTotalRecordCount", "true".to_string()),
-            ])
-            .send()
-            .await
-            .context("searching items")?;
-        if res.status() == reqwest::StatusCode::UNAUTHORIZED {
-            self.emit_auth_failed_if_current(generation);
-        }
-        let result = res
-            .error_for_status()
-            .context("searching items")?
+            .await?
             .json::<QueryResult<BaseItemDto>>()
             .await
             .context("parsing search results")?;
@@ -687,29 +618,21 @@ impl Api {
     }
 
     pub async fn item(&self, item_id: &str, fields: &str) -> Result<BaseItemDto> {
-        let (_, generation) = self.snapshot_with_generation();
-        let user_id = self.snapshot().user_id.unwrap_or_default();
-        let res = self
-            .http()
-            .get(self.url_with_user(&user_id, &format!("/Items/{item_id}")))
-            .header(
-                AUTHORIZATION,
-                self.snapshot().auth_header_value().parse::<HeaderValue>()?,
-            )
-            .query(&[("Fields", fields)])
-            .send()
-            .await
-            .context("fetching item")?;
-        if res.status() == reqwest::StatusCode::UNAUTHORIZED {
-            self.emit_auth_failed_if_current(generation);
-        }
-        let r = res
-            .error_for_status()
-            .context("fetching item")?
-            .json::<BaseItemDto>()
-            .await
-            .context("parsing item")?;
-        Ok(r)
+        let (session, generation) = self.snapshot_with_generation();
+        let user_id = encode_path_segment(require_user_id(&session)?);
+        let item_id = encode_path_segment(item_id);
+        self.send_authed(
+            &session,
+            Some(generation),
+            Method::GET,
+            &format!("/Users/{user_id}/Items/{item_id}"),
+            |req| req.query(&[("Fields", fields)]),
+            "fetching item",
+        )
+        .await?
+        .json::<BaseItemDto>()
+        .await
+        .context("parsing item")
     }
 
     pub async fn latest(
@@ -718,8 +641,8 @@ impl Api {
         limit: u32,
         item_types: &[&str],
     ) -> Result<Vec<BaseItemDto>> {
-        let (_, generation) = self.snapshot_with_generation();
-        let user_id = self.snapshot().user_id.unwrap_or_default();
+        let (session, generation) = self.snapshot_with_generation();
+        let user_id = encode_path_segment(require_user_id(&session)?);
         let mut query: Vec<(&str, String)> = vec![("Limit", limit.to_string())];
         if !item_types.is_empty() {
             query.push(("IncludeItemTypes", item_types.join(",")));
@@ -727,70 +650,52 @@ impl Api {
         if let Some(p) = parent_id {
             query.push(("ParentId", p.to_string()));
         }
-        let res = self
-            .http()
-            .get(self.url_with_user(&user_id, "/Items/Latest"))
-            .header(
-                AUTHORIZATION,
-                self.snapshot().auth_header_value().parse::<HeaderValue>()?,
-            )
-            .query(&query)
-            .send()
-            .await
-            .context("fetching latest items")?;
-        if res.status() == reqwest::StatusCode::UNAUTHORIZED {
-            self.emit_auth_failed_if_current(generation);
-        }
-        let r = res
-            .error_for_status()
-            .context("fetching latest items")?
-            .json::<Vec<BaseItemDto>>()
-            .await
-            .context("parsing latest items")?;
-        Ok(r)
+        self.send_authed(
+            &session,
+            Some(generation),
+            Method::GET,
+            &format!("/Users/{user_id}/Items/Latest"),
+            |req| req.query(&query),
+            "fetching latest items",
+        )
+        .await?
+        .json::<Vec<BaseItemDto>>()
+        .await
+        .context("parsing latest items")
     }
 
     pub async fn continue_watching(&self, limit: u32) -> Result<Vec<BaseItemDto>> {
-        self.items(
-            None,
-            &["Episode", "Movie"],
-            true,
-            Some("DatePlayed"),
-            Some("Descending"),
-            Some("IsResumable"),
-            None,
-            Some(limit),
-        )
+        self.query_items(&ItemsQuery {
+            item_types: &["Episode", "Movie"],
+            recursive: true,
+            sort_by: Some("DatePlayed"),
+            sort_order: Some("Descending"),
+            filters: Some("IsResumable"),
+            limit: Some(limit),
+            ..Default::default()
+        })
         .await
     }
 
     pub async fn next_up(&self, limit: u32) -> Result<Vec<BaseItemDto>> {
-        let session = self.snapshot();
-        let user_id = session
-            .user_id
-            .as_deref()
-            .filter(|id| !id.is_empty())
-            .context("missing Jellyfin user ID")?;
+        let (session, generation) = self.snapshot_with_generation();
+        let user_id = require_user_id(&session)?;
         let query = [
             ("UserId", user_id.to_string()),
             ("Limit", limit.to_string()),
             ("Fields", FIELD_INFO.to_string()),
             ("ImageTypeLimit", "1".to_string()),
         ];
-        let res = self
-            .http()
-            .get(session.url("/Shows/NextUp"))
-            .header(
-                AUTHORIZATION,
-                session.auth_header_value().parse::<HeaderValue>()?,
+        let result = self
+            .send_authed(
+                &session,
+                Some(generation),
+                Method::GET,
+                "/Shows/NextUp",
+                |req| req.query(&query),
+                "fetching next up",
             )
-            .query(&query)
-            .send()
-            .await
-            .context("fetching next up")?;
-        let result = res
-            .error_for_status()
-            .context("fetching next up")?
+            .await?
             .json::<QueryResult<BaseItemDto>>()
             .await
             .context("parsing next up")?;
@@ -798,7 +703,8 @@ impl Api {
     }
 
     pub async fn seasons(&self, series_id: &str) -> Result<Vec<BaseItemDto>> {
-        let session = self.snapshot();
+        let (session, generation) = self.snapshot_with_generation();
+        let series_id = encode_path_segment(series_id);
         let mut query = vec![
             ("fields", FIELD_INFO.to_string()),
             ("EnableUserData", "true".to_string()),
@@ -806,20 +712,16 @@ impl Api {
         if let Some(id) = session.user_id.as_ref().filter(|id| !id.is_empty()) {
             query.push(("UserId", id.clone()));
         }
-        let res = self
-            .http()
-            .get(session.url(&format!("/Shows/{series_id}/Seasons")))
-            .header(
-                AUTHORIZATION,
-                session.auth_header_value().parse::<HeaderValue>()?,
+        let r = self
+            .send_authed(
+                &session,
+                Some(generation),
+                Method::GET,
+                &format!("/Shows/{series_id}/Seasons"),
+                |req| req.query(&query),
+                "fetching seasons",
             )
-            .query(&query)
-            .send()
-            .await
-            .context("fetching seasons")?;
-        let r = res
-            .error_for_status()
-            .context("fetching seasons")?
+            .await?
             .json::<QueryResult<BaseItemDto>>()
             .await
             .context("parsing seasons")?;
@@ -841,28 +743,27 @@ impl Api {
         season_id: Option<&str>,
     ) -> Result<Vec<BaseItemDto>> {
         if season_id.is_none() {
-            let user_id = self.snapshot().user_id.unwrap_or_default();
-            let res = self
-                .http()
-                .get(self.url_with_user(&user_id, "/Items"))
-                .header(
-                    AUTHORIZATION,
-                    self.snapshot().auth_header_value().parse::<HeaderValue>()?,
+            let (session, generation) = self.snapshot_with_generation();
+            let user_id = encode_path_segment(require_user_id(&session)?);
+            let result = self
+                .send_authed(
+                    &session,
+                    Some(generation),
+                    Method::GET,
+                    &format!("/Users/{user_id}/Items"),
+                    |req| {
+                        req.query(&[
+                            ("ParentId", series_id),
+                            ("IncludeItemTypes", "Episode"),
+                            ("Recursive", "true"),
+                            ("SortBy", "ParentIndexNumber,IndexNumber"),
+                            ("SortOrder", "Ascending"),
+                            ("Fields", FIELD_DETAIL),
+                        ])
+                    },
+                    "fetching series episodes",
                 )
-                .query(&[
-                    ("ParentId", series_id),
-                    ("IncludeItemTypes", "Episode"),
-                    ("Recursive", "true"),
-                    ("SortBy", "ParentIndexNumber,IndexNumber"),
-                    ("SortOrder", "Ascending"),
-                    ("Fields", FIELD_DETAIL),
-                ])
-                .send()
-                .await
-                .context("fetching series episodes")?;
-            let result = res
-                .error_for_status()
-                .context("fetching series episodes")?
+                .await?
                 .json::<QueryResult<BaseItemDto>>()
                 .await
                 .context("parsing series episodes")?;
@@ -878,7 +779,8 @@ impl Api {
         season_id: Option<&str>,
         fields: &str,
     ) -> Result<Vec<BaseItemDto>> {
-        let session = self.snapshot();
+        let (session, generation) = self.snapshot_with_generation();
+        let series_id = encode_path_segment(series_id);
         let mut query: Vec<(&str, String)> = vec![
             ("fields", fields.to_string()),
             ("EnableUserData", "true".to_string()),
@@ -889,20 +791,16 @@ impl Api {
         if let Some(s) = season_id {
             query.push(("seasonId", s.to_string()));
         }
-        let res = self
-            .http()
-            .get(session.url(&format!("/Shows/{series_id}/Episodes")))
-            .header(
-                AUTHORIZATION,
-                session.auth_header_value().parse::<HeaderValue>()?,
+        let r = self
+            .send_authed(
+                &session,
+                Some(generation),
+                Method::GET,
+                &format!("/Shows/{series_id}/Episodes"),
+                |req| req.query(&query),
+                "fetching episodes",
             )
-            .query(&query)
-            .send()
-            .await
-            .context("fetching episodes")?;
-        let r = res
-            .error_for_status()
-            .context("fetching episodes")?
+            .await?
             .json::<QueryResult<BaseItemDto>>()
             .await
             .context("parsing episodes")?;
@@ -919,8 +817,10 @@ impl Api {
         subtitle_stream_index: Option<i64>,
         subtitle_off: bool,
     ) -> Result<PlaybackInfo> {
-        let mut body = serde_json::json!({
-            "UserId": self.snapshot().user_id.unwrap_or_default(),
+        let (session, generation) = self.snapshot_with_generation();
+        let item_id = encode_path_segment(item_id);
+        let mut body = json!({
+            "UserId": session.user_id.as_deref().unwrap_or_default(),
             "IsPlayback": true,
             "AutoOpenLiveStream": true,
             "DeviceProfile": {
@@ -967,95 +867,120 @@ impl Api {
         } else if let Some(subtitle) = subtitle_stream_index {
             body["SubtitleStreamIndex"] = json!(subtitle);
         }
-        let res = self
-            .http()
-            .post(
-                self.snapshot()
-                    .url(&format!("/Items/{item_id}/PlaybackInfo")),
-            )
-            .header(
-                AUTHORIZATION,
-                self.snapshot().auth_header_value().parse::<HeaderValue>()?,
-            )
-            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-            .json(&body)
-            .send()
-            .await
-            .context("requesting playback info")?;
-        let r = res
-            .error_for_status()
-            .context("requesting playback info")?
-            .json::<PlaybackInfo>()
-            .await
-            .context("parsing playback info")?;
-        Ok(r)
+        self.send_authed(
+            &session,
+            Some(generation),
+            Method::POST,
+            &format!("/Items/{item_id}/PlaybackInfo"),
+            |req| {
+                req.header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                    .json(&body)
+            },
+            "requesting playback info",
+        )
+        .await?
+        .json::<PlaybackInfo>()
+        .await
+        .context("parsing playback info")
     }
 
     // -- Playback reporting ---------------------------------------------
 
     pub async fn report_playing(&self, payload: serde_json::Value) -> Result<()> {
-        self.post_json("/Sessions/Playing", payload).await
+        let (session, generation) = self.snapshot_with_generation();
+        self.report_playing_with(&session, generation, payload)
+            .await
+    }
+
+    pub async fn report_playing_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        payload: serde_json::Value,
+    ) -> Result<()> {
+        self.post_json_with(session, generation, "/Sessions/Playing", payload)
+            .await
     }
 
     pub async fn report_progress(&self, payload: serde_json::Value) -> Result<()> {
-        self.post_json("/Sessions/Playing/Progress", payload).await
+        let (session, generation) = self.snapshot_with_generation();
+        self.report_progress_with(&session, generation, payload)
+            .await
+    }
+
+    pub async fn report_progress_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        payload: serde_json::Value,
+    ) -> Result<()> {
+        self.post_json_with(session, generation, "/Sessions/Playing/Progress", payload)
+            .await
     }
 
     pub async fn report_stopped(&self, payload: serde_json::Value) -> Result<()> {
-        self.post_json("/Sessions/Playing/Stopped", payload).await
+        let (session, generation) = self.snapshot_with_generation();
+        self.report_stopped_with(&session, generation, payload)
+            .await
     }
 
-    async fn post_json(&self, path: &str, payload: serde_json::Value) -> Result<()> {
-        let res = self
-            .http()
-            .post(self.snapshot().url(path))
-            .header(
-                AUTHORIZATION,
-                self.snapshot().auth_header_value().parse::<HeaderValue>()?,
-            )
-            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-            .json(&payload)
-            .send()
+    pub async fn report_stopped_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        payload: serde_json::Value,
+    ) -> Result<()> {
+        self.post_json_with(session, generation, "/Sessions/Playing/Stopped", payload)
             .await
-            .with_context(|| format!("posting {path}"))?;
-        let _ = res
-            .error_for_status()
-            .with_context(|| format!("posting {path}"))?;
+    }
+
+    async fn post_json_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        path: &str,
+        payload: serde_json::Value,
+    ) -> Result<()> {
+        let context_msg = format!("posting {path}");
+        self.send_authed(
+            session,
+            Some(generation),
+            Method::POST,
+            path,
+            |req| {
+                req.header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                    .json(&payload)
+            },
+            &context_msg,
+        )
+        .await?;
         Ok(())
     }
 
     pub async fn mark_watched(&self, item_id: &str, watched: bool) -> Result<()> {
         let (session, generation) = self.snapshot_with_generation();
-        let user_id = session.user_id.clone().unwrap_or_default();
+        let user_id = encode_path_segment(require_user_id(&session)?);
+        let item_id = encode_path_segment(item_id);
         let path = format!("/Users/{user_id}/PlayedItems/{item_id}");
-        let res = match watched {
-            true => self
-                .http()
-                .post(session.url(&path))
-                .header(
-                    AUTHORIZATION,
-                    session.auth_header_value().parse::<HeaderValue>()?,
-                )
-                .send()
-                .await
-                .context("marking watched")?,
-            false => self
-                .http()
-                .delete(session.url(&path))
-                .header(
-                    AUTHORIZATION,
-                    session.auth_header_value().parse::<HeaderValue>()?,
-                )
-                .send()
-                .await
-                .context("marking unwatched")?,
+        let (method, context_msg) = if watched {
+            (Method::POST, "marking watched")
+        } else {
+            (Method::DELETE, "marking unwatched")
         };
-        let _ = res.error_for_status().context("marking watched")?;
+        self.send_authed(
+            &session,
+            Some(generation),
+            method,
+            &path,
+            |req| req,
+            context_msg,
+        )
+        .await?;
         self.emit_content_changed_if_current(generation);
         Ok(())
     }
 
-    // -- Images ---------------------------------------------------------
+    // -- Images & raw bytes ---------------------------------------------
 
     /// Fetch image bytes for an item image type.
     pub async fn image_bytes(
@@ -1066,34 +991,35 @@ impl Api {
         max_width: u32,
     ) -> Result<Vec<u8>> {
         let (session, generation) = self.snapshot_with_generation();
-        self.image_bytes_with(&session, generation, item_id, kind, tag, max_width).await
+        self.image_bytes_with(&session, generation, item_id, kind, tag, max_width)
+            .await
     }
 
-    pub(crate) async fn image_bytes_with(
-        &self, session: &Session, generation: u64, item_id: &str,
-        kind: &str, tag: Option<&str>, max_width: u32,
+    pub async fn image_bytes_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        item_id: &str,
+        kind: &str,
+        tag: Option<&str>,
+        max_width: u32,
     ) -> Result<Vec<u8>> {
+        let item_id = encode_path_segment(item_id);
+        let kind = encode_path_segment(kind);
         let mut query: Vec<(&str, String)> = vec![("maxWidth", max_width.to_string())];
         if let Some(t) = tag {
             query.push(("tag", t.to_string()));
         }
-        let res = self
-            .http()
-            .get(session.url(&format!("/Items/{item_id}/Images/{kind}")))
-            .header(
-                AUTHORIZATION,
-                session.auth_header_value().parse::<HeaderValue>()?,
+        let bytes = self
+            .send_authed(
+                session,
+                Some(generation),
+                Method::GET,
+                &format!("/Items/{item_id}/Images/{kind}"),
+                |req| req.query(&query),
+                "fetching image",
             )
-            .query(&query)
-            .send()
-            .await
-            .context("fetching image")?;
-        if res.status() == reqwest::StatusCode::UNAUTHORIZED {
-            self.emit_auth_failed_if_current(generation);
-        }
-        let bytes = res
-            .error_for_status()
-            .context("fetching image")?
+            .await?
             .bytes()
             .await?;
         Ok(bytes.to_vec())
@@ -1101,137 +1027,143 @@ impl Api {
 
     /// Fetch raw bytes from an arbitrary endpoint (used for trickplay tiles).
     pub async fn get_bytes(&self, path: &str) -> Result<Vec<u8>> {
-        let res = self
-            .http()
-            .get(self.snapshot().url(path))
-            .header(
-                AUTHORIZATION,
-                self.snapshot().auth_header_value().parse::<HeaderValue>()?,
+        let (session, generation) = self.snapshot_with_generation();
+        self.get_bytes_with(&session, generation, path).await
+    }
+
+    pub async fn get_bytes_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        path: &str,
+    ) -> Result<Vec<u8>> {
+        let url = Self::sanitize_server_url_for(session, path)?;
+        let bytes = self
+            .send_authed_url(
+                session,
+                Some(generation),
+                Method::GET,
+                url,
+                |req| req,
+                "fetching bytes",
             )
-            .send()
-            .await
-            .context("fetching bytes")?;
-        let bytes = res
-            .error_for_status()
-            .context("fetching bytes")?
+            .await?
             .bytes()
             .await?;
         Ok(bytes.to_vec())
     }
-
-    fn url_with_user(&self, user_id: &str, tail: &str) -> String {
-        self.snapshot().url(&format!("/Users/{user_id}{tail}"))
-    }
 }
 
-fn hash_items(hasher: &mut DefaultHasher, items: &[BaseItemDto]) {
-    items.len().hash(hasher);
-    for item in items {
-        item.id.hash(hasher);
-        item.name.hash(hasher);
-        item.etag.hash(hasher);
-        item.date_last_saved.hash(hasher);
-        item.collection_type.hash(hasher);
-        item.child_count.hash(hasher);
-        item.user_data
-            .as_ref()
-            .and_then(|data| data.played)
-            .hash(hasher);
-        item.user_data
-            .as_ref()
-            .and_then(|data| data.playback_position_ticks)
-            .hash(hasher);
-        item.user_data
-            .as_ref()
-            .and_then(|data| data.play_count)
-            .hash(hasher);
-    }
+fn require_user_id(session: &Session) -> Result<&str> {
+    session
+        .user_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .context("missing Jellyfin user ID")
 }
 
-fn websocket_message_changes_content(message: &str) -> bool {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(message) else {
-        return false;
-    };
-    matches!(
-        value.get("MessageType").and_then(|kind| kind.as_str()),
-        Some("UserDataChanged" | "LibraryChanged" | "ItemAdded" | "ItemRemoved" | "ItemUpdated")
-    )
+fn sanitize_header_param(value: &str) -> String {
+    value
+        .chars()
+        .filter(|&c| !c.is_control() && c != '"' && c != '\\')
+        .collect()
 }
 
-#[cfg(test)]
-mod websocket_contract_tests {
-    use super::{websocket_message_changes_content, Api, ApiEvent, Client};
-    use futures::SinkExt;
-    use tokio::net::TcpListener;
-    use tokio_tungstenite::{
-        accept_hdr_async,
-        tungstenite::{
-            handshake::server::{Request, Response},
-            Message,
-        },
-    };
-
-    #[test]
-    fn refreshes_only_for_content_events() {
-        assert!(websocket_message_changes_content(
-            r#"{"MessageType":"UserDataChanged","Data":{}}"#
-        ));
-        assert!(websocket_message_changes_content(
-            r#"{"MessageType":"LibraryChanged","Data":{}}"#
-        ));
-        assert!(!websocket_message_changes_content(
-            r#"{"MessageType":"ForceKeepAlive","Data":{}}"#
-        ));
-        assert!(!websocket_message_changes_content("not JSON"));
+fn encode_path_segment(segment: &str) -> String {
+    if segment == "." || segment == ".." {
+        return segment.replace('.', "%2E");
     }
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
 
-    #[tokio::test]
-    async fn websocket_sends_credentials_in_header_and_refreshes_content() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let callback = |request: &Request, response: Response| {
-                assert_eq!(request.uri().path(), "/socket");
-                assert!(request.uri().query().is_none());
-                let authorization = request.headers().get("authorization").unwrap();
-                assert!(authorization
-                    .to_str()
-                    .unwrap()
-                    .contains("Token=\"fixture-token\""));
-                Ok(response)
-            };
-            let mut socket = accept_hdr_async(stream, callback).await.unwrap();
-            socket
-                .send(Message::Text(
-                    r#"{"MessageType":"UserDataChanged","Data":{}}"#.into(),
-                ))
-                .await
-                .unwrap();
-            socket.close(None).await.unwrap();
-        });
-        let (api, mut events) = Api::new(Client::new(&base, "device".into()));
-        let mut session = api.snapshot();
-        session.user_id = Some("user-a".into());
-        session.token = Some("fixture-token".into());
-        api.set_session(session.clone());
+fn path_within_base(path: &str, base_path: &str) -> bool {
+    if base_path.is_empty() {
+        return true;
+    }
+    path == base_path
+        || path
+            .strip_prefix(base_path)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
 
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            api.websocket_once(session, api.generation()),
-        )
-        .await
-        .expect("WebSocket test timed out")
-        .unwrap();
-        assert!(matches!(
-            events.recv().await,
-            Some(ApiEvent::WebSocketConnected)
-        ));
-        assert!(matches!(
-            events.recv().await,
-            Some(ApiEvent::ContentChanged)
-        ));
-        server.await.unwrap();
+fn decode_dot_segment(seg: &str) -> String {
+    // Decode %2e/%2E sequences to catch obfuscated "." / ".." traversal.
+    let bytes = seg.as_bytes();
+    let mut out = String::with_capacity(seg.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    if val == b'.' {
+                        out.push('.');
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn validate_no_escaping_traversal(raw_path: &str) -> Result<()> {
+    anyhow::ensure!(
+        !raw_path.contains('\\'),
+        "server URL contains invalid path separator"
+    );
+    let mut depth: isize = 0;
+    for seg in raw_path.split('/') {
+        let decoded = decode_dot_segment(seg);
+        if decoded.is_empty() || decoded == "." {
+            continue;
+        }
+        if decoded == ".." {
+            depth -= 1;
+            if depth < 0 {
+                bail!("server URL contains escaping path traversal");
+            }
+        } else {
+            depth += 1;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_relative_server_url(
+    base: &reqwest::Url,
+    base_path: &str,
+    raw: &str,
+) -> Result<reqwest::Url> {
+    let raw_path = raw.split(['?', '#']).next().unwrap_or("");
+    let mut origin = base.clone();
+    origin.set_path("");
+    origin.set_query(None);
+    origin.set_fragment(None);
+
+    if !base_path.is_empty() && path_within_base(raw_path, base_path) {
+        let tail = raw_path.strip_prefix(base_path).unwrap_or("");
+        validate_no_escaping_traversal(tail)?;
+        origin.join(raw).context("server URL is invalid")
+    } else {
+        validate_no_escaping_traversal(raw_path)?;
+        let mut base_dir = origin;
+        base_dir.set_path(&format!("{base_path}/"));
+        let trimmed = raw.trim_start_matches('/');
+        base_dir.join(trimmed).context("server URL is invalid")
     }
 }
 
@@ -1243,96 +1175,45 @@ fn credential_query_key(key: &str) -> bool {
             | "api-key"
             | "accesstoken"
             | "access_token"
+            | "access-token"
             | "token"
+            | "secret"
             | "x-emby-token"
+            | "x_emby_token"
             | "x-mediabrowser-token"
+            | "x_mediabrowser_token"
     )
+}
+
+fn public_info_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("building public info client")
+    })
 }
 
 /// Validate that a base URL points at a reachable Jellyfin server.
 pub async fn check_public_info(base_url: &str) -> Result<PublicInfo> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .context("building check client")?;
-    let res = client
-        .get(format!(
-            "{}/System/Info/Public",
-            base_url.trim_end_matches('/')
-        ))
+    let mut parsed = reqwest::Url::parse(base_url.trim()).context("server URL is invalid")?;
+    anyhow::ensure!(
+        matches!(parsed.scheme(), "http" | "https"),
+        "server URL must use HTTP or HTTPS"
+    );
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    let target = format!(
+        "{}/System/Info/Public",
+        parsed.as_str().trim_end_matches('/')
+    );
+    let res = public_info_client()
+        .get(target)
         .send()
         .await
         .and_then(|r| r.error_for_status())
         .context("contacting server")?;
     let info: PublicInfo = res.json().await.context("parsing server info")?;
     Ok(info)
-}
-
-/// Discover Jellyfin servers on the local network via UDP broadcast.
-pub mod discovery {
-    use std::net::UdpSocket;
-    use std::time::Duration;
-
-    use super::*;
-
-    pub fn discover(timeout_secs: u64) -> Vec<DiscoveredServer> {
-        let mut found = Vec::new();
-        let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
-            return found;
-        };
-        let _ = sock.set_read_timeout(Some(Duration::from_secs(timeout_secs)));
-        let _ = sock.set_broadcast(true);
-        if sock
-            .send_to(b"who is JellyfinServer?", ("255.255.255.255", 7359))
-            .is_err()
-        {
-            return found;
-        }
-        let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
-        let mut buf = [0u8; 4096];
-        while std::time::Instant::now() < deadline {
-            match sock.recv_from(&mut buf) {
-                Ok((len, _)) => {
-                    if let Ok(text) = std::str::from_utf8(&buf[..len]) {
-                        if let Ok(server) = parse_discovery_response(text) {
-                            found.push(server);
-                        }
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        found
-    }
-
-    fn parse_discovery_response(text: &str) -> Result<DiscoveredServer> {
-        let server: DiscoveredServer =
-            serde_json::from_str(text).context("parsing Jellyfin discovery response")?;
-        if server.address.is_some() || server.endpoint_address.is_some() {
-            Ok(server)
-        } else {
-            bail!("not a Jellyfin discovery response")
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::parse_discovery_response;
-
-        #[test]
-        fn parses_json_discovery_response() {
-            let server = parse_discovery_response(
-                r#"{"Id":"server","Name":"Jellyfin","Address":"http://host:8096"}"#,
-            )
-            .unwrap();
-
-            assert_eq!(server.id.as_deref(), Some("server"));
-            assert_eq!(server.address.as_deref(), Some("http://host:8096"));
-        }
-
-        #[test]
-        fn rejects_non_discovery_json() {
-            assert!(parse_discovery_response(r#"{"Name":"Jellyfin"}"#).is_err());
-        }
-    }
 }
