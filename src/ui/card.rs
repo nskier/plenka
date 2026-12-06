@@ -11,7 +11,6 @@ use crate::ui::style;
 use crate::ui::{Navigate, Play};
 
 pub const CARD_WIDTH: i32 = 180;
-const MEDIA_CARD_RADIUS: i32 = 8;
 
 pub struct MediaCard {
     pub widget: gtk::Box,
@@ -181,7 +180,7 @@ pub fn build_card(options: CardOptions<'_>) -> MediaCard {
     frame.add_overlay(&play_button);
 
     if let Some(pct) = progress_pct {
-        add_progress_overlay(&frame, options.width, pct);
+        add_progress_overlay(&frame, pct);
     }
     let watched = WatchedIndicator::add_to(&frame, fully_watched(options.item));
 
@@ -310,21 +309,22 @@ fn resolve_image_target(
     }
 }
 
-fn add_progress_overlay(frame: &gtk::Overlay, width: i32, pct: f64) {
+fn add_progress_overlay(frame: &gtk::Overlay, pct: f64) {
     if pct <= 0.0 {
         return;
     }
     let progress = gtk::ProgressBar::new();
     progress.set_fraction(pct / 100.0);
     progress.set_show_text(false);
-    progress.set_size_request(width, MEDIA_CARD_RADIUS);
     progress.set_halign(gtk::Align::Fill);
     progress.set_valign(gtk::Align::End);
     progress.set_hexpand(true);
     progress.set_vexpand(false);
+    progress.set_margin_bottom(0);
     progress.set_can_target(false);
     progress.add_css_class("media-card-progress");
     frame.add_overlay(&progress);
+    frame.set_measure_overlay(&progress, false);
     frame.set_clip_overlay(&progress, true);
 }
 
@@ -435,6 +435,115 @@ mod layout_tests {
             assert_eq!(picture.height(), CARD_WIDTH * 3 / 2);
             assert!(card.parent().unwrap().width() <= 220);
         }
+        window.close();
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn card_progress_bar_sits_flush_at_bottom_edge() {
+        adw::init().unwrap();
+        let provider = gtk::CssProvider::new();
+        provider.load_from_string(
+            ":root { --accent-bg-color: #00ff00; } @define-color accent_bg_color #00ff00;",
+        );
+        gtk::style_context_add_provider_for_display(
+            &gtk::gdk::Display::default().unwrap(),
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2,
+        );
+        let (api, _) = Api::new(crate::api::Client::new("http://127.0.0.1:1", "test".into()));
+        let item = BaseItemDto {
+            id: Some("ep1".into()),
+            name: Some("Episode".into()),
+            type_field: Some("Episode".into()),
+            user_data: Some(crate::api::models::UserDataDto {
+                played: Some(false),
+                played_percentage: Some(60.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let card = build_landscape(&api, &item, "Episode", "S1E01", 224, true, None, None);
+        let frame = card
+            .widget
+            .first_child()
+            .unwrap()
+            .downcast::<gtk::Overlay>()
+            .unwrap();
+        let picture = crate::ui::children(&frame)
+            .into_iter()
+            .find_map(|child| child.downcast::<gtk::Picture>().ok())
+            .unwrap();
+        let w = 224;
+        let h = (224.0 * 9.0 / 16.0) as i32;
+        // Solid bright magenta photo so any uncovered bottom gap shows immediately.
+        let bytes = glib::Bytes::from_owned([255u8, 0, 255, 255].repeat((w * h) as usize));
+        let texture = gtk::gdk::MemoryTexture::new(
+            w,
+            h,
+            gtk::gdk::MemoryFormat::R8g8b8a8,
+            &bytes,
+            w as usize * 4,
+        );
+        picture.set_paintable(Some(&texture));
+
+        let window = gtk::Window::builder()
+            .default_width(400)
+            .default_height(300)
+            .child(&card.widget)
+            .build();
+        window.present();
+        let context = glib::MainContext::default();
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        while std::time::Instant::now() < until {
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        frame.allocate(w, h, -1, None);
+        frame.allocate(w, h, -1, None);
+        let snapshot = gtk::Snapshot::new();
+        let parent = frame.parent().unwrap();
+        let bounds = frame.compute_bounds(&parent).unwrap();
+        snapshot.translate(&gtk::graphene::Point::new(-bounds.x(), -bounds.y()));
+        parent.snapshot_child(&frame, &snapshot);
+        let renderer = gtk::gsk::CairoRenderer::new();
+        renderer
+            .realize_for_display(&gtk::gdk::Display::default().unwrap())
+            .unwrap();
+        let rendered = renderer.render_texture(
+            snapshot.to_node().unwrap(),
+            Some(&gtk::graphene::Rect::new(0.0, 0.0, w as f32, h as f32)),
+        );
+        let stride = rendered.width() as usize * 4;
+        let mut buf = vec![0u8; stride * rendered.height() as usize];
+        rendered.download(&mut buf, stride);
+        renderer.unrealize();
+
+        let sample = |x: usize, y: usize| -> (u8, u8, u8) {
+            let off = y * stride + x * 4;
+            let px = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap());
+            (
+                ((px >> 16) & 0xff) as u8,
+                ((px >> 8) & 0xff) as u8,
+                (px & 0xff) as u8,
+            )
+        };
+        let bottom_y = (h - 1) as usize;
+        // Left side (inside filled 60% progress): must be green accent on the bottom-most row!
+        let (r, g, b) = sample((w / 4) as usize, bottom_y);
+        assert!(
+            g > 200 && r < 40 && b < 40,
+            "progress bar left bottom row is not flush with accent color: rgb=({r},{g},{b})"
+        );
+        // Right side (unfilled trough): must NOT show bright magenta (255,0,255) photo!
+        let (tr, tg, tb) = sample((w * 3 / 4) as usize, bottom_y);
+        assert!(
+            tr < 140 && tb < 140,
+            "unfilled trough bottom row leaked photo underneath: rgb=({tr},{tg},{tb})"
+        );
         window.close();
     }
 }

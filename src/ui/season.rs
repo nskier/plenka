@@ -417,13 +417,17 @@ pub(super) fn episode_row(
         {
             let progress = gtk::ProgressBar::new();
             progress.set_fraction((pct / 100.0).clamp(0.0, 1.0));
+            progress.set_show_text(false);
             progress.set_hexpand(true);
+            progress.set_vexpand(false);
             progress.set_halign(gtk::Align::Fill);
             progress.set_valign(gtk::Align::End);
+            progress.set_margin_bottom(0);
             progress.set_can_target(false);
             progress.add_css_class("media-card-progress");
             image_frame.add_overlay(&progress);
             image_frame.set_measure_overlay(&progress, false);
+            image_frame.set_clip_overlay(&progress, true);
         }
     }
 

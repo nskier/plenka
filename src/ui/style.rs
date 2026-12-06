@@ -14,9 +14,29 @@ const APP_CSS: &str = "\
 .media-card-title { padding: 0; border: 0; background: transparent; box-shadow: none; }
 .media-card-title:hover, .media-card-title:active, .media-card-title:checked { background: transparent; box-shadow: none; }
 .media-card-subtitle { font-size: 0.85em; }
-.media-card-progress { min-height: 5px; border-radius: 0 0 10px 10px; }
-.media-card-progress trough { min-height: 5px; border-radius: 0 0 10px 10px; background: alpha(black, 0.55); }
-.media-card-progress progress { min-height: 5px; border-radius: 0 0 0 10px; background: var(--accent-bg-color); }
+.media-card-progress {
+  min-height: 5px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+}
+.media-card-progress trough {
+  min-height: 5px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: rgba(0, 0, 0, 0.58);
+}
+.media-card-progress progress {
+  min-height: 5px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: var(--accent-bg-color);
+}
 .series-episode-overview { font-size: 0.92em; }
 .media-image-frame { border-radius: 10px; background: color-mix(in srgb, var(--window-fg-color) 7%, transparent); }
 .watched-indicator { min-width: 14px; min-height: 14px; border: 1px solid alpha(black, 0.65); border-radius: 999px; background: var(--accent-bg-color); box-shadow: 0 1px 3px alpha(black, 0.45); }
