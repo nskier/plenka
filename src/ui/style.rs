@@ -1,8 +1,14 @@
 use std::sync::OnceLock;
 
 use adw::gtk;
+use adw::gtk::prelude::*;
+
+use crate::ui::palette::CanvasPalette;
 
 const APP_CSS: &str = "\
+/* =========================================================================
+ * Clean Canvas UI (default)
+ * ========================================================================= */
 .media-card-frame { border-radius: 10px; box-shadow: 0 2px 10px alpha(black, 0.20); }
 .media-card-image { border-radius: 10px; }
 .media-card-image-button { padding: 0; border: 0; border-radius: 10px; }
@@ -39,7 +45,7 @@ const APP_CSS: &str = "\
 }
 .series-episode-overview { font-size: 0.92em; }
 .media-image-frame { border-radius: 10px; background: color-mix(in srgb, var(--window-fg-color) 7%, transparent); }
-.watched-indicator { min-width: 14px; min-height: 14px; border: 1px solid alpha(black, 0.65); border-radius: 999px; background: var(--accent-bg-color); box-shadow: 0 1px 3px alpha(black, 0.45); }
+.watched-indicator { min-width: 14px; min-height: 14px; border: 1.5px solid rgba(0, 0, 0, 0.55); border-radius: 999px; background: var(--accent-bg-color); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45); }
 .watched-indicator.season-watched-indicator { min-width: 8px; min-height: 8px; border: 1.5px solid var(--window-bg-color); box-shadow: none; }
 
 /* Media page open canvas (no nested outer boxes) */
@@ -64,7 +70,7 @@ const APP_CSS: &str = "\
 .media-page-title { padding: 0; border: 0; background: transparent; box-shadow: none; }
 .media-page-title:hover, .media-page-title:active { background: transparent; box-shadow: none; }
 
-/* Breadcrumb, kicker & editorial typography */
+/* Breadcrumb, kicker & typography */
 .media-breadcrumb {
   padding: 3px 8px 3px 2px;
   margin-left: -4px;
@@ -225,6 +231,394 @@ const APP_CSS: &str = "\
   background: color-mix(in srgb, var(--window-fg-color) 6%, transparent);
 }
 .preference-drag-preview { background-color: rgba(0, 0, 0, 0.25); border-radius: 8px; }
+
+/* =========================================================================
+ * Editorial Backdrop UI (opt-in via Preferences -> Appearance)
+ * ========================================================================= */
+.app-chrome-bars .app-floating-header {
+  background: transparent;
+  box-shadow: none;
+  border: none;
+}
+.app-chrome-bars.chrome-dark .app-floating-header,
+.app-chrome-bars.chrome-dark .app-floating-header button,
+.app-chrome-bars.chrome-dark .app-floating-header menubutton > button {
+  color: rgba(255, 255, 255, 0.94);
+}
+.app-chrome-bars.chrome-light .app-floating-header,
+.app-chrome-bars.chrome-light .app-floating-header button,
+.app-chrome-bars.chrome-light .app-floating-header menubutton > button {
+  color: #131518;
+}
+
+/* Bottom bar tinted smoothly to match the active page's adaptive canvas color */
+.app-chrome-bars .app-bottom-bar,
+.app-chrome-bars .app-bottom-bar > revealer > actionbar,
+.app-chrome-bars .app-bottom-bar > revealer > actionbar > revealer > box {
+  background: var(--chrome-bg, var(--headerbar-bg-color));
+  color: var(--chrome-fg, var(--window-fg-color));
+  box-shadow: none;
+}
+.app-chrome-bars .app-bottom-bar > revealer > actionbar {
+  border-top: 1px solid var(--chrome-rule, color-mix(in srgb, var(--window-fg-color) 10%, transparent));
+}
+.app-chrome-bars .app-bottom-bar button {
+  color: var(--chrome-fg-muted, var(--window-fg-color));
+}
+.app-chrome-bars .app-bottom-bar button:checked {
+  color: var(--chrome-fg, var(--window-fg-color));
+}
+
+/* Adaptive editorial canvas tokens (auto-polarity from backdrop palette) */
+.editorial-page {
+  --canvas-fg: var(--window-fg-color);
+  --canvas-fg-muted: color-mix(in srgb, var(--window-fg-color) 66%, transparent);
+  --canvas-fg-subtle: color-mix(in srgb, var(--window-fg-color) 52%, transparent);
+  --canvas-rule: color-mix(in srgb, var(--window-fg-color) 16%, transparent);
+  --canvas-rule-strong: color-mix(in srgb, var(--window-fg-color) 76%, transparent);
+  --canvas-pill-bg: var(--window-fg-color);
+  --canvas-pill-fg: var(--window-bg-color);
+  --canvas-glass: color-mix(in srgb, var(--window-fg-color) 11%, transparent);
+  --canvas-glass-hover: color-mix(in srgb, var(--window-fg-color) 20%, transparent);
+}
+.editorial-page.canvas-dark {
+  --canvas-fg: #ffffff;
+  --canvas-fg-muted: rgba(255, 255, 255, 0.74);
+  --canvas-fg-subtle: rgba(255, 255, 255, 0.56);
+  --canvas-rule: rgba(255, 255, 255, 0.20);
+  --canvas-rule-strong: rgba(255, 255, 255, 0.86);
+  --canvas-pill-bg: #ffffff;
+  --canvas-pill-fg: #121418;
+  --canvas-glass: rgba(255, 255, 255, 0.16);
+  --canvas-glass-hover: rgba(255, 255, 255, 0.28);
+  color: #ffffff;
+}
+.editorial-page.canvas-light {
+  --canvas-fg: #131518;
+  --canvas-fg-muted: rgba(19, 21, 24, 0.66);
+  --canvas-fg-subtle: rgba(19, 21, 24, 0.50);
+  --canvas-rule: rgba(19, 21, 24, 0.18);
+  --canvas-rule-strong: rgba(19, 21, 24, 0.84);
+  --canvas-pill-bg: #131518;
+  --canvas-pill-fg: #ffffff;
+  --canvas-glass: rgba(19, 21, 24, 0.10);
+  --canvas-glass-hover: rgba(19, 21, 24, 0.18);
+  color: #131518;
+}
+
+/* Full-bleed hero overlay */
+.editorial-hero {
+  background: transparent;
+  padding: 0 0 32px 0;
+}
+.editorial-hero.compact {
+  padding: 0 0 22px 0;
+}
+.editorial-page.short-viewport .editorial-hero {
+  padding: 0 0 18px 0;
+}
+.editorial-kicker {
+  font-size: 0.76em;
+  font-weight: 700;
+  letter-spacing: 0.11em;
+  color: var(--canvas-fg-muted);
+}
+.editorial-display-title {
+  font-size: 2.55em;
+  font-weight: 800;
+  letter-spacing: -0.025em;
+  line-height: 1.08;
+  color: var(--canvas-fg);
+}
+.editorial-hero.compact .editorial-display-title {
+  font-size: 1.92em;
+}
+.editorial-page.short-viewport .editorial-display-title {
+  font-size: 2.05em;
+}
+.editorial-subtitle {
+  font-size: 0.94em;
+  font-weight: 500;
+  color: var(--canvas-fg-muted);
+}
+.editorial-breadcrumb {
+  padding: 3px 10px 3px 4px;
+  margin-left: -6px;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--canvas-fg-muted);
+  font-weight: 600;
+  font-size: 0.9em;
+  transition: background 140ms ease, color 140ms ease;
+}
+.editorial-breadcrumb:hover {
+  background: var(--canvas-glass);
+  color: var(--canvas-fg);
+}
+
+/* High-contrast editorial buttons */
+.editorial-play-pill {
+  background: var(--canvas-pill-bg);
+  color: var(--canvas-pill-fg);
+  border-radius: 999px;
+  min-height: 44px;
+  padding: 0 26px;
+  font-weight: 700;
+  font-size: 0.98em;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
+  transition: opacity 140ms ease, transform 120ms ease;
+}
+.editorial-play-pill label,
+.editorial-play-pill image {
+  color: var(--canvas-pill-fg);
+}
+.editorial-play-pill:hover {
+  opacity: 0.90;
+}
+.editorial-play-pill:active {
+  opacity: 0.82;
+}
+.editorial-glass-icon {
+  background: var(--canvas-glass);
+  color: var(--canvas-fg);
+  border-radius: 999px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  box-shadow: none;
+  transition: background 140ms ease;
+}
+.editorial-glass-icon:hover {
+  background: var(--canvas-glass-hover);
+}
+.editorial-glass-icon.editorial-watched-active {
+  background: var(--canvas-pill-bg);
+  color: var(--canvas-pill-fg);
+}
+
+/* Spec strip (2px bold top rule, 1px bottom rule, hairline vertical dividers) */
+.editorial-spec-strip {
+  border-top: 2px solid var(--canvas-rule-strong);
+  border-bottom: 1px solid var(--canvas-rule);
+  padding: 14px 0;
+}
+.editorial-page.short-viewport .editorial-spec-strip {
+  padding: 10px 0;
+}
+.editorial-spec-cell {
+  padding: 2px 24px 2px 0;
+}
+.editorial-spec-cell.with-divider {
+  border-left: 1px solid var(--canvas-rule);
+  padding-left: 20px;
+}
+.editorial-spec-strip.wrapped .editorial-spec-cell.with-divider {
+  border-left: 0;
+  padding-left: 0;
+}
+.editorial-spec-label {
+  font-size: 0.70em;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  color: var(--canvas-fg-subtle);
+}
+.editorial-spec-value {
+  font-size: 1.05em;
+  font-weight: 600;
+  color: var(--canvas-fg);
+}
+
+/* Editorial sections */
+.editorial-sections {
+  background: transparent;
+}
+.editorial-band {
+  padding: 24px 0;
+  border-bottom: 1px solid var(--canvas-rule);
+}
+.editorial-page.short-viewport .editorial-band {
+  padding: 16px 0;
+}
+.editorial-band:last-child {
+  border-bottom: 0;
+}
+.editorial-rail-label {
+  font-size: 0.72em;
+  font-weight: 700;
+  letter-spacing: 0.10em;
+  color: var(--canvas-fg-subtle);
+  padding-top: 4px;
+}
+.editorial-lead-copy {
+  font-size: 1.22em;
+  font-weight: 600;
+  line-height: 1.44;
+  letter-spacing: -0.01em;
+  color: var(--canvas-fg);
+}
+.editorial-page.short-viewport .editorial-lead-copy {
+  font-size: 1.06em;
+  line-height: 1.38;
+}
+.editorial-tags {
+  font-size: 0.74em;
+  font-weight: 700;
+  letter-spacing: 0.11em;
+  color: var(--canvas-fg-subtle);
+  margin-top: 14px;
+}
+
+/* Unboxed Play Settings / Tracks rows */
+.editorial-setting-row {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--canvas-rule);
+}
+.editorial-page.short-viewport .editorial-setting-row {
+  padding: 7px 0;
+}
+.editorial-setting-row:last-child {
+  border-bottom: 0;
+}
+.editorial-setting-title {
+  font-size: 0.96em;
+  font-weight: 600;
+  color: var(--canvas-fg);
+}
+.editorial-setting-subtitle {
+  font-size: 0.84em;
+  color: var(--canvas-fg-muted);
+}
+.editorial-dropdown > button {
+  background: var(--canvas-glass);
+  color: var(--canvas-fg);
+  border: 1px solid var(--canvas-rule);
+  border-radius: 8px;
+  min-height: 36px;
+  padding: 0 12px;
+  box-shadow: none;
+}
+.editorial-dropdown > button label,
+.editorial-dropdown > button image,
+.editorial-dropdown-label {
+  color: var(--canvas-fg);
+}
+.editorial-dropdown > button:hover {
+  background: var(--canvas-glass-hover);
+}
+
+/* Editorial overrides for shared component classes */
+.editorial-page .season-pill {
+  color: var(--canvas-fg-muted);
+  box-shadow: none;
+}
+.editorial-page .season-pill:hover {
+  background: var(--canvas-glass);
+  color: var(--canvas-fg);
+}
+.editorial-page .season-pill:checked {
+  background: var(--canvas-pill-bg);
+  color: var(--canvas-pill-fg);
+}
+.editorial-page .episode-list flowboxchild {
+  padding: 0;
+  background: transparent;
+  outline: none;
+}
+.editorial-page .episode-list .episode-row {
+  padding: 6px 0;
+  border-radius: 12px;
+  background: transparent;
+  border-bottom: 1px solid var(--canvas-rule);
+  transition: background 140ms ease;
+}
+.editorial-page .episode-list .episode-row:hover {
+  background: var(--canvas-glass);
+}
+.editorial-page .episode-row-button {
+  color: var(--canvas-fg);
+}
+.editorial-page .episode-row-watched {
+  color: var(--canvas-fg-muted);
+}
+.editorial-page .episode-row-watched:hover {
+  background: var(--canvas-glass-hover);
+  color: var(--canvas-fg);
+}
+.editorial-page .episode-row-kicker {
+  font-size: 0.74em;
+  letter-spacing: 0.08em;
+  color: var(--canvas-fg-subtle);
+}
+.editorial-page .episode-row-title {
+  color: var(--canvas-fg);
+}
+.editorial-page .episode-row-meta {
+  font-size: 0.86em;
+  color: var(--canvas-fg-muted);
+}
+.editorial-page .series-episode-overview {
+  font-size: 0.90em;
+  color: var(--canvas-fg-muted);
+}
+.editorial-page .media-card-frame {
+  border-radius: 12px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
+}
+.editorial-page .media-card-image,
+.editorial-page .media-card-image-button {
+  border-radius: 12px;
+}
+.editorial-page .media-card-hover-shade {
+  background-color: rgba(0, 0, 0, 0.44);
+}
+.editorial-page .media-card-play {
+  background: #ffffff;
+  color: #121418;
+}
+.editorial-page .media-card-title {
+  font-weight: 600;
+  font-size: 0.94em;
+  color: var(--canvas-fg);
+}
+.editorial-page .media-card-subtitle {
+  font-size: 0.82em;
+  color: var(--canvas-fg-muted);
+}
+.editorial-page .current-episode-card .media-card-frame {
+  outline: 2px solid var(--canvas-rule-strong);
+  outline-offset: 2px;
+}
+.editorial-page .current-episode-card .media-card-title {
+  color: var(--canvas-fg);
+  font-weight: 800;
+}
+.editorial-page .trickplay-tile {
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
+}
+
+/* Home shelves & editorial utility classes */
+.shelf-heading {
+  font-size: 1.32em;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--canvas-fg);
+}
+.shelf-nav-btn {
+  background: var(--canvas-glass);
+  color: var(--canvas-fg);
+  border-radius: 999px;
+}
+.shelf-nav-btn:hover {
+  background: var(--canvas-glass-hover);
+}
+.editorial-dim-text {
+  color: var(--canvas-fg-muted);
+}
+.library-count-badge {
+  font-size: 0.95em;
+  font-weight: 500;
+  color: color-mix(in srgb, var(--window-fg-color) 52%, transparent);
+}
 ";
 
 /// Register the application's shared CSS provider once for the default display.
@@ -241,6 +635,57 @@ pub fn ensure_registered() {
             &provider,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
+    });
+}
+
+/// Tint the bottom navigation bar and sync top-bar foreground polarity to
+/// match the currently visible editorial page's adaptive canvas color.
+pub fn set_chrome_palette(toolbar: &adw::ToolbarView, palette: Option<CanvasPalette>) {
+    let Some(display) = gtk::gdk::Display::default() else {
+        return;
+    };
+    thread_local! {
+        static CHROME_PROVIDER: OnceLock<gtk::CssProvider> = const { OnceLock::new() };
+    }
+    CHROME_PROVIDER.with(|cell| {
+        let provider = cell.get_or_init(|| {
+            let p = gtk::CssProvider::new();
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &p,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+            );
+            p
+        });
+        match palette {
+            Some(p) => {
+                let bg = p.css_rgb();
+                let (fg, fg_muted, rule) = if p.is_light {
+                    ("#131518", "rgba(19, 21, 24, 0.68)", "rgba(19, 21, 24, 0.14)")
+                } else {
+                    (
+                        "#ffffff",
+                        "rgba(255, 255, 255, 0.72)",
+                        "rgba(255, 255, 255, 0.14)",
+                    )
+                };
+                provider.load_from_string(&format!(
+                    ".app-chrome-bars {{ --chrome-bg: {bg}; --chrome-fg: {fg}; --chrome-fg-muted: {fg_muted}; --chrome-rule: {rule}; }}"
+                ));
+                if p.is_light {
+                    toolbar.remove_css_class("chrome-dark");
+                    toolbar.add_css_class("chrome-light");
+                } else {
+                    toolbar.remove_css_class("chrome-light");
+                    toolbar.add_css_class("chrome-dark");
+                }
+            }
+            None => {
+                provider.load_from_string("");
+                toolbar.remove_css_class("chrome-light");
+                toolbar.remove_css_class("chrome-dark");
+            }
+        }
     });
 }
 

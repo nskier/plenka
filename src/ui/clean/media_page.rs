@@ -8,8 +8,8 @@ use std::sync::{
 use adw::{glib, gtk, prelude::*};
 use gtk::subclass::prelude::*;
 
-use super::async_image::AsyncImage;
 use crate::api::{models::BaseItemDto, Api};
+use crate::ui::async_image::AsyncImage;
 
 pub enum PageLayout {
     Text,

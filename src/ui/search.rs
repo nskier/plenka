@@ -21,7 +21,7 @@ pub struct SearchView {
 }
 
 impl SearchView {
-    pub fn new(api: Api) -> Self {
+    pub fn new(api: Api, editorial: bool) -> Self {
         let entry = gtk::SearchEntry::new();
         entry.set_placeholder_text(Some("Search Jellyfin"));
         entry.set_hexpand(true);
@@ -58,7 +58,7 @@ impl SearchView {
         let spinner = gtk::Spinner::new();
         spinner.set_halign(gtk::Align::Start);
 
-        let grid = LazyCardGrid::new(api.clone());
+        let grid = LazyCardGrid::new(api.clone(), editorial);
 
         let results = gtk::Box::new(gtk::Orientation::Vertical, 12);
         results.append(&heading);
@@ -72,21 +72,33 @@ impl SearchView {
         content.set_vexpand(true);
 
         let body = gtk::Box::new(gtk::Orientation::Vertical, 18);
-        body.set_margin_top(16);
-        body.set_margin_bottom(16);
-        body.set_margin_start(16);
-        body.set_margin_end(16);
+        if editorial {
+            body.set_margin_top(72);
+            body.set_margin_bottom(24);
+            body.set_margin_start(44);
+            body.set_margin_end(44);
+            body.set_hexpand(true);
+        } else {
+            body.set_margin_top(16);
+            body.set_margin_bottom(16);
+            body.set_margin_start(16);
+            body.set_margin_end(16);
+        }
         body.set_vexpand(true);
         body.append(&entry_clamp);
         body.append(&content);
 
-        let clamp = adw::Clamp::new();
-        clamp.set_maximum_size(1500);
-        clamp.set_tightening_threshold(1100);
-        clamp.set_child(Some(&body));
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
         widget.set_vexpand(true);
-        widget.append(&clamp);
+        if editorial {
+            widget.append(&body);
+        } else {
+            let clamp = adw::Clamp::new();
+            clamp.set_maximum_size(1500);
+            clamp.set_tightening_threshold(1100);
+            clamp.set_child(Some(&body));
+            widget.append(&clamp);
+        }
 
         let search_slot = Rc::new(TaskSlot::new());
 

@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 #[cfg(test)]
 use adw::glib;
 use adw::gtk;
@@ -11,6 +13,22 @@ use crate::ui::style;
 use crate::ui::{Navigate, Play};
 
 pub const CARD_WIDTH: i32 = 180;
+
+thread_local! {
+    static EDITORIAL_CARDS: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn set_editorial_mode(enabled: bool) {
+    EDITORIAL_CARDS.with(|cell| cell.set(enabled));
+}
+
+fn card_text_xalign() -> f32 {
+    if EDITORIAL_CARDS.with(Cell::get) {
+        0.0
+    } else {
+        0.5
+    }
+}
 
 pub struct MediaCard {
     pub widget: gtk::Box,
@@ -228,8 +246,9 @@ pub fn build_card(options: CardOptions<'_>) -> MediaCard {
     boxed.set_hexpand(false);
     boxed.append(&frame);
 
+    let text_xalign = card_text_xalign();
     let title = gtk::Label::new(Some(options.title));
-    title.set_xalign(0.5);
+    title.set_xalign(text_xalign);
     title.set_wrap(false);
     title.set_width_chars(1);
     title.set_max_width_chars(1);
@@ -260,7 +279,7 @@ pub fn build_card(options: CardOptions<'_>) -> MediaCard {
 
     if !options.subtitle.is_empty() {
         let subtitle = gtk::Label::new(Some(options.subtitle));
-        subtitle.set_xalign(0.5);
+        subtitle.set_xalign(text_xalign);
         subtitle.set_wrap(false);
         subtitle.set_width_chars(1);
         subtitle.set_max_width_chars(1);

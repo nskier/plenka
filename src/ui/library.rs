@@ -22,7 +22,7 @@ pub(crate) struct LazyCardGrid {
 }
 
 impl LazyCardGrid {
-    pub fn new(api: Api) -> Self {
+    pub fn new(api: Api, editorial: bool) -> Self {
         let flow = gtk::FlowBox::new();
         // GTK treats zero as its default rather than as an unlimited value.
         flow.set_max_children_per_line(1000);
@@ -32,7 +32,11 @@ impl LazyCardGrid {
         flow.set_column_spacing(16);
         flow.set_selection_mode(gtk::SelectionMode::None);
         flow.set_hexpand(true);
-        flow.set_halign(gtk::Align::Center);
+        flow.set_halign(if editorial {
+            gtk::Align::Fill
+        } else {
+            gtk::Align::Center
+        });
         flow.set_valign(gtk::Align::Start);
 
         let scroller = gtk::ScrolledWindow::new();
@@ -183,42 +187,62 @@ pub struct LibraryView {
 }
 
 impl LibraryView {
-    pub fn new(api: Api) -> Self {
+    pub fn new(api: Api, editorial: bool) -> Self {
         let title = gtk::Label::new(None);
         title.set_xalign(0.0);
-        title.set_hexpand(true);
         title.add_css_class("title-1");
         title.add_css_class("heading");
         let count = gtk::Label::new(None);
-        count.set_xalign(1.0);
-        count.set_valign(gtk::Align::Center);
-        count.add_css_class("dim-label");
-        let heading = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        let heading = if editorial {
+            count.set_xalign(0.0);
+            count.set_valign(gtk::Align::Baseline);
+            count.add_css_class("library-count-badge");
+            count.add_css_class("numeric");
+            gtk::Box::new(gtk::Orientation::Horizontal, 10)
+        } else {
+            title.set_hexpand(true);
+            count.set_xalign(1.0);
+            count.set_valign(gtk::Align::Center);
+            count.add_css_class("dim-label");
+            gtk::Box::new(gtk::Orientation::Horizontal, 12)
+        };
         heading.append(&title);
         heading.append(&count);
 
         let spinner = gtk::Spinner::new();
         spinner.set_halign(gtk::Align::Start);
 
-        let grid = LazyCardGrid::new(api.clone());
+        let grid = LazyCardGrid::new(api.clone(), editorial);
 
-        let page = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        page.set_margin_top(16);
-        page.set_margin_bottom(16);
-        page.set_margin_start(16);
-        page.set_margin_end(16);
+        let page = gtk::Box::new(gtk::Orientation::Vertical, if editorial { 16 } else { 12 });
+        if editorial {
+            page.set_margin_top(72);
+            page.set_margin_bottom(24);
+            page.set_margin_start(44);
+            page.set_margin_end(44);
+            page.set_hexpand(true);
+        } else {
+            page.set_margin_top(16);
+            page.set_margin_bottom(16);
+            page.set_margin_start(16);
+            page.set_margin_end(16);
+        }
         page.set_vexpand(true);
         page.append(&heading);
         page.append(&spinner);
         page.append(&grid.scroller);
 
-        let clamp = adw::Clamp::new();
-        clamp.set_maximum_size(1500);
-        clamp.set_tightening_threshold(1100);
-        clamp.set_child(Some(&page));
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
         widget.set_vexpand(true);
-        widget.append(&clamp);
+        if editorial {
+            widget.append(&page);
+        } else {
+            let clamp = adw::Clamp::new();
+            clamp.set_maximum_size(1500);
+            clamp.set_tightening_threshold(1100);
+            clamp.set_child(Some(&page));
+            widget.append(&clamp);
+        }
 
         LibraryView {
             widget,

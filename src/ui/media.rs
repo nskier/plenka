@@ -55,8 +55,8 @@ impl WatchedIndicator {
         let indicator = Self::add_to(frame, watched);
         indicator.widget.add_css_class("season-watched-indicator");
         indicator.widget.set_size_request(10, 10);
-        indicator.widget.set_margin_top(4);
-        indicator.widget.set_margin_end(5);
+        indicator.widget.set_margin_top(6);
+        indicator.widget.set_margin_end(6);
         indicator
     }
 

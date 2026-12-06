@@ -55,6 +55,8 @@ pub struct StoredConfig {
     pub use_episode_images: bool,
     #[serde(default)]
     pub play_whole_series: bool,
+    #[serde(default, alias = "editorial_ui")]
+    pub immersive_ui: bool,
 }
 
 pub const DEFAULT_CACHE_SIZE_MB: u32 = 256;
@@ -85,6 +87,7 @@ impl Default for StoredConfig {
             theme: "system".to_string(),
             use_episode_images: false,
             play_whole_series: false,
+            immersive_ui: false,
         }
     }
 }
@@ -960,6 +963,15 @@ mod cache_contract_tests {
         assert_eq!(decoded.home_section_order, config.home_section_order);
         assert_eq!(decoded.hidden_home_sections, config.hidden_home_sections);
         assert!(decoded.play_whole_series);
+        assert!(!decoded.immersive_ui);
+
+        let immersive = StoredConfig {
+            immersive_ui: true,
+            ..StoredConfig::default()
+        };
+        let encoded_immersive = serde_json::to_string(&immersive).unwrap();
+        let decoded_immersive: StoredConfig = serde_json::from_str(&encoded_immersive).unwrap();
+        assert!(decoded_immersive.immersive_ui);
     }
 
     #[test]

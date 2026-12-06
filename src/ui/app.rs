@@ -84,6 +84,7 @@ impl Drop for SuppressTabNotify {
 }
 
 struct NavigationShell {
+    toolbar: adw::ToolbarView,
     root_stack: adw::ViewStack,
     nav: adw::NavigationView,
     root_page: adw::NavigationPage,
@@ -103,6 +104,9 @@ struct App {
     config: StoredConfig,
     toast: adw::ToastOverlay,
     stack: gtk::Stack,
+    toolbar: adw::ToolbarView,
+    header: adw::HeaderBar,
+    switcher_bar: adw::ViewSwitcherBar,
     nav: adw::NavigationView,
     root_page: adw::NavigationPage,
     root_stack: adw::ViewStack,
@@ -127,7 +131,9 @@ pub fn register_views(app: &adw::Application) {
 }
 
 fn build_views(app: &adw::Application) -> AppRef {
+    crate::ui::style::ensure_registered();
     let config = StoredConfig::load();
+    crate::ui::card::set_editorial_mode(config.immersive_ui);
     crate::ui::cache::schedule_cache_eviction(config.cache_size_mb);
     apply_theme(&config.theme);
 
@@ -146,13 +152,13 @@ fn build_views(app: &adw::Application) -> AppRef {
 
     let (login_page, selected) = init_login_page(&api, &config);
     let home_view = init_home_view(&api, &config);
-    let search_view = SearchView::new(api.clone());
+    let search_view = SearchView::new(api.clone(), config.immersive_ui);
     let search_page = adw::NavigationPage::builder()
         .title("Search")
         .child(&search_view.widget)
         .build();
 
-    let shell = build_navigation_shell(&home_view);
+    let shell = build_navigation_shell(&home_view, config.immersive_ui);
     let stack = gtk::Stack::new();
     stack.add_named(&login_page.widget, Some("login"));
     stack.add_named(&shell.main_widget, Some("main"));
@@ -230,7 +236,7 @@ fn init_login_page(api: &Api, config: &StoredConfig) -> (LoginPage, Option<Saved
 }
 
 fn init_home_view(api: &Api, config: &StoredConfig) -> HomeView {
-    let home_view = HomeView::new(api.clone());
+    let home_view = HomeView::new(api.clone(), config.immersive_ui);
     home_view.set_section_preferences(
         config.home_section_order.clone(),
         config.hidden_home_sections.clone(),
@@ -239,7 +245,26 @@ fn init_home_view(api: &Api, config: &StoredConfig) -> HomeView {
     home_view
 }
 
-fn build_navigation_shell(home_view: &HomeView) -> NavigationShell {
+fn apply_shell_chrome(
+    toolbar: &adw::ToolbarView,
+    header: &adw::HeaderBar,
+    switcher_bar: &adw::ViewSwitcherBar,
+    editorial: bool,
+) {
+    toolbar.set_extend_content_to_top_edge(editorial);
+    if editorial {
+        toolbar.add_css_class("app-chrome-bars");
+        header.add_css_class("app-floating-header");
+        switcher_bar.add_css_class("app-bottom-bar");
+    } else {
+        toolbar.remove_css_class("app-chrome-bars");
+        header.remove_css_class("app-floating-header");
+        switcher_bar.remove_css_class("app-bottom-bar");
+        crate::ui::style::set_chrome_palette(toolbar, None);
+    }
+}
+
+fn build_navigation_shell(home_view: &HomeView, editorial: bool) -> NavigationShell {
     let root_stack = adw::ViewStack::new();
     root_stack.add_titled_with_icon(&home_view.widget, Some("home"), "Home", "go-home-symbolic");
     root_stack.set_visible_child_name("home");
@@ -274,6 +299,9 @@ fn build_navigation_shell(home_view: &HomeView) -> NavigationShell {
         build_header_bar(&switcher);
 
     let toolbar = adw::ToolbarView::new();
+    toolbar.set_top_bar_style(adw::ToolbarStyle::Flat);
+    toolbar.set_bottom_bar_style(adw::ToolbarStyle::Flat);
+    apply_shell_chrome(&toolbar, &header, &switcher_bar, editorial);
     toolbar.add_top_bar(&header);
     toolbar.set_content(Some(&nav));
     toolbar.add_bottom_bar(&switcher_bar);
@@ -282,7 +310,7 @@ fn build_navigation_shell(home_view: &HomeView) -> NavigationShell {
     responsive_main.set_size_request(280, 1);
     responsive_main.set_child(Some(&toolbar));
     let narrow_main =
-        adw::Breakpoint::new(adw::BreakpointCondition::parse("max-width: 700px").unwrap());
+        adw::Breakpoint::new(adw::BreakpointCondition::parse("max-width: 760px").unwrap());
     narrow_main.add_setter(
         &switcher,
         "policy",
@@ -292,6 +320,7 @@ fn build_navigation_shell(home_view: &HomeView) -> NavigationShell {
     responsive_main.add_breakpoint(narrow_main);
 
     NavigationShell {
+        toolbar,
         root_stack,
         nav,
         root_page,
@@ -383,7 +412,7 @@ fn create_app(
     let mut nav_targets = HashMap::new();
     nav_targets.insert("home".to_string(), "Home".to_string());
 
-    let _ = (&shell.switcher, &shell.switcher_bar, &shell.header);
+    let _ = &shell.switcher;
 
     Rc::new(RefCell::new(App {
         api,
@@ -391,6 +420,9 @@ fn create_app(
         config,
         toast,
         stack,
+        toolbar: shell.toolbar.clone(),
+        header: shell.header.clone(),
+        switcher_bar: shell.switcher_bar.clone(),
         nav: shell.nav.clone(),
         root_page: shell.root_page.clone(),
         root_stack: shell.root_stack.clone(),
@@ -499,7 +531,43 @@ fn wire_header_controls(app: &AppRef, shell: &NavigationShell) {
         });
     });
 
-    shell.nav.connect_visible_page_notify(move |_| update());
+    let weak_visible = Rc::downgrade(app);
+    shell.nav.connect_visible_page_notify(move |_| {
+        update();
+        schedule_chrome_palette_sync(&weak_visible);
+    });
+
+    {
+        let weak = Rc::downgrade(app);
+        shell
+            .root_stack
+            .connect_visible_child_name_notify(move |_| {
+                schedule_chrome_palette_sync(&weak);
+            });
+    }
+
+    {
+        let weak = Rc::downgrade(app);
+        attach_home_palette_listener(&app.borrow().home_view, &weak);
+    }
+}
+
+fn attach_home_palette_listener(home_view: &HomeView, weak: &AppWeak) {
+    if let Some(page) = home_view.palette_page() {
+        let weak = weak.clone();
+        page.connect_palette_changed(move |_| {
+            schedule_chrome_palette_sync(&weak);
+        });
+    }
+}
+
+fn schedule_chrome_palette_sync(weak: &AppWeak) {
+    let weak = weak.clone();
+    glib::idle_add_local_once(move || {
+        if let Some(rc) = weak.upgrade() {
+            rc.borrow().sync_chrome_palette();
+        }
+    });
 }
 
 fn spawn_event_loop(
@@ -580,6 +648,67 @@ impl App {
 
     fn remove_nav_entry(&mut self, page: &adw::NavigationPage) {
         self.nav_entries.retain(|entry| entry.page() != page);
+        self.sync_chrome_palette();
+    }
+
+    fn sync_chrome_palette(&self) {
+        if !self.config.immersive_ui {
+            crate::ui::style::set_chrome_palette(&self.toolbar, None);
+            return;
+        }
+        let palette = self.nav.visible_page().and_then(|visible| {
+            if visible == self.root_page {
+                if self.root_stack.visible_child_name().as_deref() == Some("home") {
+                    self.home_view
+                        .palette_page()
+                        .and_then(|p| p.current_palette())
+                } else {
+                    None
+                }
+            } else {
+                self.nav_entries
+                    .iter()
+                    .find(|entry| entry.page() == &visible)
+                    .and_then(|entry| match entry {
+                        NavEntry::Detail { view, .. } => {
+                            view.palette_page().and_then(|p| p.current_palette())
+                        }
+                        NavEntry::Series { view, .. } => {
+                            view.palette_page().and_then(|p| p.current_palette())
+                        }
+                        NavEntry::Season { view, .. } => {
+                            view.palette_page().and_then(|p| p.current_palette())
+                        }
+                        NavEntry::Folder { .. } => None,
+                    })
+            }
+        });
+        crate::ui::style::set_chrome_palette(&self.toolbar, palette);
+    }
+
+    fn watch_page_palette(
+        &self,
+        nav_page: &adw::NavigationPage,
+        media_page: Option<&crate::ui::editorial::media_page::MediaPage>,
+    ) {
+        let Some(media_page) = media_page else {
+            return;
+        };
+        let toolbar_weak = self.toolbar.downgrade();
+        let nav_weak = self.nav.downgrade();
+        let page_weak = nav_page.downgrade();
+        media_page.connect_palette_changed(move |pal| {
+            let (Some(toolbar), Some(nav), Some(page)) = (
+                toolbar_weak.upgrade(),
+                nav_weak.upgrade(),
+                page_weak.upgrade(),
+            ) else {
+                return;
+            };
+            if nav.visible_page().as_ref() == Some(&page) {
+                crate::ui::style::set_chrome_palette(&toolbar, pal);
+            }
+        });
     }
 
     fn show_login(&mut self, msg: &str) {
@@ -764,7 +893,7 @@ impl App {
                 .add_titled_with_icon(&widget, Some(id), name, icon);
             return;
         }
-        let view = LibraryView::new(self.api.clone());
+        let view = LibraryView::new(self.api.clone(), self.config.immersive_ui);
         view.set_open_item(self.navigate());
         view.set_play_item(self.play());
         let widget = view.widget.clone();
@@ -874,6 +1003,112 @@ impl App {
         }
     }
 
+    fn set_immersive_ui(&mut self, enabled: bool, self_weak: &AppWeak) {
+        if self.config.immersive_ui == enabled {
+            return;
+        }
+        self.config.immersive_ui = enabled;
+        if let Err(error) = self.config.save() {
+            self.toast.add_toast(adw::Toast::new(&format!(
+                "Preferences save failed: {error}"
+            )));
+        }
+        crate::ui::card::set_editorial_mode(enabled);
+        apply_shell_chrome(&self.toolbar, &self.header, &self.switcher_bar, enabled);
+
+        let active_tab = self
+            .root_stack
+            .visible_child_name()
+            .map(|name| name.to_string())
+            .unwrap_or_else(|| "home".to_string());
+        let was_search = self.nav.visible_page().as_ref() == Some(&self.search_page);
+        let open_pages: Vec<(&'static str, String, String)> = self
+            .nav_entries
+            .iter()
+            .map(|entry| match entry {
+                NavEntry::Detail {
+                    item_id, item_name, ..
+                } => ("Movie", item_id.clone(), item_name.clone()),
+                NavEntry::Series {
+                    item_id, item_name, ..
+                } => ("Series", item_id.clone(), item_name.clone()),
+                NavEntry::Season {
+                    item_id, item_name, ..
+                } => ("Season", item_id.clone(), item_name.clone()),
+                NavEntry::Folder {
+                    item_id, item_name, ..
+                } => ("Folder", item_id.clone(), item_name.clone()),
+            })
+            .collect();
+
+        {
+            let _guard = SuppressTabNotify::enter(&self.suppress_tab_notify);
+            for view in self.library_views.values() {
+                let widget: gtk::Widget = view.widget.clone().upcast();
+                self.root_stack.remove(&widget);
+            }
+            self.library_views.clear();
+
+            let old_home: gtk::Widget = self.home_view.widget.clone().upcast();
+            self.root_stack.remove(&old_home);
+
+            let new_home = init_home_view(&self.api, &self.config);
+            new_home.set_open_item(self.navigate());
+            new_home.set_play_item(self.play());
+            attach_home_palette_listener(&new_home, self_weak);
+            self.root_stack.add_titled_with_icon(
+                &new_home.widget,
+                Some("home"),
+                "Home",
+                "go-home-symbolic",
+            );
+            self.home_view = new_home;
+        }
+
+        let new_search = SearchView::new(self.api.clone(), enabled);
+        new_search.set_open_item(self.navigate());
+        new_search.set_play_item(self.play());
+        self.search_page.set_child(Some(&new_search.widget));
+        self.search_view = new_search;
+
+        self.apply_library_preferences();
+
+        {
+            let _guard = SuppressTabNotify::enter(&self.suppress_tab_notify);
+            if active_tab != "home" && self.root_stack.child_by_name(&active_tab).is_some() {
+                let title = self
+                    .nav_targets
+                    .get(&active_tab)
+                    .cloned()
+                    .unwrap_or_else(|| "Library".to_string());
+                self.root_stack.set_visible_child_name(&active_tab);
+                self.root_page.set_title(&title);
+                if self.api.is_authenticated() {
+                    if let Some(view) = self.library_views.get(&active_tab) {
+                        view.load(&active_tab, &title);
+                    }
+                }
+            } else {
+                self.root_stack.set_visible_child_name("home");
+                self.root_page.set_title("Home");
+            }
+        }
+
+        if self.api.is_authenticated() {
+            self.home_view.refresh();
+        }
+
+        self.nav_to_root();
+        if was_search {
+            self.nav.push(&self.search_page);
+        } else {
+            for (kind, id, name) in open_pages {
+                self.open_item(&id, &name, kind);
+            }
+        }
+        schedule_chrome_palette_sync(self_weak);
+    }
+
     fn select_library(&mut self, id: &str, name: &str) {
         self.ensure_library_page(id, name, "inode-directory-symbolic");
         if let Some(view) = self.library_views.get(id) {
@@ -916,15 +1151,17 @@ impl App {
             }
         }
 
+        let editorial = self.config.immersive_ui;
         match item_type {
             "Series" => {
-                let view = SeriesView::new(self.api.clone());
+                let view = SeriesView::new(self.api.clone(), editorial);
                 view.set_open_item(self.navigate());
                 view.set_play_item(self.play());
                 let page = adw::NavigationPage::builder()
                     .title(name)
                     .child(&view.widget)
                     .build();
+                self.watch_page_palette(&page, view.palette_page());
                 self.nav.push(&page);
                 if play {
                     view.load_and_play(id, name);
@@ -937,14 +1174,16 @@ impl App {
                     item_id: id.to_string(),
                     item_name: name.to_string(),
                 });
+                self.sync_chrome_palette();
             }
             "Season" => {
-                let view = SeasonView::new(self.api.clone());
+                let view = SeasonView::new(self.api.clone(), editorial);
                 view.set_open_item(self.navigate());
                 let page = adw::NavigationPage::builder()
                     .title(name)
                     .child(&view.widget)
                     .build();
+                self.watch_page_palette(&page, view.palette_page());
                 self.nav.push(&page);
                 view.load(id, name);
                 self.nav_entries.push(NavEntry::Season {
@@ -953,12 +1192,13 @@ impl App {
                     item_id: id.to_string(),
                     item_name: name.to_string(),
                 });
+                self.sync_chrome_palette();
             }
             "CollectionFolder" => {
                 self.select_library(id, name);
             }
             "Folder" | "BoxSet" => {
-                let view = LibraryView::new(self.api.clone());
+                let view = LibraryView::new(self.api.clone(), editorial);
                 view.set_open_item(self.navigate());
                 view.set_play_item(self.play());
                 let page = adw::NavigationPage::builder()
@@ -975,7 +1215,7 @@ impl App {
                 });
             }
             _ => {
-                let view = DetailView::new(self.api.clone(), self.playback.clone());
+                let view = DetailView::new(self.api.clone(), self.playback.clone(), editorial);
                 view.set_open_item(self.navigate());
                 view.set_play_item(self.play());
                 view.set_play_whole_series(self.config.play_whole_series);
@@ -989,6 +1229,7 @@ impl App {
                     .title(name)
                     .child(&view.widget)
                     .build();
+                self.watch_page_palette(&page, view.palette_page());
                 self.nav.push(&page);
                 if play {
                     view.load_and_play(id, name);
@@ -1001,6 +1242,7 @@ impl App {
                     item_id: id.to_string(),
                     item_name: name.to_string(),
                 });
+                self.sync_chrome_palette();
             }
         }
     }
@@ -1315,6 +1557,14 @@ fn build_preferences_dialog(
             }
         })
     };
+    let immersive_ui_changed: Rc<dyn Fn(bool)> = {
+        let weak = weak.clone();
+        Rc::new(move |enabled| {
+            if let Some(rc) = weak.upgrade() {
+                rc.borrow_mut().set_immersive_ui(enabled, &weak);
+            }
+        })
+    };
     let episode_images_changed: Rc<dyn Fn(bool)> = {
         let weak = weak.clone();
         Rc::new(move |enabled| {
@@ -1334,11 +1584,13 @@ fn build_preferences_dialog(
     dialog.add(&preferences::general_page_with(
         config.cache_size_mb,
         &config.theme,
+        config.immersive_ui,
         config.use_episode_images,
         config.play_whole_series,
         preferences::GeneralPreferencesCallbacks {
             cache_changed,
             theme_changed,
+            immersive_ui_changed,
             episode_images_changed,
             playlist_scope_changed,
         },
@@ -1468,5 +1720,123 @@ fn wire_app(app: &AppRef) {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod ui_mode_tests {
+    use super::*;
+
+    fn settle() {
+        let context = glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < deadline {
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn toggling_immersive_ui_switches_chrome_and_active_views_live() {
+        if std::env::var_os("JELLYFIN_UI_MODE_CHILD").is_none() {
+            let root =
+                std::env::temp_dir().join(format!("jellyfin-ui-mode-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir(&root).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "ui::app::ui_mode_tests::toggling_immersive_ui_switches_chrome_and_active_views_live",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("JELLYFIN_UI_MODE_CHILD", "1")
+                .env("XDG_CONFIG_HOME", &root)
+                .env("XDG_CACHE_HOME", &root)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(root);
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .application_id("org.example.jellyfin_mpv.ui_mode_test")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        let app_ref = build_views(&app);
+        let weak = Rc::downgrade(&app_ref);
+        settle();
+
+        {
+            let a = app_ref.borrow();
+            assert!(
+                !a.config.immersive_ui,
+                "clean canvas UI must be the default"
+            );
+            assert!(!a.toolbar.is_extend_content_to_top_edge());
+            assert!(!a.toolbar.has_css_class("app-chrome-bars"));
+            assert!(a.home_view.palette_page().is_none());
+        }
+
+        // Open a movie detail page in default Clean Canvas mode, then toggle Editorial UI ON live.
+        app_ref.borrow_mut().open_item("movie-1", "Dune", "Movie");
+        settle();
+        {
+            let a = app_ref.borrow();
+            assert_eq!(a.nav_entries.len(), 1);
+            match &a.nav_entries[0] {
+                NavEntry::Detail { view, .. } => assert!(view.palette_page().is_none()),
+                _ => panic!("expected Detail nav entry"),
+            }
+        }
+
+        app_ref.borrow_mut().set_immersive_ui(true, &weak);
+        settle();
+        {
+            let a = app_ref.borrow();
+            assert!(a.config.immersive_ui);
+            assert!(a.toolbar.is_extend_content_to_top_edge());
+            assert!(a.toolbar.has_css_class("app-chrome-bars"));
+            assert!(a.header.has_css_class("app-floating-header"));
+            assert!(a.home_view.palette_page().is_some());
+            assert_eq!(a.nav_entries.len(), 1);
+            match &a.nav_entries[0] {
+                NavEntry::Detail { view, item_id, .. } => {
+                    assert_eq!(item_id, "movie-1");
+                    assert!(
+                        view.palette_page().is_some(),
+                        "open detail page should rebuild into Editorial UI live"
+                    );
+                }
+                _ => panic!("expected Detail nav entry after switch"),
+            }
+        }
+
+        // Toggle back OFF to Clean Canvas live.
+        app_ref.borrow_mut().set_immersive_ui(false, &weak);
+        settle();
+        {
+            let a = app_ref.borrow();
+            assert!(!a.config.immersive_ui);
+            assert!(!a.toolbar.is_extend_content_to_top_edge());
+            assert!(!a.toolbar.has_css_class("app-chrome-bars"));
+            assert!(!a.header.has_css_class("app-floating-header"));
+            assert!(a.home_view.palette_page().is_none());
+            assert_eq!(a.nav_entries.len(), 1);
+            match &a.nav_entries[0] {
+                NavEntry::Detail { view, .. } => assert!(view.palette_page().is_none()),
+                _ => panic!("expected Detail nav entry after switching back"),
+            }
+        }
     }
 }

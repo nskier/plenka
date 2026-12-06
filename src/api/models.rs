@@ -100,6 +100,8 @@ pub struct BaseItemDto {
     pub is_folder: Option<bool>,
     pub remote_trailers: Option<Vec<MediaUrl>>,
     pub parent_backdrop_item_id: Option<String>,
+    pub parent_logo_item_id: Option<String>,
+    pub parent_logo_image_tag: Option<String>,
     pub local_trailer_count: Option<i64>,
     pub series_count: Option<i64>,
     pub movie_count: Option<i64>,

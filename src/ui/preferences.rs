@@ -20,6 +20,7 @@ pub type PreferencesChanged = Rc<dyn Fn(Vec<String>, Vec<String>)>;
 pub struct GeneralPreferencesCallbacks {
     pub cache_changed: Rc<dyn Fn(u32)>,
     pub theme_changed: Rc<dyn Fn(String)>,
+    pub immersive_ui_changed: Rc<dyn Fn(bool)>,
     pub episode_images_changed: Rc<dyn Fn(bool)>,
     pub playlist_scope_changed: Rc<dyn Fn(bool)>,
 }
@@ -27,6 +28,7 @@ pub struct GeneralPreferencesCallbacks {
 pub fn general_page_with(
     size_mb: u32,
     theme: &str,
+    immersive_ui: bool,
     use_episode_images: bool,
     play_whole_series: bool,
     callbacks: GeneralPreferencesCallbacks,
@@ -66,6 +68,12 @@ pub fn general_page_with(
         _ => 0,
     });
     appearance_group.add(&theme_row);
+    let immersive_row = adw::SwitchRow::builder()
+        .title("Immersive layout")
+        .subtitle("Full-screen backdrops, adaptive colors, and a transparent header bar.")
+        .active(immersive_ui)
+        .build();
+    appearance_group.add(&immersive_row);
     page.add(&appearance_group);
     let theme_changed = callbacks.theme_changed;
     theme_row.connect_selected_notify(move |row| {
@@ -78,6 +86,8 @@ pub fn general_page_with(
             .to_string(),
         );
     });
+    let immersive_ui_changed = callbacks.immersive_ui_changed;
+    immersive_row.connect_active_notify(move |row| immersive_ui_changed(row.is_active()));
 
     let image_group = adw::PreferencesGroup::new();
     let image_row = adw::SwitchRow::builder()
