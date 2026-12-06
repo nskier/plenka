@@ -13,27 +13,30 @@ Agent reference for Jellyfin seek-preview images shown by mpv/uosc.
 ## Entry Points
 
 - `src/api/models.rs`: `BaseItemDto::trickplay` and `TrickplayInfo` DTOs.
-- `src/api/mod.rs`: `FIELD_DETAIL` requests `Trickplay`; `Api::get_bytes` fetches authenticated tiles.
-- `src/ui/detail.rs`: fetches missing manifests and selects the width nearest 320 px for the negotiated media source.
-- `src/playback/mod.rs`: planning, fetching, caching, decoding, memory buffers, and lifecycle.
+- `src/api/mod.rs`: `FIELD_DETAIL` requests `Trickplay`; `Api::get_bytes_with(&session, generation, path)` fetches authenticated tiles against the pinned `Session`.
+- `src/playback/negotiate.rs`: `select_trickplay()` selects the width nearest 320 px for the negotiated `MediaSourceId` (fetching missing `Trickplay` manifests inside `prepare_item_playback()`).
+- `src/playback/trickplay.rs`: geometry validation, window planning, tile LRU cache, JPEG->BGRA decode (`spawn_blocking`), and Linux `memfd` double-buffer state machine (`TrickplayBuffers`, with a non-Linux stub returning `None`).
+- `src/playback/process.rs`: `PlaybackResources` RAII lifecycle, `0o700` `/tmp` runtime fallback dir, and `Command::pre_exec` clearing `FD_CLOEXEC` only for the `mpv` child.
+- `src/playback/report.rs`: `TrickplayController` inside `report_loop()`, driving initial/cursor fetches, `jellyfin-trickplay-clear` on episode transitions, and `publish_or_queue` / `acknowledge`.
 - `src/playback/ipc.rs`: typed outbound commands and inbound trickplay events.
 - `src/playback/thumbfast.lua`: per-process uosc/thumbfast adapter.
 
 ## Data Flow
 
-1. Detail loading requests the Jellyfin `Trickplay` field.
+1. Detail loading and `prepare_item_playback()` request the Jellyfin `Trickplay` field.
 2. Playback selects the manifest belonging to the negotiated `MediaSourceId`.
-3. `play()` writes the small bundled Lua adapter under `$XDG_RUNTIME_DIR` and loads it only for that mpv process.
-4. Two anonymous Linux `memfd` buffers are created before mpv starts, so mpv inherits their descriptors.
+3. `prepare_runtime_artifacts()` writes the small bundled Lua adapter under `$XDG_RUNTIME_DIR` (or a `0o700` `/tmp` fallback) and loads it only for that mpv process.
+4. Two anonymous Linux `memfd` buffers are created with `MFD_CLOEXEC` before mpv starts; `Command::pre_exec` clears `FD_CLOEXEC` only for the mpv child so unrelated subprocesses never inherit them.
 5. The initial window is planned around the resume/start position.
-6. Required JPEG mosaics are fetched, decoded to BGRA in `spawn_blocking`, and published through the persistent IPC command channel.
-7. Lua receives uosc `thumb` requests, renders the indexed frame with `overlay-add`, and requests recentering when the cursor changes microbatch.
+6. Required JPEG mosaics are fetched with `Api::get_bytes_with`, decoded to BGRA in `spawn_blocking`, written to the inactive `memfd` in `spawn_blocking`, and published through `publish_or_queue` over the persistent IPC command channel.
+7. Lua receives uosc `thumb` requests, renders the indexed frame with `overlay-add`, clears the overlay without wedging `count = 0` when out of window, and requests recentering when the cursor changes microbatch.
 8. Rust reuses overlapping decoded frames and fetches only server tiles needed by the exposed edge.
-9. Lua acknowledges the new descriptor; Rust truncates the old `memfd`.
+9. Lua acknowledges the new descriptor (`jellyfin-trickplay-ready`); Rust truncates the old `memfd` in `spawn_blocking` and publishes any queued latest window.
+10. Episode transitions emit `jellyfin-trickplay-clear` so stale overlays are cleared when switching episodes.
 
 ## Windowing
 
-Authoritative constants are near the top of `src/playback/mod.rs`:
+Authoritative constants are near the top of `src/playback/trickplay.rs`:
 
 - `TRICKPLAY_WINDOW_BYTES`: 50 MiB decoded window target.
 - `TRICKPLAY_MICROBATCHES`: 10; each microbatch targets about 5 MiB.
@@ -59,9 +62,9 @@ Jellyfin transfers complete mosaic JPEGs. A one-microbatch shift can therefore r
 
 - Decoded images are held in anonymous `memfd` memory, not normal files.
 - The Lua adapter itself is a small temporary file; it is not image data.
-- Double buffering is required for safe, flicker-free publication. The old buffer is truncated after Lua sends `jellyfin-trickplay-ready`.
+- Double buffering is required for safe, flicker-free publication. `TrickplayBuffers::publish_or_queue` queues the latest window while waiting for `jellyfin-trickplay-ready`, and the old buffer is truncated in `spawn_blocking` only after Lua acknowledges the active descriptor.
 - `TRICKPLAY_WINDOW_BYTES` bounds one decoded Rust window, not total process RSS. During a replacement, old/new decoded data, memfd copies, decoded JPEG mosaics, and the compressed cache can coexist briefly.
-- Normal report-loop completion drops memfds and removes the adapter directory; startup error paths must do the same.
+- `PlaybackResources` RAII drop and `report_loop` completion drop `TrickplayBuffers`, terminate/reap `mpv`, and remove the adapter directory on normal exit, replacement, cancellation, and startup error paths.
 
 ## IPC Protocol
 
@@ -93,8 +96,7 @@ All messages use the persistent playback IPC socket. Reintroducing one-shot IPC 
 
 ## Known Constraints
 
-- The transport is Linux-specific because it uses `memfd_create` and inherited file descriptors.
-- Failure while creating memfds after the adapter directory is created can currently leave that small directory behind; preserve cleanup ordering when changing startup.
+- The transport is Linux-specific because it uses `memfd_create` and inherited file descriptors (non-Linux compiles with a stub `TrickplayBuffers` returning `None`).
 - A cancelled `spawn_blocking` decode may finish in the background, although its stale result is ignored.
 
 ## Verification
@@ -103,7 +105,7 @@ Run:
 
 ```sh
 cargo fmt --check
-cargo check --offline --message-format short
+cargo clippy --offline --all-targets -- -D warnings
 env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy cargo test --offline
 ```
 

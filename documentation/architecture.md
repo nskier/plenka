@@ -13,12 +13,12 @@ Agent reference. This describes current code, not the intended end state.
 ## Ownership
 
 - `ui::app::App` is the controller, held as `Rc<RefCell<App>>` on the main thread.
-- `App` owns the current `Api`, config, selected server, login/main stack, root library pages, and the currently retained detail/series/season page.
-- `Api` is cloneable and thread-safe. It owns `Arc<Mutex<Client>>`; `Client` owns the mutable `Session`, `reqwest::Client`, and session generation.
-- `Session` is the credential boundary. Use a cloned snapshot for work that must remain bound to one server/account.
-- `Api::set_session()` increments the generation. API auth failures and WebSocket events check it before affecting the active UI.
-- Views own widgets and local render state, but navigation/play actions route through `Navigate`/`Play` callbacks to `App`.
-- Playback is currently task-local: `play()` spawns a report loop that owns one mpv child. There is no application-level playback manager.
+- `App` owns the current `Api`, `StoredConfig`, `PlaybackManager`, selected server, login/main stack, root library pages, and a tracked `Vec<NavEntry>` of pushed detail/series/season/folder pages (cleaned via `nav.connect_popped`).
+- `Api` is cloneable and thread-safe. It owns private `Arc<Mutex<Client>>` and `mpsc::UnboundedSender<ApiEvent>` + `watch::Sender<u64>` state; `Client` owns the mutable `Session`, shared `reqwest::Client`, and session generation.
+- `Session` is the credential boundary. Every `Api` endpoint acquires one atomic `(session, generation) = self.snapshot_with_generation()` (or accepts an explicit `&Session` + `generation`) so no request mixes fields across a session switch.
+- `Api::set_session()` increments the generation and notifies the WebSocket task immediately. API 401 responses and WebSocket events check the originating generation before affecting the active UI.
+- Views own widgets and local render state, using `Weak` / `Rc::downgrade` in signal handlers to avoid reference cycles; navigation/play actions route through `Navigate`/`Play` callbacks to `App`.
+- `PlaybackManager` (`src/playback/manager.rs`) is an application-level single-session coordinator owned by `App`. Starting a new playback stops any active player first; Sign Out, account/server switching, `AuthFailed`, and window destroy call `PlaybackManager::stop()`.
 
 ## Login And Logout
 
@@ -41,40 +41,36 @@ saved credentials so a temporary connection failure does not erase the account.
 
 ## Networking And Updates
 
-- Jellyfin requests use the `MediaBrowser` authorization header built by `Session`.
-- Server-supplied playback URLs go through `Api::sanitize_server_url()` before use; foreign origins and credential query keys are rejected/removed.
-- One WebSocket loop reconnects while authenticated. Content-changing messages emit `ApiEvent::ContentChanged`; reconnect also emits a refresh event.
-- Auth-failure events carry their originating generation, checked again when consumed on the GTK thread so queued failures cannot sign out a newly selected account.
-- There is no active polling synchronizer. `Api::content_fingerprint()` is unused legacy code; do not use it for refreshes.
-- `ApiEvent`s return to the main loop in `register_views()`. Local playback changes suppress detail-page refreshes briefly to avoid replacing a just-updated local state.
+- Jellyfin requests use the `MediaBrowser` authorization header built by `Session` via centralized `send_authed` / `send_authed_url` helpers, validating required `user_id`s and percent-encoding path segments.
+- Server-supplied playback and subtitle URLs go through `Api::sanitize_server_url()` / `Api::sanitize_server_url_for()` before use; only `http`/`https` are permitted, fragments and credential query keys are stripped, and foreign origins or `..` path traversals escaping the configured base path are rejected.
+- `src/api/websocket.rs` runs one WebSocket sync loop driven by `tokio::sync::watch` on session generation (15s connect timeout, jittered exponential backoff, immediate reconnect on session switch, `KeepAlive`/`ForceKeepAlive` handling). Content-changing messages emit `ApiEvent::ContentChanged`; reconnecting after a dropped connection emits a refresh.
+- Auth-failure events carry their originating generation across all authenticated endpoints, checked again when consumed on the GTK thread so queued failures cannot sign out a newly selected account.
+- There is no active polling synchronizer; all obsolete polling/fingerprinting helpers have been removed.
+- `ApiEvent`s return to the main loop in `spawn_event_loop()`. Local playback/watched changes suppress detail-page refreshes briefly (`local_content_change_until`) to avoid replacing a just-updated local state.
 
 ## UI And Caches
 
-- Home loads Continue Watching, Next Up, and per-library Latest shelves. Its generation drops stale refresh results.
-- Search uses a 75 ms cancellable typing debounce, lightweight item fields, one API session snapshot, and stale query/account rejection. Cards render lazily in eight-row batches.
-- Library pages fetch up to 200 items, then append cards on scroll in batches of eight rows. Existing cards may remain visible while a refresh runs.
-- Series, detail, and images have disk caches under `$XDG_CACHE_HOME/jellyfin-mpv`; cache keys include server URL and user ID. The configured cache limit evicts oldest files across the cache tree.
-- Image and home/series loads use local generations. Do not assume every view or controller callback has complete cancellation/stale-result protection.
+- `src/ui/task.rs` provides `TaskSlot`, `TaskGroup`, and `TaskGuard`, combining `AbortHandle` cancellation on replacement/drop with local and `Api` session generation checks across browse views (`home`, `library`, `search`, `series`).
+- Home loads Continue Watching, Next Up, and per-library Latest shelves; `library` and `search` share `LazyCardGrid` for lazy eight-row rendering; `async_image` limits concurrent image fetches with a 10-permit semaphore.
+- `src/ui/cache.rs` (`CacheScope`, `read_bytes`/`write_bytes`, `read_json`/`write_json`/`list_json`, `schedule_cache_eviction`) isolates disk caches under `$XDG_CACHE_HOME/jellyfin-mpv/<namespace>/<account_hash>/` and validates `(server_url, user_id)` inside JSON payloads. All filesystem reads, atomic writes, and debounced cache eviction run on `tokio::task::spawn_blocking`.
+- `src/ui/style.rs` (`style::ensure_registered()`) registers all application CSS once via `OnceLock` and uses `var(--accent-bg-color)` for accent-tracking indicators.
 - Series, season, and detail pages currently have no backdrop. The former backdrop renderer, artwork loading, fades, and allocation observers have been removed. Foreground titles, controls, and artwork use ordinary GTK layouts as a baseline for rebuilding. `ui/media.rs` retains the shared fixed-size rounded image frame for episode thumbnails and card artwork.
 - Detail artwork uses separate wide/compact layouts sharing one loaded texture. Movies use their portrait primary-image ratio, defaulting to 2:3, while episode thumbnails use 16:9. Breakpoints select the layout without changing the item's artwork shape.
-- The shared watched indicator is a filled desktop-accent circle, hidden entirely for unwatched items. Image cards use a 16px circle with a dark rim and soft shadow; season buttons use a smaller, flat 10px circle. Season completion uses all available episode states, with the server summary as fallback when the episode list is incomplete; progress alone does not imply completion. Series refreshes and local watched toggles update the displayed indicators.
-- `Folder` and `BoxSet` open browse pages. `CollectionFolder` selects a root library. Other items open detail; episodes can replace the current visible detail page.
+- The shared watched indicator is a filled desktop-accent circle (`var(--accent-bg-color)`), hidden entirely for unwatched items. Image cards use a 14px circle with a dark rim and soft shadow; season buttons use a smaller, flat 10px circle. Season completion uses `media::season_fully_watched` with all available episode states and server summary fallback. Series refreshes and local watched toggles update the displayed indicators.
+- `Folder` and `BoxSet` open browse pages (`LibraryView` with both navigate and play callbacks wired). `CollectionFolder` selects a root library. Other items open detail; episodes can replace the current visible detail page.
 
 ## Playback
 
-- `playback::negotiate()` chooses a source/mode and returns the URL, media source, play method, session ID, and resume position.
-- `playback::play()` starts one item; `playback::play_playlist()` starts an ordered season queue at a selected episode. Both use external `mpv`, a unique IPC socket, and only the allowed integration flags without overriding user configuration.
+- `playback::prepare_item_playback()` (`src/playback/negotiate.rs`) fetches item/trickplay metadata if missing, orders season or whole-series episode queues, negotiates each entry (`negotiate()`), resolves external subtitles, and selects the trickplay manifest.
+- `PlaybackManager::play()` and `PlaybackManager::play_playlist()` (`src/playback/manager.rs`) pin `(Session, generation)` once before launch, prepare `PlaybackResources` RAII ownership (`src/playback/process.rs`), spawn external `mpv` with only the allowed integration flags (`--force-media-title`, `--input-ipc-server`, `--http-header-fields`, `--sid`, `--sub-file`, `--start`, `--script`), and fast-fail `wait_for_socket()` if `mpv` exits early.
 - The General preferences switch controls whether episode playback queues the current season or every episode in the series. It defaults to the current season and is persisted in `StoredConfig`.
-- `ipc::reader()` is the single persistent connection for observations and outbound commands.
-- After each mpv playlist entry loads, playback reports that episode as started, reports progress about every ten seconds, and reports it stopped at file boundaries with actual position ticks.
-- Track stream indices are Jellyfin indices, not mpv IDs; `ipc` resolves embedded subtitle selection after player track data arrives.
-- Playback completion refreshes content only if its originating API generation is still current.
+- `ipc::playlist_reader()` (`src/playback/ipc.rs`) owns the single persistent IPC connection for observations and outbound commands, using monotonic `request_id`s and resolving both `--aid` (omitted on transcode) and `--sid` via `track-list` `ff-index` -> mpv `id`.
+- `report::report_loop()` (`src/playback/report.rs`) drives a non-blocking FIFO `SessionReporter` calling `Api::report_playing_with`, `Api::report_progress_with` (~10s), and `Api::report_stopped_with` with bounded timeouts against the pinned `(Session, generation)`.
+- Playback completion emits `ContentChanged` only if its originating API generation is still current.
 - Trickplay is documented separately in `documentation/trickplay.md`.
 
 ## Testing
 
-- Contract/unit tests live next to code, primarily API, config, playback, and IPC modules.
-- `tests/NEXT_STAGE.md` is a gap/acceptance list, not evidence that those scenarios pass.
-- An opt-in GTK/mock-server test covers server/account Back navigation, saved-account switching, server discovery startup, password login, Quick Connect approval/cancellation, and credential isolation. Run it with a GTK display using `cargo test --offline server_account_navigation_password_and_quick_connect -- --ignored --nocapture`. A headless display can be provided by `gtk4-broadwayd` with `GDK_BACKEND=broadway` and `BROADWAY_DISPLAY` set to its display number.
-- Opt-in GTK tests cover media-card dimensions, episode thumbnail allocations, series foreground layout, movie/episode artwork shapes, rounded clipping, watched-indicator contrast, accent changes, and absence on unwatched items. Backdrop rendering assertions have been removed. Run each GTK test in a separate process because GTK initialization is thread-bound.
-- Other GTK interactions, real keyring durability, real-server discovery/Quick Connect, and mpv child lifecycle still require manual end-to-end checks.
+- Automated unit/contract tests live next to code across `api`, `config`, `playback`, `ipc`, `trickplay`, `ui::cache`, `ui::task`, `ui::card`, and `ui::media` (107 offline tests).
+- Six opt-in GTK tests (run individually in separate processes under `gtk4-broadwayd` with `GDK_BACKEND=broadway` and `BROADWAY_DISPLAY`) cover server/account navigation, password/Quick Connect login, credential isolation, media-card widths, detail movie/episode artwork aspect ratios, rounded clipping + watched-indicator contrast/accent tracking, season thumbnail allocations, and series viewport layout.
+- Other GTK interactions, real desktop keyring durability across restart, real-server discovery/Quick Connect, and live `mpv`/`uosc` process end-to-end playback still require manual verification.
