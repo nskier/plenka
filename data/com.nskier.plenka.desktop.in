@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Plenka
+GenericName=Jellyfin Client
+Comment=Browse Jellyfin and play videos with mpv
+Exec=@EXEC@
+Icon=com.nskier.plenka
+Terminal=false
+Categories=AudioVideo;Video;Player;GTK;
+Keywords=Jellyfin;Media;Video;Movies;TV;mpv;Plenka;
+StartupNotify=true
+StartupWMClass=com.nskier.plenka
