@@ -1,5 +1,6 @@
 pub mod app;
 pub mod async_image;
+pub mod cache;
 pub mod card;
 pub mod detail;
 pub mod home;
@@ -11,13 +12,13 @@ pub mod preferences;
 pub mod search;
 pub mod season;
 pub mod series;
+pub mod style;
+pub mod task;
 
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use adw::gio;
 use adw::gio::prelude::*;
-use adw::glib;
 use adw::gtk;
 use adw::gtk::prelude::*;
 
@@ -58,6 +59,23 @@ pub fn library_icon(view: &BaseItemDto) -> &'static str {
     }
 }
 
+/// Reorder `items` to match the ID sequence in `order`, preserving the relative
+/// order of any remaining items not listed in `order`.
+pub fn order_by_saved<T>(
+    mut items: Vec<T>,
+    order: &[String],
+    mut matches_id: impl FnMut(&T, &str) -> bool,
+) -> Vec<T> {
+    let mut ordered = Vec::with_capacity(items.len());
+    for id in order {
+        if let Some(index) = items.iter().position(|item| matches_id(item, id)) {
+            ordered.push(items.remove(index));
+        }
+    }
+    ordered.extend(items);
+    ordered
+}
+
 /// Snapshot the current children of a widget as owned `gtk::Widget`s.
 pub fn children(w: &impl IsA<gtk::Widget>) -> Vec<gtk::Widget> {
     let model = w.observe_children();
@@ -84,46 +102,6 @@ pub fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-/// Spawn a future on the tokio runtime. Opposite side must relay results
-/// back to the glib main loop via a channel.
-pub fn spawn<F>(fut: F)
-where
-    F: std::future::Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    runtime().spawn(fut);
-}
-
-/// Run a blocking closure (for synchronous work like UDP discovery) on the
-/// runtime's blocking pool.
-pub fn spawn_blocking<F, R>(f: F)
-where
-    F: FnOnce() -> R + Send + 'static,
-    R: Send + 'static,
-{
-    runtime().spawn_blocking(f);
-}
-
-/// Render a toast on the given overlay from any thread-safe closure on the
-/// main loop.
-pub fn toast(overlay: &adw::ToastOverlay, msg: &str) {
-    let t = adw::Toast::new(msg);
-    overlay.add_toast(t);
-}
-
-pub fn glib_bytes(bytes: Vec<u8>) -> glib::Bytes {
-    glib::Bytes::from(&bytes[..])
-}
-
-/// Template formatting for SSDP-adjacent user-facing strings (kept simple).
-pub fn format_range<T: std::fmt::Display>(start: T, end: T) -> String {
-    format!("{start}–{end}")
-}
-
-pub fn ticks_to_seconds(ticks: i64) -> f64 {
-    ticks as f64 / 10_000_000.0
-}
-
 pub fn format_duration(ticks: Option<i64>) -> String {
     let Some(ticks) = ticks else {
         return String::new();
@@ -136,5 +114,18 @@ pub fn format_duration(ticks: Option<i64>) -> String {
         format!("{h}:{m:02}:{s:02}")
     } else {
         format!("{m}:{s:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::order_by_saved;
+
+    #[test]
+    fn order_by_saved_places_known_ids_first_and_preserves_unknown_tail() {
+        let items = vec!["a", "b", "c", "d"];
+        let order = vec!["c".to_string(), "missing".to_string(), "a".to_string()];
+        let ordered = order_by_saved(items, &order, |item, id| *item == id);
+        assert_eq!(ordered, vec!["c", "a", "b", "d"]);
     }
 }

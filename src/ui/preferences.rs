@@ -5,6 +5,8 @@ use adw::gtk::prelude::*;
 use adw::prelude::*;
 use adw::{gio, gtk};
 
+use crate::ui::style;
+
 #[derive(Clone)]
 pub struct PreferenceEntry {
     pub id: String,
@@ -15,6 +17,14 @@ pub struct PreferenceEntry {
 
 pub type PreferencesChanged = Rc<dyn Fn(Vec<String>, Vec<String>)>;
 
+pub struct GeneralPreferencesCallbacks {
+    pub cache_changed: Rc<dyn Fn(u32)>,
+    pub theme_changed: Rc<dyn Fn(String)>,
+    pub episode_images_changed: Rc<dyn Fn(bool)>,
+    pub playlist_scope_changed: Rc<dyn Fn(bool)>,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn general_page(
     size_mb: u32,
     theme: &str,
@@ -24,6 +34,27 @@ pub fn general_page(
     theme_changed: Rc<dyn Fn(String)>,
     episode_images_changed: Rc<dyn Fn(bool)>,
     playlist_scope_changed: Rc<dyn Fn(bool)>,
+) -> adw::PreferencesPage {
+    general_page_with(
+        size_mb,
+        theme,
+        use_episode_images,
+        play_whole_series,
+        GeneralPreferencesCallbacks {
+            cache_changed,
+            theme_changed,
+            episode_images_changed,
+            playlist_scope_changed,
+        },
+    )
+}
+
+pub fn general_page_with(
+    size_mb: u32,
+    theme: &str,
+    use_episode_images: bool,
+    play_whole_series: bool,
+    callbacks: GeneralPreferencesCallbacks,
 ) -> adw::PreferencesPage {
     let page = adw::PreferencesPage::builder()
         .title("General")
@@ -45,6 +76,7 @@ pub fn general_page(
     row.add_suffix(&suffix);
     cache_group.add(&row);
     page.add(&cache_group);
+    let cache_changed = callbacks.cache_changed;
     spinner.connect_value_changed(move |spinner| cache_changed(spinner.value() as u32));
 
     let appearance_group = adw::PreferencesGroup::builder().title("Appearance").build();
@@ -60,6 +92,7 @@ pub fn general_page(
     });
     appearance_group.add(&theme_row);
     page.add(&appearance_group);
+    let theme_changed = callbacks.theme_changed;
     theme_row.connect_selected_notify(move |row| {
         theme_changed(
             match row.selected() {
@@ -74,11 +107,12 @@ pub fn general_page(
     let image_group = adw::PreferencesGroup::new();
     let image_row = adw::SwitchRow::builder()
         .title("Use episode images in Next Up and Continue Watching sections")
-        .subtitle("Next Up and Continue Watching sections will use episode Images as thumbnails Instead of the primary thumbnall of the show.")
+        .subtitle("Use episode images as thumbnails instead of the show's primary artwork.")
         .active(use_episode_images)
         .build();
     image_group.add(&image_row);
     page.add(&image_group);
+    let episode_images_changed = callbacks.episode_images_changed;
     image_row.connect_active_notify(move |row| episode_images_changed(row.is_active()));
 
     let playback_group = adw::PreferencesGroup::new();
@@ -89,6 +123,7 @@ pub fn general_page(
         .build();
     playback_group.add(&playlist_row);
     page.add(&playback_group);
+    let playlist_scope_changed = callbacks.playlist_scope_changed;
     playlist_row.connect_active_notify(move |row| playlist_scope_changed(row.is_active()));
     page
 }
@@ -101,11 +136,11 @@ pub fn reorder_page(
     changed: PreferencesChanged,
     switch_tooltip: &str,
 ) -> adw::PreferencesPage {
+    style::ensure_registered();
     let page = adw::PreferencesPage::builder()
         .title(title)
         .icon_name(icon)
         .build();
-    install_drag_preview_style();
     let group = adw::PreferencesGroup::builder()
         .title(title)
         .description(description)
@@ -138,7 +173,8 @@ fn render_rows(
         list.remove(&child);
     }
 
-    for entry in state.borrow().iter().cloned() {
+    let total = state.borrow().len();
+    for (entry_index, entry) in state.borrow().iter().cloned().enumerate() {
         let row = gtk::ListBoxRow::new();
         row.set_selectable(false);
         row.set_activatable(false);
@@ -168,16 +204,6 @@ fn render_rows(
         menu.set_has_frame(false);
         menu.set_tooltip_text(Some("More options"));
 
-        let (entry_index, entry_count) = {
-            let entries = state.borrow();
-            (
-                entries
-                    .iter()
-                    .position(|candidate| candidate.id == entry.id)
-                    .unwrap_or_default(),
-                entries.len(),
-            )
-        };
         let menu_model = gio::Menu::new();
         menu_model.append(Some("Move Up"), Some("row.move-up"));
         menu_model.append(Some("Move Down"), Some("row.move-down"));
@@ -197,19 +223,17 @@ fn render_rows(
         content.append(&menu);
         row.set_child(Some(&content));
 
-        let state_for_switch = state.clone();
-        let changed_for_switch = changed.clone();
-        let id_for_switch = entry.id.clone();
-        switch.connect_active_notify(move |switch| {
-            if let Some(entry) = state_for_switch
-                .borrow_mut()
-                .iter_mut()
-                .find(|entry| entry.id == id_for_switch)
-            {
-                entry.visible = switch.is_active();
-            }
-            notify_changed(&state_for_switch, &changed_for_switch);
-        });
+        {
+            let state = state.clone();
+            let changed = changed.clone();
+            let id = entry.id.clone();
+            switch.connect_active_notify(move |switch| {
+                if let Some(item) = state.borrow_mut().iter_mut().find(|item| item.id == id) {
+                    item.visible = switch.is_active();
+                }
+                notify_changed(&state, &changed);
+            });
+        }
 
         let source = gtk::DragSource::new();
         source.set_actions(gtk::gdk::DragAction::MOVE);
@@ -244,100 +268,85 @@ fn render_rows(
         let action_group = gio::SimpleActionGroup::new();
         let move_up = gio::SimpleAction::new("move-up", None);
         move_up.set_enabled(entry_index > 0);
-        let state_for_up = state.clone();
-        let changed_for_up = changed.clone();
-        let list_for_up = list.clone();
-        let id_for_up = entry.id.clone();
-        let switch_tooltip_for_up = switch_tooltip.to_string();
-        move_up.connect_activate(move |_, _| {
-            move_entry(&state_for_up, &changed_for_up, &id_for_up, -1);
-            render_rows(
-                &list_for_up,
-                &state_for_up,
-                &changed_for_up,
-                &switch_tooltip_for_up,
-            );
-        });
+        {
+            let state = state.clone();
+            let changed = changed.clone();
+            let list_weak = list.downgrade();
+            let id = entry.id.clone();
+            let tooltip = switch_tooltip.to_string();
+            move_up.connect_activate(move |_, _| {
+                let Some(list) = list_weak.upgrade() else {
+                    return;
+                };
+                move_entry(&state, &changed, &id, -1);
+                render_rows(&list, &state, &changed, &tooltip);
+            });
+        }
         action_group.add_action(&move_up);
 
         let move_down = gio::SimpleAction::new("move-down", None);
-        move_down.set_enabled(entry_index + 1 < entry_count);
-        let state_for_down = state.clone();
-        let changed_for_down = changed.clone();
-        let list_for_down = list.clone();
-        let id_for_down = entry.id.clone();
-        let switch_tooltip_for_down = switch_tooltip.to_string();
-        move_down.connect_activate(move |_, _| {
-            move_entry(&state_for_down, &changed_for_down, &id_for_down, 1);
-            render_rows(
-                &list_for_down,
-                &state_for_down,
-                &changed_for_down,
-                &switch_tooltip_for_down,
-            );
-        });
+        move_down.set_enabled(entry_index + 1 < total);
+        {
+            let state = state.clone();
+            let changed = changed.clone();
+            let list_weak = list.downgrade();
+            let id = entry.id.clone();
+            let tooltip = switch_tooltip.to_string();
+            move_down.connect_activate(move |_, _| {
+                let Some(list) = list_weak.upgrade() else {
+                    return;
+                };
+                move_entry(&state, &changed, &id, 1);
+                render_rows(&list, &state, &changed, &tooltip);
+            });
+        }
         action_group.add_action(&move_down);
         menu.insert_action_group("row", Some(&action_group));
 
         let target = gtk::DropTarget::new(String::static_type(), gtk::gdk::DragAction::MOVE);
-        let state_for_drop = state.clone();
-        let changed_for_drop = changed.clone();
-        let list_for_drop = list.clone();
-        let switch_tooltip = switch_tooltip.to_string();
-        let target_id = entry.id.clone();
-        target.connect_drop(move |_, value, _, _| {
-            let Ok(source_id) = value.get::<String>() else {
-                return false;
-            };
-            if source_id == target_id {
-                return true;
-            }
-            {
-                let mut entries = state_for_drop.borrow_mut();
-                let Some(source_index) = entries.iter().position(|entry| entry.id == source_id)
-                else {
+        {
+            let state = state.clone();
+            let changed = changed.clone();
+            let list_weak = list.downgrade();
+            let tooltip = switch_tooltip.to_string();
+            let target_id = entry.id.clone();
+            target.connect_drop(move |_, value, _, _| {
+                let Ok(source_id) = value.get::<String>() else {
                     return false;
                 };
-                let item = entries.remove(source_index);
-                let target_index = entries
-                    .iter()
-                    .position(|entry| entry.id == target_id)
-                    .unwrap_or(entries.len());
-                let insert_index = if source_index <= target_index {
-                    target_index + 1
-                } else {
-                    target_index
+                if source_id == target_id {
+                    return true;
+                }
+                let Some(list) = list_weak.upgrade() else {
+                    return false;
                 };
-                entries.insert(insert_index, item);
-            }
-            notify_changed(&state_for_drop, &changed_for_drop);
-            render_rows(
-                &list_for_drop,
-                &state_for_drop,
-                &changed_for_drop,
-                &switch_tooltip,
-            );
-            true
-        });
+                {
+                    let mut entries = state.borrow_mut();
+                    let Some(source_index) = entries.iter().position(|entry| entry.id == source_id)
+                    else {
+                        return false;
+                    };
+                    let item = entries.remove(source_index);
+                    let target_index = entries
+                        .iter()
+                        .position(|entry| entry.id == target_id)
+                        .unwrap_or(entries.len());
+                    let insert_index = if source_index <= target_index {
+                        target_index + 1
+                    } else {
+                        target_index
+                    };
+                    entries.insert(insert_index, item);
+                }
+                notify_changed(&state, &changed);
+                render_rows(&list, &state, &changed, &tooltip);
+                true
+            });
+        }
         row.add_controller(target);
 
         list.append(&row);
     }
-}
-
-fn install_drag_preview_style() {
-    let Some(display) = gtk::gdk::Display::default() else {
-        return;
-    };
-    let provider = gtk::CssProvider::new();
-    provider.load_from_data(
-        ".preference-drag-preview { background-color: rgba(0, 0, 0, 0.25); border-radius: 8px; }",
-    );
-    gtk::style_context_add_provider_for_display(
-        &display,
-        &provider,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-    );
 }
 
 fn add_end_drop_target(
@@ -350,10 +359,13 @@ fn add_end_drop_target(
     let target = gtk::DropTarget::new(String::static_type(), gtk::gdk::DragAction::MOVE);
     let state = state.clone();
     let changed = changed.clone();
-    let list = list.clone();
+    let list_weak = list.downgrade();
     let switch_tooltip = switch_tooltip.to_string();
     target.connect_drop(move |_, value, _, _| {
         let Ok(source_id) = value.get::<String>() else {
+            return false;
+        };
+        let Some(list) = list_weak.upgrade() else {
             return false;
         };
         {

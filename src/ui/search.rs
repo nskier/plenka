@@ -1,30 +1,23 @@
-use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
-use adw::glib;
 use adw::gtk;
 use adw::gtk::prelude::*;
-use async_channel::bounded;
 
-use crate::api::models::BaseItemDto;
 use crate::api::Api;
-use crate::ui::library::append_next_batch;
-use crate::ui::{runtime, Navigate, Play};
+use crate::ui::library::LazyCardGrid;
+use crate::ui::task::TaskSlot;
+use crate::ui::{Navigate, Play};
 
 pub struct SearchView {
     pub widget: gtk::Box,
     entry: gtk::SearchEntry,
-    flow: gtk::FlowBox,
+    grid: LazyCardGrid,
     content: gtk::Stack,
     title: gtk::Label,
     count: gtk::Label,
     spinner: gtk::Spinner,
-    generation: Rc<Cell<u64>>,
-    task: Rc<RefCell<Option<tokio::task::JoinHandle<()>>>>,
-    all_items: Rc<RefCell<Vec<BaseItemDto>>>,
-    shown_items: Rc<Cell<usize>>,
-    navigate: Rc<RefCell<Option<Navigate>>>,
-    play: Rc<RefCell<Option<Play>>>,
+    search_slot: Rc<TaskSlot>,
 }
 
 impl SearchView {
@@ -65,26 +58,12 @@ impl SearchView {
         let spinner = gtk::Spinner::new();
         spinner.set_halign(gtk::Align::Start);
 
-        let flow = gtk::FlowBox::new();
-        flow.set_max_children_per_line(1000);
-        flow.set_min_children_per_line(1);
-        flow.set_homogeneous(false);
-        flow.set_row_spacing(16);
-        flow.set_column_spacing(16);
-        flow.set_selection_mode(gtk::SelectionMode::None);
-        flow.set_hexpand(true);
-        flow.set_halign(gtk::Align::Center);
-        flow.set_valign(gtk::Align::Start);
-
-        let scroller = gtk::ScrolledWindow::new();
-        scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
-        scroller.set_child(Some(&flow));
-        scroller.set_vexpand(true);
+        let grid = LazyCardGrid::new(api.clone());
 
         let results = gtk::Box::new(gtk::Orientation::Vertical, 12);
         results.append(&heading);
         results.append(&spinner);
-        results.append(&scroller);
+        results.append(&grid.scroller);
 
         let content = gtk::Stack::new();
         content.add_named(&empty, Some("empty"));
@@ -109,62 +88,35 @@ impl SearchView {
         widget.set_vexpand(true);
         widget.append(&clamp);
 
-        let generation = Rc::new(Cell::new(0_u64));
-        let task = Rc::new(RefCell::new(None::<tokio::task::JoinHandle<()>>));
-        let all_items = Rc::new(RefCell::new(Vec::new()));
-        let shown_items = Rc::new(Cell::new(0));
-        let navigate = Rc::new(RefCell::new(None::<Navigate>));
-        let play = Rc::new(RefCell::new(None::<Play>));
+        let search_slot = Rc::new(TaskSlot::new());
 
         {
-            let flow = flow.clone();
-            let api = api.clone();
-            let all_items = all_items.clone();
-            let shown_items = shown_items.clone();
-            let navigate = navigate.clone();
-            let play = play.clone();
-            scroller
-                .vadjustment()
-                .connect_value_changed(move |adjustment| {
-                    if adjustment.value() + adjustment.page_size() + 240.0 >= adjustment.upper() {
-                        append_next_batch(
-                            &flow,
-                            &api,
-                            &all_items,
-                            &shown_items,
-                            navigate.borrow().clone(),
-                            play.borrow().clone(),
-                        );
-                    }
-                });
-        }
-
-        {
-            let api_search = api.clone();
-            let api_cards = api;
-            let flow = flow.clone();
-            let content = content.clone();
-            let title = title.clone();
-            let spinner = spinner.clone();
-            let count = count.clone();
-            let generation = generation.clone();
-            let task = task.clone();
-            let all_items = all_items.clone();
-            let shown_items = shown_items.clone();
-            let navigate = navigate.clone();
-            let play = play.clone();
+            let content_weak = content.downgrade();
+            let title_weak = title.downgrade();
+            let spinner_weak = spinner.downgrade();
+            let count_weak = count.downgrade();
+            let grid_weak = grid.downgrade();
+            let slot = search_slot.clone();
             entry.connect_search_changed(move |entry| {
+                let Some(content) = content_weak.upgrade() else {
+                    return;
+                };
+                let Some(title) = title_weak.upgrade() else {
+                    return;
+                };
+                let Some(spinner) = spinner_weak.upgrade() else {
+                    return;
+                };
+                let Some(count) = count_weak.upgrade() else {
+                    return;
+                };
+                let Some(grid) = grid_weak.upgrade() else {
+                    return;
+                };
+
                 let query = entry.text().trim().to_string();
-                let request = generation.get().wrapping_add(1);
-                generation.set(request);
-                if let Some(previous) = task.borrow_mut().take() {
-                    previous.abort();
-                }
-                for child in crate::ui::children(&flow) {
-                    flow.remove(&child);
-                }
-                all_items.borrow_mut().clear();
-                shown_items.set(0);
+                slot.cancel();
+                grid.clear();
                 spinner.stop();
                 count.set_text("");
                 if query.is_empty() {
@@ -175,71 +127,55 @@ impl SearchView {
                 title.set_text(&format!("Results for \"{query}\""));
                 content.set_visible_child_name("results");
                 spinner.start();
-                let (tx, rx) = bounded(1);
-                let api = api_search.clone();
-                *task.borrow_mut() = Some(runtime().spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(75)).await;
-                    let result = api.search_items(&query, 200).await;
-                    let _ = tx.send(result).await;
-                }));
 
-                let api = api_cards.clone();
-                let flow = flow.clone();
-                let spinner = spinner.clone();
-                let count = count.clone();
-                let generation = generation.clone();
-                let all_items = all_items.clone();
-                let shown_items = shown_items.clone();
-                let navigate = navigate.clone();
-                let play = play.clone();
-                glib::spawn_future_local(async move {
-                    let Ok(Ok((session_generation, items, total))) = rx.recv().await else {
-                        if generation.get() == request {
+                let spinner_done = spinner.downgrade();
+                let count_done = count.downgrade();
+                let grid_done = grid.downgrade();
+                slot.spawn_with(
+                    &api,
+                    move |api, _, _| async move {
+                        tokio::time::sleep(Duration::from_millis(75)).await;
+                        api.search_items(&query, 200).await
+                    },
+                    move |guard, result| {
+                        if let Some(spinner) = spinner_done.upgrade() {
                             spinner.stop();
                         }
-                        return;
-                    };
-                    if generation.get() != request || api.generation() != session_generation {
-                        return;
-                    }
-                    spinner.stop();
-                    count.set_text(&format!("{total} items"));
-                    *all_items.borrow_mut() = items;
-                    append_next_batch(
-                        &flow,
-                        &api,
-                        &all_items,
-                        &shown_items,
-                        navigate.borrow().clone(),
-                        play.borrow().clone(),
-                    );
-                });
+                        let Ok((session_generation, items, total)) = result else {
+                            return;
+                        };
+                        if session_generation != guard.session_generation() {
+                            return;
+                        }
+                        if let Some(count) = count_done.upgrade() {
+                            count.set_text(&format!("{total} items"));
+                        }
+                        if let Some(grid) = grid_done.upgrade() {
+                            grid.set_items(items);
+                        }
+                    },
+                );
             });
         }
 
         Self {
             widget,
             entry,
-            flow,
+            grid,
             content,
             title,
             count,
             spinner,
-            generation,
-            task,
-            all_items,
-            shown_items,
-            navigate,
-            play,
+            search_slot,
         }
     }
 
     pub fn set_open_item(&self, callback: Navigate) {
-        *self.navigate.borrow_mut() = Some(callback);
+        self.grid.set_open_item(callback);
     }
 
     pub fn set_play_item(&self, callback: Play) {
-        *self.play.borrow_mut() = Some(callback);
+        self.grid.set_play_item(callback);
     }
 
     pub fn focus(&self) {
@@ -247,16 +183,9 @@ impl SearchView {
     }
 
     pub fn clear(&self) {
-        self.generation.set(self.generation.get().wrapping_add(1));
-        if let Some(task) = self.task.borrow_mut().take() {
-            task.abort();
-        }
+        self.search_slot.cancel();
         self.entry.set_text("");
-        for child in crate::ui::children(&self.flow) {
-            self.flow.remove(&child);
-        }
-        self.all_items.borrow_mut().clear();
-        self.shown_items.set(0);
+        self.grid.clear();
         self.spinner.stop();
         self.title.set_text("");
         self.count.set_text("");

@@ -4,7 +4,7 @@ use crate::api::models::BaseItemDto;
 
 /// A fixed-size thumbnail whose image is cropped and clipped to rounded corners.
 pub fn rounded_image_frame(picture: &gtk::Picture, width: i32, height: i32) -> gtk::Overlay {
-    ensure_media_css();
+    crate::ui::style::ensure_registered();
     picture.set_content_fit(gtk::ContentFit::Cover);
     picture.set_halign(gtk::Align::Fill);
     picture.set_valign(gtk::Align::Fill);
@@ -28,7 +28,7 @@ pub struct WatchedIndicator {
 
 impl WatchedIndicator {
     pub fn new(watched: bool) -> Self {
-        ensure_media_css();
+        crate::ui::style::ensure_registered();
         let widget = gtk::Box::builder()
             .accessible_role(gtk::AccessibleRole::Img)
             .build();
@@ -282,20 +282,4 @@ mod rendering_tests {
         );
         window.close();
     }
-}
-
-fn ensure_media_css() {
-    static DONE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    DONE.get_or_init(|| {
-        let provider = gtk::CssProvider::new();
-        provider.load_from_string(
-            ".series-episode-overview { font-size: 0.9em; }
-             .media-image-frame { border-radius: 8px; }
-             .watched-indicator { min-width: 14px; min-height: 14px; border: 1px solid alpha(black, 0.65); border-radius: 999px; background: @accent_bg_color; box-shadow: 0 1px 3px alpha(black, 0.45); }
-             .watched-indicator.season-watched-indicator { min-width: 10px; min-height: 10px; border: 0; box-shadow: none; }"
-        );
-        if let Some(display) = gtk::gdk::Display::default() {
-            gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
-        }
-    });
 }

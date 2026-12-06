@@ -7,10 +7,10 @@ use crate::api::models::BaseItemDto;
 use crate::api::Api;
 use crate::ui::async_image::AsyncImage;
 use crate::ui::media::{fully_watched, rounded_image_frame, WatchedIndicator};
+use crate::ui::style;
 use crate::ui::{Navigate, Play};
 
 pub const CARD_WIDTH: i32 = 180;
-pub const CARD_HEIGHT: i32 = 264;
 const MEDIA_CARD_RADIUS: i32 = 8;
 
 pub struct MediaCard {
@@ -18,23 +18,38 @@ pub struct MediaCard {
     pub watched: WatchedIndicator,
 }
 
+#[derive(Clone, Copy)]
+pub enum CardAspect {
+    Portrait,
+    Landscape,
+}
+
+#[derive(Clone, Copy)]
+pub enum CardImageSource {
+    Primary,
+    Landscape { use_episode_images: bool },
+}
+
+pub struct CardOptions<'a> {
+    pub api: &'a Api,
+    pub item: &'a BaseItemDto,
+    pub aspect: CardAspect,
+    pub width: i32,
+    pub title: &'a str,
+    pub subtitle: &'a str,
+    pub show_progress: bool,
+    pub navigate: Option<Navigate>,
+    pub play: Option<Play>,
+    pub image_source: CardImageSource,
+}
+
 /// Title + optional progress used to build a media card button.
 pub fn subtitle_for(item: &BaseItemDto) -> String {
     match item.item_type() {
-        "Series" => {
-            if item.production_year.is_some() {
-                format!("{}", item.production_year.unwrap())
-            } else {
-                String::new()
-            }
-        }
-        "Movie" => {
-            if item.production_year.is_some() {
-                format!("{}", item.production_year.unwrap())
-            } else {
-                String::new()
-            }
-        }
+        "Series" | "Movie" => item
+            .production_year
+            .map(|year| year.to_string())
+            .unwrap_or_default(),
         "Season" => item.name.clone().unwrap_or_default(),
         _ => String::new(),
     }
@@ -52,8 +67,20 @@ pub fn format_playback_seconds(secs: f64) -> String {
     }
 }
 
-/// A media card: thumbnail image over a title, with an optional progress
-/// bar beneath (useful for the Continue Watching strip).
+pub fn episode_label(item: &BaseItemDto) -> String {
+    let eps = item
+        .parent_index_number
+        .map(|s| format!("S{s}"))
+        .unwrap_or_default();
+    let num = item
+        .index_number
+        .map(|e| format!("E{e:02}"))
+        .unwrap_or_default();
+    format!("{eps}{num}")
+}
+
+/// A portrait media card: thumbnail image over a title, with an optional
+/// progress bar beneath.
 pub fn build(
     api: &Api,
     item: &BaseItemDto,
@@ -62,7 +89,60 @@ pub fn build(
     navigate: Option<Navigate>,
     play: Option<Play>,
 ) -> gtk::Box {
-    ensure_landscape_css();
+    let title = item.name.as_deref().unwrap_or("");
+    let subtitle = subtitle_for(item);
+    build_card(CardOptions {
+        api,
+        item,
+        aspect: CardAspect::Portrait,
+        width,
+        title,
+        subtitle: &subtitle,
+        show_progress,
+        navigate,
+        play,
+        image_source: CardImageSource::Primary,
+    })
+    .widget
+}
+
+/// A landscape home card: 16:9 rounded thumbnail with an optional progress
+/// bar overlapping its bottom edge, plus centered title and subtitle lines.
+#[allow(clippy::too_many_arguments)]
+pub fn build_landscape(
+    api: &Api,
+    item: &BaseItemDto,
+    title_text: &str,
+    subtitle_text: &str,
+    width: i32,
+    show_progress: bool,
+    navigate: Option<Navigate>,
+    play: Option<Play>,
+) -> MediaCard {
+    build_card(CardOptions {
+        api,
+        item,
+        aspect: CardAspect::Landscape,
+        width,
+        title: title_text,
+        subtitle: subtitle_text,
+        show_progress,
+        navigate,
+        play,
+        image_source: CardImageSource::Landscape {
+            use_episode_images: true,
+        },
+    })
+}
+
+pub fn build_card(options: CardOptions<'_>) -> MediaCard {
+    style::ensure_registered();
+
+    let (height, box_spacing, title_tooltip) = match options.aspect {
+        CardAspect::Portrait => (options.width * 3 / 2, 5, options.item.name.as_deref()),
+        CardAspect::Landscape => ((options.width as f32 * 9.0 / 16.0) as i32, 4, None),
+    };
+
     let image = AsyncImage::new();
     let picture = image.picture.clone();
     picture.set_content_fit(gtk::ContentFit::Cover);
@@ -70,17 +150,86 @@ pub fn build(
     picture.set_valign(gtk::Align::Fill);
     picture.set_hexpand(false);
     picture.add_css_class("media-card-image");
-    let frame = rounded_image_frame(&picture, width, width * 3 / 2);
+
+    let frame = rounded_image_frame(&picture, options.width, height);
     frame.add_css_class("media-card-frame");
     frame.set_overflow(gtk::Overflow::Hidden);
+    frame.set_size_request(options.width, height);
+    frame.set_halign(gtk::Align::Start);
+    frame.set_hexpand(false);
 
-    let progress_pct = show_progress
-        .then(|| item.user_data.as_ref()?.played_percentage)
+    let progress_pct = options
+        .show_progress
+        .then(|| options.item.user_data.as_ref()?.played_percentage)
         .flatten()
         .map(|pct| pct.clamp(0.0, 100.0));
 
-    let title = gtk::Label::new(None);
-    title.set_text(item.name.as_deref().unwrap_or(""));
+    let hover_shade = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    hover_shade.add_css_class("media-card-hover-shade");
+    hover_shade.set_hexpand(true);
+    hover_shade.set_vexpand(true);
+    hover_shade.set_can_target(false);
+    hover_shade.set_visible(options.play.is_some());
+    frame.add_overlay(&hover_shade);
+
+    let play_button = gtk::Button::from_icon_name("media-playback-start-symbolic");
+    play_button.add_css_class("media-card-play");
+    play_button.add_css_class("circular");
+    play_button.set_halign(gtk::Align::Center);
+    play_button.set_valign(gtk::Align::Center);
+    play_button.set_tooltip_text(Some("Play"));
+    frame.add_overlay(&play_button);
+
+    if let Some(pct) = progress_pct {
+        add_progress_overlay(&frame, options.width, pct);
+    }
+    let watched = WatchedIndicator::add_to(&frame, fully_watched(options.item));
+
+    if let Some(play) = options.play {
+        frame.add_css_class("media-card-image-button");
+        frame.set_cursor_from_name(Some("pointer"));
+
+        let item_id = options.item.id.clone().unwrap_or_default();
+        let item_name = options.item.name.clone().unwrap_or_default();
+        let item_type = options.item.item_type().to_string();
+
+        {
+            let play = play.clone();
+            let item_id = item_id.clone();
+            let item_name = item_name.clone();
+            let item_type = item_type.clone();
+            play_button.connect_clicked(move |_| {
+                play(item_id.clone(), item_name.clone(), item_type.clone());
+            });
+        }
+
+        let click = gtk::GestureClick::new();
+        click.set_button(gtk::gdk::BUTTON_PRIMARY);
+        let frame_weak = frame.downgrade();
+        let play_weak = play_button.downgrade();
+        click.connect_released(move |gesture, _, x, y| {
+            if let (Some(frame), Some(play_btn)) = (frame_weak.upgrade(), play_weak.upgrade()) {
+                if let Some(target) = frame.pick(x, y, gtk::PickFlags::DEFAULT) {
+                    if target == play_btn || target.is_ancestor(&play_btn) {
+                        return;
+                    }
+                }
+            }
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            play(item_id.clone(), item_name.clone(), item_type.clone());
+        });
+        frame.add_controller(click);
+    } else {
+        play_button.set_visible(false);
+    }
+
+    let boxed = gtk::Box::new(gtk::Orientation::Vertical, box_spacing);
+    boxed.set_size_request(options.width, -1);
+    boxed.set_halign(gtk::Align::Start);
+    boxed.set_hexpand(false);
+    boxed.append(&frame);
+
+    let title = gtk::Label::new(Some(options.title));
     title.set_xalign(0.5);
     title.set_wrap(false);
     title.set_width_chars(1);
@@ -90,94 +239,131 @@ pub fn build(
     title.set_hexpand(true);
     title.set_halign(gtk::Align::Fill);
 
-    let hover_shade = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    hover_shade.add_css_class("media-card-hover-shade");
-    hover_shade.set_hexpand(true);
-    hover_shade.set_vexpand(true);
-    frame.add_overlay(&hover_shade);
-
-    let play_button = gtk::Button::from_icon_name("media-playback-start-symbolic");
-    play_button.add_css_class("media-card-play");
-    play_button.add_css_class("circular");
-    play_button.set_halign(gtk::Align::Center);
-    play_button.set_valign(gtk::Align::Center);
-    play_button.set_tooltip_text(Some("Play"));
-    let image_play = play.clone();
-    frame.add_overlay(&play_button);
-    if let Some(pct) = progress_pct {
-        add_progress_overlay(&frame, width, pct);
-    }
-    WatchedIndicator::add_to(&frame, fully_watched(item));
-    if let Some(play) = play {
-        let item_id = item.id.clone().unwrap_or_default();
-        let item_name = item.name.clone().unwrap_or_default();
-        let item_type = item.item_type().to_string();
-        play_button
-            .connect_clicked(move |_| play(item_id.clone(), item_name.clone(), item_type.clone()));
-    } else {
-        play_button.set_visible(false);
-    }
-
-    let image_button = gtk::Button::new();
-    image_button.set_child(Some(&frame));
-    image_button.set_has_frame(false);
-    image_button.add_css_class("flat");
-    image_button.add_css_class("media-card-image-button");
-    image_button.set_cursor_from_name(Some("pointer"));
-    image_button.set_size_request(width, width * 3 / 2);
-    if let Some(play) = image_play {
-        let item_id = item.id.clone().unwrap_or_default();
-        let item_name = item.name.clone().unwrap_or_default();
-        let item_type = item.item_type().to_string();
-        image_button
-            .connect_clicked(move |_| play(item_id.clone(), item_name.clone(), item_type.clone()));
-    }
-
-    let boxed = gtk::Box::new(gtk::Orientation::Vertical, 5);
-    boxed.set_size_request(width, -1);
-    boxed.set_halign(gtk::Align::Start);
-    boxed.set_hexpand(false);
-    boxed.append(&image_button);
     let title_button = gtk::Button::new();
     title_button.set_has_frame(false);
     title_button.add_css_class("flat");
     title_button.add_css_class("media-card-title");
-    title_button.set_tooltip_text(item.name.as_deref());
-    title_button.set_size_request(width, -1);
+    title_button.set_tooltip_text(title_tooltip);
+    title_button.set_size_request(options.width, -1);
     title_button.set_hexpand(true);
     title_button.set_halign(gtk::Align::Fill);
-    title_button.set_cursor_from_name(Some("pointer"));
     title_button.set_child(Some(&title));
-    if let Some(navigate) = navigate {
-        let item_id = item.id.clone().unwrap_or_default();
-        let item_name = item.name.clone().unwrap_or_default();
-        let item_type = item.item_type().to_string();
+    if let Some(navigate) = options.navigate {
+        title_button.set_cursor_from_name(Some("pointer"));
+        let item_id = options.item.id.clone().unwrap_or_default();
+        let item_name = options.item.name.clone().unwrap_or_default();
+        let item_type = options.item.item_type().to_string();
         title_button.connect_clicked(move |_| {
             navigate(item_id.clone(), item_name.clone(), item_type.clone());
         });
     }
     boxed.append(&title_button);
-    let subtitle = subtitle_for(item);
-    if !subtitle.is_empty() {
-        let label = gtk::Label::new(Some(&subtitle));
-        label.set_xalign(0.5);
-        label.set_wrap(false);
-        label.set_width_chars(1);
-        label.set_max_width_chars(1);
-        label.set_lines(1);
-        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        label.set_hexpand(true);
-        label.set_halign(gtk::Align::Fill);
-        label.add_css_class("dim-label");
-        label.add_css_class("media-card-subtitle");
-        boxed.append(&label);
+
+    if !options.subtitle.is_empty() {
+        let subtitle = gtk::Label::new(Some(options.subtitle));
+        subtitle.set_xalign(0.5);
+        subtitle.set_wrap(false);
+        subtitle.set_width_chars(1);
+        subtitle.set_max_width_chars(1);
+        subtitle.set_lines(1);
+        subtitle.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        subtitle.set_hexpand(true);
+        subtitle.set_halign(gtk::Align::Fill);
+        subtitle.add_css_class("dim-label");
+        subtitle.add_css_class("media-card-subtitle");
+        boxed.append(&subtitle);
     }
 
-    let item_id = item.id.clone().unwrap_or_default();
-    let tag = item.display_image_tag();
-    image.load_item_image(api, &item_id, "Primary", tag, (width * 2) as u32);
+    let (image_item_id, kind, tag) = resolve_image_target(options.item, options.image_source);
+    image.load_item_image(
+        options.api,
+        &image_item_id,
+        kind,
+        tag,
+        (options.width * 2) as u32,
+    );
 
-    boxed
+    MediaCard {
+        widget: boxed,
+        watched,
+    }
+}
+
+fn resolve_image_target(
+    item: &BaseItemDto,
+    source: CardImageSource,
+) -> (String, &'static str, Option<String>) {
+    let own_id = item.id.clone().unwrap_or_default();
+    match source {
+        CardImageSource::Primary => (own_id, "Primary", item.display_image_tag()),
+        CardImageSource::Landscape { use_episode_images } => {
+            if !use_episode_images {
+                if let Some(series_id) = item.series_id.as_ref().filter(|id| !id.is_empty()) {
+                    return (series_id.clone(), "Thumb", None);
+                }
+            }
+            match item.image_tag("Thumb") {
+                Some(tag) => (own_id, "Thumb", Some(tag)),
+                None => (own_id, "Primary", item.display_image_tag()),
+            }
+        }
+    }
+}
+
+fn add_progress_overlay(frame: &gtk::Overlay, width: i32, pct: f64) {
+    if pct <= 0.0 {
+        return;
+    }
+    let progress = gtk::ProgressBar::new();
+    progress.set_fraction(pct / 100.0);
+    progress.set_show_text(false);
+    progress.set_size_request(width, MEDIA_CARD_RADIUS);
+    progress.set_halign(gtk::Align::Fill);
+    progress.set_valign(gtk::Align::End);
+    progress.set_hexpand(true);
+    progress.set_vexpand(false);
+    progress.set_can_target(false);
+    progress.add_css_class("media-card-progress");
+    frame.add_overlay(&progress);
+    frame.set_clip_overlay(&progress, true);
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn subtitle_and_episode_labels_handle_metadata_variants() {
+        let movie = BaseItemDto {
+            type_field: Some("Movie".into()),
+            production_year: Some(2024),
+            ..Default::default()
+        };
+        assert_eq!(subtitle_for(&movie), "2024");
+
+        let series_no_year = BaseItemDto {
+            type_field: Some("Series".into()),
+            ..Default::default()
+        };
+        assert_eq!(subtitle_for(&series_no_year), "");
+
+        let season = BaseItemDto {
+            type_field: Some("Season".into()),
+            name: Some("Season 3".into()),
+            ..Default::default()
+        };
+        assert_eq!(subtitle_for(&season), "Season 3");
+
+        let episode = BaseItemDto {
+            type_field: Some("Episode".into()),
+            parent_index_number: Some(2),
+            index_number: Some(5),
+            ..Default::default()
+        };
+        assert_eq!(episode_label(&episode), "S2E05");
+        assert_eq!(format_playback_seconds(65.0), "1:05");
+        assert_eq!(format_playback_seconds(3661.0), "1:01:01");
+    }
 }
 
 #[cfg(test)]
@@ -200,13 +386,8 @@ mod layout_tests {
         for (w, h) in [(600, 900), (1200, 600), (300, 900)] {
             let card = build(&api, &item, CARD_WIDTH, false, None, None);
             let content = card.clone();
-            let image_button = content
+            let frame = content
                 .first_child()
-                .unwrap()
-                .downcast::<gtk::Button>()
-                .unwrap();
-            let frame = image_button
-                .child()
                 .unwrap()
                 .downcast::<gtk::Overlay>()
                 .unwrap();
@@ -255,251 +436,5 @@ mod layout_tests {
             assert!(card.parent().unwrap().width() <= 220);
         }
         window.close();
-    }
-}
-
-pub fn episode_label(item: &BaseItemDto) -> String {
-    let eps = item
-        .parent_index_number
-        .map(|s| format!("S{s}"))
-        .unwrap_or_default();
-    let num = item
-        .index_number
-        .map(|e| format!("E{e:02}"))
-        .unwrap_or_default();
-    format!("{}{}", eps, num)
-}
-
-fn ensure_landscape_css() {
-    static DONE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    DONE.get_or_init(|| {
-        let provider = gtk::CssProvider::new();
-        provider.load_from_string(&format!(
-            ".media-card-frame {{ border-radius: {MEDIA_CARD_RADIUS}px; }} \
-             .media-card-image {{ border-radius: {MEDIA_CARD_RADIUS}px; }} \
-             .media-card-image-button {{ padding: 0; border: 0; border-radius: {MEDIA_CARD_RADIUS}px; }} \
-             .media-card-hover-shade {{ background-color: alpha(black, 0.52); opacity: 0; }} \
-             .media-card-image-button:hover .media-card-hover-shade {{ opacity: 1; }} \
-             .media-card-play {{ opacity: 0; min-width: 48px; min-height: 48px; padding: 12px; }} \
-             .media-card-image-button:hover .media-card-play {{ opacity: 1; }} \
-             .media-card-title {{ padding: 0; border: 0; background: transparent; box-shadow: none; }} \
-             .media-card-title:hover, .media-card-title:active, .media-card-title:checked {{ background: transparent; box-shadow: none; }} \
-             .media-card-subtitle {{ font-size: 0.85em; }} \
-             .media-card-progress {{ min-height: {MEDIA_CARD_RADIUS}px; border-radius: 0 0 {MEDIA_CARD_RADIUS}px {MEDIA_CARD_RADIUS}px; }} \
-             .media-card-progress trough {{ min-height: {MEDIA_CARD_RADIUS}px; border-radius: 0 0 {MEDIA_CARD_RADIUS}px {MEDIA_CARD_RADIUS}px; }} \
-             .media-card-progress progress {{ min-height: {MEDIA_CARD_RADIUS}px; border-radius: 0 0 0 {MEDIA_CARD_RADIUS}px; }}"
-        ));
-        if let Some(display) = gtk::gdk::Display::default() {
-            gtk::style_context_add_provider_for_display(
-                &display,
-                &provider,
-                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-            );
-        }
-    });
-}
-
-fn add_progress_overlay(frame: &gtk::Overlay, width: i32, pct: f64) {
-    if pct <= 0.0 {
-        return;
-    }
-    let progress = gtk::ProgressBar::new();
-    progress.set_fraction(pct / 100.0);
-    progress.set_show_text(false);
-    progress.set_size_request(width, MEDIA_CARD_RADIUS);
-    progress.set_halign(gtk::Align::Fill);
-    progress.set_valign(gtk::Align::End);
-    progress.set_hexpand(true);
-    progress.set_vexpand(false);
-    progress.add_css_class("media-card-progress");
-    frame.add_overlay(&progress);
-    frame.set_clip_overlay(&progress, true);
-}
-
-/// A landscape home card: 16:9 rounded thumbnail with an optional progress
-/// bar overlapping its bottom edge, plus centered title and subtitle lines.
-pub fn build_landscape(
-    api: &Api,
-    item: &BaseItemDto,
-    title_text: &str,
-    subtitle_text: &str,
-    width: i32,
-    show_progress: bool,
-    navigate: Option<Navigate>,
-    play: Option<Play>,
-) -> MediaCard {
-    build_landscape_internal(
-        api,
-        item,
-        title_text,
-        subtitle_text,
-        width,
-        show_progress,
-        navigate,
-        play,
-        None,
-        false,
-    )
-}
-
-pub fn build_landscape_with_episode_images(
-    api: &Api,
-    item: &BaseItemDto,
-    title_text: &str,
-    subtitle_text: &str,
-    width: i32,
-    show_progress: bool,
-    navigate: Option<Navigate>,
-    play: Option<Play>,
-    use_episode_images: bool,
-) -> gtk::Box {
-    let image_item_id = (!use_episode_images)
-        .then(|| item.series_id.clone())
-        .flatten();
-    build_landscape_internal(
-        api,
-        item,
-        title_text,
-        subtitle_text,
-        width,
-        show_progress,
-        navigate,
-        play,
-        image_item_id,
-        !use_episode_images && item.series_id.is_some(),
-    )
-    .widget
-}
-
-fn build_landscape_internal(
-    api: &Api,
-    item: &BaseItemDto,
-    title_text: &str,
-    subtitle_text: &str,
-    width: i32,
-    show_progress: bool,
-    navigate: Option<Navigate>,
-    play: Option<Play>,
-    image_item_id: Option<String>,
-    series_thumbnail: bool,
-) -> MediaCard {
-    ensure_landscape_css();
-    let image = AsyncImage::new();
-    let picture = image.picture.clone();
-    let height = (width as f32 * 9.0 / 16.0) as i32;
-    picture.set_content_fit(gtk::ContentFit::Cover);
-    picture.add_css_class("media-card-image");
-
-    let frame = rounded_image_frame(&picture, width, height);
-    frame.add_css_class("media-card-frame");
-    frame.set_overflow(gtk::Overflow::Hidden);
-    frame.set_size_request(width, height);
-    frame.set_halign(gtk::Align::Start);
-    frame.set_hexpand(false);
-    let progress_pct = show_progress
-        .then(|| item.user_data.as_ref()?.played_percentage)
-        .flatten()
-        .map(|pct| pct.clamp(0.0, 100.0));
-
-    let title = gtk::Label::new(Some(title_text));
-    title.set_xalign(0.5);
-    title.set_wrap(false);
-    title.set_width_chars(1);
-    title.set_max_width_chars(1);
-    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    title.set_hexpand(true);
-    title.set_halign(gtk::Align::Fill);
-    let hover_shade = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    hover_shade.add_css_class("media-card-hover-shade");
-    hover_shade.set_hexpand(true);
-    hover_shade.set_vexpand(true);
-    frame.add_overlay(&hover_shade);
-    let play_button = gtk::Button::from_icon_name("media-playback-start-symbolic");
-    play_button.add_css_class("media-card-play");
-    play_button.add_css_class("circular");
-    play_button.set_halign(gtk::Align::Center);
-    play_button.set_valign(gtk::Align::Center);
-    let image_play = play.clone();
-    if let Some(play) = play {
-        let item_id = item.id.clone().unwrap_or_default();
-        let item_name = item.name.clone().unwrap_or_default();
-        let item_type = item.item_type().to_string();
-        play_button
-            .connect_clicked(move |_| play(item_id.clone(), item_name.clone(), item_type.clone()));
-    } else {
-        play_button.set_visible(false);
-    }
-    frame.add_overlay(&play_button);
-    if let Some(pct) = progress_pct {
-        add_progress_overlay(&frame, width, pct);
-    }
-    let watched = WatchedIndicator::add_to(&frame, fully_watched(item));
-    let image_button = gtk::Button::new();
-    image_button.set_child(Some(&frame));
-    image_button.set_has_frame(false);
-    image_button.add_css_class("flat");
-    image_button.add_css_class("media-card-image-button");
-    image_button.set_cursor_from_name(Some("pointer"));
-    image_button.set_size_request(width, height);
-    if let Some(play) = image_play {
-        let item_id = item.id.clone().unwrap_or_default();
-        let item_name = item.name.clone().unwrap_or_default();
-        let item_type = item.item_type().to_string();
-        image_button
-            .connect_clicked(move |_| play(item_id.clone(), item_name.clone(), item_type.clone()));
-    }
-
-    let boxed = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    boxed.set_size_request(width, -1);
-    boxed.set_halign(gtk::Align::Start);
-    boxed.set_hexpand(false);
-    boxed.append(&image_button);
-    let title_button = gtk::Button::new();
-    title_button.set_has_frame(false);
-    title_button.add_css_class("flat");
-    title_button.add_css_class("media-card-title");
-    title_button.set_size_request(width, -1);
-    title_button.set_halign(gtk::Align::Fill);
-    title_button.set_cursor_from_name(Some("pointer"));
-    title_button.set_child(Some(&title));
-    if let Some(navigate) = navigate {
-        let item_id = item.id.clone().unwrap_or_default();
-        let item_name = item.name.clone().unwrap_or_default();
-        let item_type = item.item_type().to_string();
-        title_button.connect_clicked(move |_| {
-            navigate(item_id.clone(), item_name.clone(), item_type.clone());
-        });
-    }
-    boxed.append(&title_button);
-    if !subtitle_text.is_empty() {
-        let subtitle = gtk::Label::new(Some(subtitle_text));
-        subtitle.set_xalign(0.5);
-        subtitle.set_wrap(false);
-        subtitle.set_width_chars(1);
-        subtitle.set_max_width_chars(1);
-        subtitle.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        subtitle.set_hexpand(true);
-        subtitle.set_halign(gtk::Align::Fill);
-        subtitle.add_css_class("dim-label");
-        subtitle.add_css_class("media-card-subtitle");
-        boxed.append(&subtitle);
-    }
-
-    let item_id = image_item_id.unwrap_or_else(|| item.id.clone().unwrap_or_default());
-    let (kind, tag) = if series_thumbnail {
-        ("Thumb", None)
-    } else if item_id != item.id.clone().unwrap_or_default() {
-        ("Primary", None)
-    } else {
-        match item.image_tag("Thumb") {
-            Some(tag) => ("Thumb", Some(tag)),
-            None => ("Primary", item.display_image_tag()),
-        }
-    };
-    image.load_item_image(api, &item_id, kind, tag, (width * 2) as u32);
-
-    MediaCard {
-        widget: boxed,
-        watched,
     }
 }

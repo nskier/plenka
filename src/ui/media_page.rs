@@ -1,12 +1,15 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
-use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 
 use adw::{glib, gtk, prelude::*};
 use gtk::subclass::prelude::*;
 
-use crate::api::{Api, models::BaseItemDto};
 use super::async_image::AsyncImage;
+use crate::api::{models::BaseItemDto, Api};
 
 pub enum PageLayout {
     Text,
@@ -42,12 +45,14 @@ struct PageState {
 }
 
 impl Drop for PageState {
-    fn drop(&mut self) { self.epoch.fetch_add(1, Ordering::SeqCst); }
+    fn drop(&mut self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 impl MediaPage {
     pub fn new(heading: &gtk::Box, body: &gtk::Box, layout: PageLayout) -> Self {
-        ensure_styles();
+        crate::ui::style::ensure_registered();
         heading.add_css_class("media-page-lead");
         heading.set_valign(gtk::Align::Start);
         body.add_css_class("media-page-sections");
@@ -61,7 +66,10 @@ impl MediaPage {
         document.append(heading);
         document.append(body);
         let clamp = adw::Clamp::new();
-        let width = match &layout { PageLayout::Text => 730, PageLayout::Illustrated(_) => 1100 };
+        let width = match &layout {
+            PageLayout::Text => 730,
+            PageLayout::Illustrated(_) => 1100,
+        };
         clamp.set_maximum_size(width);
         clamp.set_tightening_threshold(width);
         clamp.set_child(Some(&document));
@@ -86,21 +94,43 @@ impl MediaPage {
         widget.set_hexpand(true);
         widget.set_vexpand(true);
         widget.set_child(Some(&layers));
-        let small = adw::Breakpoint::new(adw::BreakpointCondition::parse("max-width: 600px").unwrap());
+        let small =
+            adw::Breakpoint::new(adw::BreakpointCondition::parse("max-width: 600px").unwrap());
         small.add_setter(&document, "margin-start", Some(&8i32.to_value()));
         small.add_setter(&document, "margin-end", Some(&8i32.to_value()));
-        small.add_setter(heading, "css-classes", Some(&vec!["media-page-lead", "compact"].to_value()));
-        small.add_setter(body, "css-classes", Some(&vec!["media-page-sections", "compact"].to_value()));
+        small.add_setter(
+            heading,
+            "css-classes",
+            Some(&["media-page-lead", "compact"].to_value()),
+        );
+        small.add_setter(
+            body,
+            "css-classes",
+            Some(&["media-page-sections", "compact"].to_value()),
+        );
         widget.add_breakpoint(small);
         if let PageLayout::Illustrated(artwork) = layout {
-            let compact = adw::Breakpoint::new(adw::BreakpointCondition::parse("max-width: 760px").unwrap());
-            compact.add_setter(heading, "orientation", Some(&gtk::Orientation::Vertical.to_value()));
+            let compact =
+                adw::Breakpoint::new(adw::BreakpointCondition::parse("max-width: 760px").unwrap());
+            compact.add_setter(
+                heading,
+                "orientation",
+                Some(&gtk::Orientation::Vertical.to_value()),
+            );
             compact.add_setter(&artwork, "visible-child-name", Some(&"narrow".to_value()));
             widget.add_breakpoint(compact);
         }
-        Self { widget, scroll, state: Rc::new(PageState {
-            background, image, epoch: Arc::new(AtomicU64::new(0)), identity: RefCell::new(None), source: RefCell::new(None),
-        }) }
+        Self {
+            widget,
+            scroll,
+            state: Rc::new(PageState {
+                background,
+                image,
+                epoch: Arc::new(AtomicU64::new(0)),
+                identity: RefCell::new(None),
+                source: RefCell::new(None),
+            }),
+        }
     }
 
     pub fn begin(&self, api: &Api, item_id: &str) -> PageLoad {
@@ -114,28 +144,55 @@ impl MediaPage {
             self.scroll.vadjustment().set_value(0.0);
         }
         let epoch = self.state.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        PageLoad { epoch, session, current: self.state.epoch.clone() }
+        PageLoad {
+            epoch,
+            session,
+            current: self.state.epoch.clone(),
+        }
     }
 
     pub fn set_item(&self, api: &Api, item: &BaseItemDto) {
-        if !self.state.identity.borrow().as_ref().is_some_and(|(generation, _)| *generation == api.generation()) { return; }
+        if !self
+            .state
+            .identity
+            .borrow()
+            .as_ref()
+            .is_some_and(|(generation, _)| *generation == api.generation())
+        {
+            return;
+        }
         let source = backdrop_source(item);
-        if *self.state.source.borrow() == source { return; }
+        if *self.state.source.borrow() == source {
+            return;
+        }
         self.state.image.clear();
         if let Some((id, tag)) = &source {
-            self.state.image.load_item_image(api, id, "Backdrop", tag.clone(), 1600);
+            self.state
+                .image
+                .load_item_image(api, id, "Backdrop", tag.clone(), 1600);
         }
         *self.state.source.borrow_mut() = source;
     }
 }
 
 fn backdrop_source(item: &BaseItemDto) -> Option<(String, Option<String>)> {
-    let first_tag = |tags: &Option<Vec<String>>| tags.as_ref().and_then(|tags| tags.iter().find(|tag| !tag.is_empty()).cloned());
+    let first_tag = |tags: &Option<Vec<String>>| {
+        tags.as_ref()
+            .and_then(|tags| tags.iter().find(|tag| !tag.is_empty()).cloned())
+    };
     let own_tag = first_tag(&item.backdrop_image_tags).or_else(|| item.image_tag("Backdrop"));
     if own_tag.is_some() {
-        return item.id.as_ref().filter(|id| !id.is_empty()).map(|id| (id.clone(), own_tag));
+        return item
+            .id
+            .as_ref()
+            .filter(|id| !id.is_empty())
+            .map(|id| (id.clone(), own_tag));
     }
-    if let Some(id) = item.parent_backdrop_item_id.as_ref().filter(|id| !id.is_empty()) {
+    if let Some(id) = item
+        .parent_backdrop_item_id
+        .as_ref()
+        .filter(|id| !id.is_empty())
+    {
         return Some((id.clone(), first_tag(&item.parent_backdrop_image_tags)));
     }
     let id = item.series_id.as_ref().or(item.id.as_ref())?.clone();
@@ -159,7 +216,9 @@ mod background_imp {
     }
     impl ObjectImpl for PageBackground {}
     impl WidgetImpl for PageBackground {
-        fn measure(&self, _: gtk::Orientation, _: i32) -> (i32, i32, i32, i32) { (0, 0, -1, -1) }
+        fn measure(&self, _: gtk::Orientation, _: i32) -> (i32, i32, i32, i32) {
+            (0, 0, -1, -1)
+        }
         fn size_allocate(&self, width: i32, _: i32, _: i32) {
             let target = (f64::from((width - 1500).max(0)) / 320.0).clamp(0.0, 1.0);
             if let Some(animation) = self.animation.get() {
@@ -178,9 +237,13 @@ mod background_imp {
             let color = obj.color();
             let bounds = gtk::graphene::Rect::new(0.0, 0.0, width, height);
             snapshot.append_color(&color, &bounds);
-            let Some(paintable) = self.picture.get().and_then(|picture| picture.paintable()) else { return; };
+            let Some(paintable) = self.picture.get().and_then(|picture| picture.paintable()) else {
+                return;
+            };
             let (iw, ih) = (paintable.intrinsic_width(), paintable.intrinsic_height());
-            if iw <= 0 || ih <= 0 || width <= 0.0 || height <= 0.0 { return; }
+            if iw <= 0 || ih <= 0 || width <= 0.0 || height <= 0.0 {
+                return;
+            }
             let image_width = width.min(1500.0);
             let image_height = image_width * ih as f32 / iw as f32;
             let x = (width - image_width) / 2.0;
@@ -196,10 +259,15 @@ mod background_imp {
             clear.set_alpha(0.0);
             snapshot.append_linear_gradient(
                 &gtk::graphene::Rect::new(x, visible * 0.5, image_width, visible * 0.5),
-                &gtk::graphene::Point::new(x, visible * 0.5), &gtk::graphene::Point::new(x, visible),
-                &[gtk::gsk::ColorStop::new(0.0, clear), gtk::gsk::ColorStop::new(1.0, color)],
+                &gtk::graphene::Point::new(x, visible * 0.5),
+                &gtk::graphene::Point::new(x, visible),
+                &[
+                    gtk::gsk::ColorStop::new(0.0, clear),
+                    gtk::gsk::ColorStop::new(1.0, color),
+                ],
             );
-            let strength = (self.fade.get() as f32).min(((width - image_width).max(0.0) / 320.0).clamp(0.0, 1.0));
+            let strength = (self.fade.get() as f32)
+                .min(((width - image_width).max(0.0) / 320.0).clamp(0.0, 1.0));
             if strength > 0.0 {
                 let band = (image_width * 0.04).min(60.0) * strength;
                 let mut edge = color;
@@ -207,8 +275,12 @@ mod background_imp {
                 for (start, end) in [(x, x + band), (x + image_width, x + image_width - band)] {
                     snapshot.append_linear_gradient(
                         &gtk::graphene::Rect::new(start.min(end), 0.0, band, visible),
-                        &gtk::graphene::Point::new(start, 0.0), &gtk::graphene::Point::new(end, 0.0),
-                        &[gtk::gsk::ColorStop::new(0.0, edge), gtk::gsk::ColorStop::new(1.0, clear)],
+                        &gtk::graphene::Point::new(start, 0.0),
+                        &gtk::graphene::Point::new(end, 0.0),
+                        &[
+                            gtk::gsk::ColorStop::new(0.0, edge),
+                            gtk::gsk::ColorStop::new(1.0, clear),
+                        ],
                     );
                 }
             }
@@ -231,10 +303,17 @@ impl PageBackground {
         widget.set_vexpand(true);
         widget.imp().picture.set(picture.clone()).unwrap();
         let weak = widget.downgrade();
-        picture.connect_paintable_notify(move |_| { if let Some(widget) = weak.upgrade() { widget.queue_draw(); } });
+        picture.connect_paintable_notify(move |_| {
+            if let Some(widget) = weak.upgrade() {
+                widget.queue_draw();
+            }
+        });
         let weak = widget.downgrade();
         let target = adw::CallbackAnimationTarget::new(move |value| {
-            if let Some(widget) = weak.upgrade() { widget.imp().fade.set(value); widget.queue_draw(); }
+            if let Some(widget) = weak.upgrade() {
+                widget.imp().fade.set(value);
+                widget.queue_draw();
+            }
         });
         let animation = adw::TimedAnimation::new(&widget, 0.0, 0.0, 120, target);
         animation.set_easing(adw::Easing::EaseOutCubic);
@@ -251,7 +330,13 @@ mod artwork_imp {
         pub preferred_width: Cell<i32>,
     }
     impl Default for ArtworkFrame {
-        fn default() -> Self { Self { picture: OnceCell::new(), ratio: Cell::new(2.0 / 3.0), preferred_width: Cell::new(240) } }
+        fn default() -> Self {
+            Self {
+                picture: OnceCell::new(),
+                ratio: Cell::new(2.0 / 3.0),
+                preferred_width: Cell::new(240),
+            }
+        }
     }
     #[glib::object_subclass]
     impl ObjectSubclass for ArtworkFrame {
@@ -260,22 +345,41 @@ mod artwork_imp {
         type ParentType = gtk::Widget;
     }
     impl ObjectImpl for ArtworkFrame {
-        fn dispose(&self) { if let Some(picture) = self.picture.get() { if picture.parent().is_some() { picture.unparent(); } } }
+        fn dispose(&self) {
+            if let Some(picture) = self.picture.get() {
+                if picture.parent().is_some() {
+                    picture.unparent();
+                }
+            }
+        }
     }
     impl WidgetImpl for ArtworkFrame {
-        fn request_mode(&self) -> gtk::SizeRequestMode { gtk::SizeRequestMode::HeightForWidth }
+        fn request_mode(&self) -> gtk::SizeRequestMode {
+            gtk::SizeRequestMode::HeightForWidth
+        }
         fn measure(&self, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
-            if orientation == gtk::Orientation::Horizontal { (0, self.preferred_width.get(), -1, -1) }
-            else {
-                let width = if for_size < 0 { self.preferred_width.get() } else { for_size.min(self.preferred_width.get()) };
+            if orientation == gtk::Orientation::Horizontal {
+                (0, self.preferred_width.get(), -1, -1)
+            } else {
+                let width = if for_size < 0 {
+                    self.preferred_width.get()
+                } else {
+                    for_size.min(self.preferred_width.get())
+                };
                 let height = (width as f64 / self.ratio.get()).round() as i32;
                 (if for_size < 0 { 0 } else { height }, height, -1, -1)
             }
         }
-        fn size_allocate(&self, width: i32, height: i32, _: i32) { self.picture.get().unwrap().allocate(width, height, -1, None); }
+        fn size_allocate(&self, width: i32, height: i32, _: i32) {
+            self.picture
+                .get()
+                .unwrap()
+                .allocate(width, height, -1, None);
+        }
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
             let obj = self.obj();
-            let bounds = gtk::graphene::Rect::new(0.0, 0.0, obj.width() as f32, obj.height() as f32);
+            let bounds =
+                gtk::graphene::Rect::new(0.0, 0.0, obj.width() as f32, obj.height() as f32);
             snapshot.push_rounded_clip(&gtk::gsk::RoundedRect::from_rect(bounds, 8.0));
             obj.snapshot_child(self.picture.get().unwrap(), snapshot);
             snapshot.pop();
@@ -290,7 +394,7 @@ glib::wrapper! {
 
 impl ArtworkFrame {
     pub fn new(picture: &gtk::Picture) -> Self {
-        ensure_styles();
+        crate::ui::style::ensure_registered();
         let widget: Self = glib::Object::new();
         widget.add_css_class("media-page-artwork");
         widget.set_halign(gtk::Align::Start);
@@ -304,24 +408,11 @@ impl ArtworkFrame {
 
     pub fn set_shape(&self, width: i32, ratio: f64) {
         self.imp().preferred_width.set(width.max(1));
-        self.imp().ratio.set(if ratio.is_finite() && ratio > 0.0 { ratio } else { 2.0 / 3.0 });
+        self.imp().ratio.set(if ratio.is_finite() && ratio > 0.0 {
+            ratio
+        } else {
+            2.0 / 3.0
+        });
         self.queue_resize();
     }
-}
-
-fn ensure_styles() {
-    static DONE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    DONE.get_or_init(|| {
-        let provider = gtk::CssProvider::new();
-        provider.load_from_string(
-            ".media-page-background { color: @window_bg_color; }
-             .media-page-scroll, .media-page-scroll > viewport { background: transparent; }
-             .media-page-lead { background: alpha(@window_bg_color, 0.82); border-radius: 12px; padding: 20px; }
-             .media-page-sections { background: alpha(@window_bg_color, 0.97); border-radius: 12px; padding: 20px; }
-             .media-page-lead.compact, .media-page-sections.compact { padding: 12px; }
-             .media-page-artwork { border-radius: 8px; background: alpha(@window_fg_color, 0.06); }
-             .media-page-title { padding: 0; border: 0; background: transparent; box-shadow: none; }"
-        );
-        if let Some(display) = gtk::gdk::Display::default() { gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION); }
-    });
 }

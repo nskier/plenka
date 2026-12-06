@@ -1,14 +1,14 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
-use adw::glib;
 use adw::gtk;
 use adw::gtk::prelude::*;
-use async_channel::bounded;
 
+use crate::api::models::BaseItemDto;
 use crate::api::Api;
-use crate::ui::card;
-use crate::ui::runtime;
+use crate::ui::card::{self, CardAspect, CardImageSource, CardOptions};
+use crate::ui::task::{TaskGroup, TaskGroupWeak, TaskSlot};
 use crate::ui::{Navigate, Play};
 
 const LANDSCAPE_WIDTH: i32 = 360;
@@ -19,30 +19,129 @@ pub const NEXT_SECTION: &str = "next-up";
 pub struct HomeView {
     pub widget: gtk::Box,
     api: Api,
-    sections: gtk::Box,
+    layout: HomeLayoutState,
     continue_shelf: Shelf,
     next_shelf: Shelf,
-    section_order: Rc<RefCell<Vec<String>>>,
-    hidden_sections: Rc<RefCell<Vec<String>>>,
-    refresh_generation: Rc<Cell<u64>>,
-    navigate: RefCell<Option<Navigate>>,
-    play: RefCell<Option<Play>>,
-    use_episode_images: Cell<bool>,
+    continue_slot: TaskSlot,
+    next_slot: TaskSlot,
+    libraries_slot: TaskSlot,
+    shelf_tasks: TaskGroup,
+}
+
+#[derive(Clone)]
+struct HomeLayoutState {
+    sections: gtk::Box,
+    order: Rc<RefCell<Vec<String>>>,
+    hidden: Rc<RefCell<Vec<String>>>,
+    has_cards: Rc<RefCell<HashMap<String, bool>>>,
+    navigate: Rc<RefCell<Option<Navigate>>>,
+    play: Rc<RefCell<Option<Play>>>,
+    use_episode_images: Rc<Cell<bool>>,
+}
+
+impl HomeLayoutState {
+    fn apply(&self) {
+        let children = crate::ui::children(&self.sections);
+        let order = self.order.borrow();
+        let ordered =
+            crate::ui::order_by_saved(children, &order, |child, id| child.widget_name() == id);
+        let hidden = self.hidden.borrow();
+        let has_cards = self.has_cards.borrow();
+        let mut prev: Option<gtk::Widget> = None;
+        for child in ordered {
+            let name = child.widget_name();
+            let is_hidden = hidden.iter().any(|id| id == name.as_str());
+            let populated = has_cards.get(name.as_str()).copied().unwrap_or(false);
+            child.set_visible(!is_hidden && populated);
+            self.sections.reorder_child_after(&child, prev.as_ref());
+            prev = Some(child);
+        }
+    }
+
+    fn set_populated(&self, key: &str, populated: bool) {
+        self.has_cards
+            .borrow_mut()
+            .insert(key.to_string(), populated);
+    }
+
+    fn remove_latest(&self) {
+        let mut has_cards = self.has_cards.borrow_mut();
+        for child in crate::ui::children(&self.sections) {
+            let name = child.widget_name();
+            if name.starts_with("latest:") {
+                has_cards.remove(name.as_str());
+                self.sections.remove(&child);
+            }
+        }
+    }
 }
 
 struct Shelf {
     section: gtk::Box,
     cards: gtk::Box,
     spinner: gtk::Spinner,
+    key: String,
+}
+
+#[derive(Clone)]
+struct ShelfHandles {
+    section: gtk::Box,
+    cards: gtk::Box,
+    spinner: gtk::Spinner,
+    key: String,
+    layout: HomeLayoutState,
+}
+
+impl Shelf {
+    fn handles(&self, layout: &HomeLayoutState) -> ShelfHandles {
+        ShelfHandles {
+            section: self.section.clone(),
+            cards: self.cards.clone(),
+            spinner: self.spinner.clone(),
+            key: self.key.clone(),
+            layout: layout.clone(),
+        }
+    }
+}
+
+impl ShelfHandles {
+    fn start_loading(&self) {
+        self.spinner.start();
+        self.spinner.set_visible(true);
+    }
+
+    fn fill(&self, cards: impl Iterator<Item = gtk::Box>) {
+        for child in crate::ui::children(&self.cards) {
+            self.cards.remove(&child);
+        }
+        let mut count = 0usize;
+        for card in cards {
+            self.cards.append(&card);
+            count += 1;
+        }
+        self.spinner.stop();
+        self.spinner.set_visible(false);
+        self.layout.set_populated(&self.key, count > 0);
+        self.section.set_visible(count > 0);
+    }
+
+    fn finish_empty(&self) {
+        for child in crate::ui::children(&self.cards) {
+            self.cards.remove(&child);
+        }
+        self.spinner.stop();
+        self.spinner.set_visible(false);
+        self.layout.set_populated(&self.key, false);
+        self.section.set_visible(false);
+    }
 }
 
 impl HomeView {
     pub fn new(api: Api) -> Self {
         let sections = gtk::Box::new(gtk::Orientation::Vertical, 24);
-        let continue_shelf = make_shelf(&sections, "Continue Watching", false, 215);
-        continue_shelf.section.set_widget_name(CONTINUE_SECTION);
-        let next_shelf = make_shelf(&sections, "Next Up", true, 215);
-        next_shelf.section.set_widget_name(NEXT_SECTION);
+        let continue_shelf =
+            make_shelf(&sections, CONTINUE_SECTION, "Continue Watching", false, 215);
+        let next_shelf = make_shelf(&sections, NEXT_SECTION, "Next Up", true, 215);
         sections.set_vexpand(false);
 
         let scroller = gtk::ScrolledWindow::new();
@@ -60,267 +159,240 @@ impl HomeView {
         page.set_vexpand(true);
         page.append(&scroller);
 
+        let layout = HomeLayoutState {
+            sections,
+            order: Rc::new(RefCell::new(Vec::new())),
+            hidden: Rc::new(RefCell::new(Vec::new())),
+            has_cards: Rc::new(RefCell::new(HashMap::new())),
+            navigate: Rc::new(RefCell::new(None)),
+            play: Rc::new(RefCell::new(None)),
+            use_episode_images: Rc::new(Cell::new(false)),
+        };
+
         HomeView {
             widget: page,
             api,
-            sections,
+            layout,
             continue_shelf,
             next_shelf,
-            section_order: Rc::new(RefCell::new(Vec::new())),
-            hidden_sections: Rc::new(RefCell::new(Vec::new())),
-            refresh_generation: Rc::new(Cell::new(0)),
-            navigate: RefCell::new(None),
-            play: RefCell::new(None),
-            use_episode_images: Cell::new(false),
+            continue_slot: TaskSlot::new(),
+            next_slot: TaskSlot::new(),
+            libraries_slot: TaskSlot::new(),
+            shelf_tasks: TaskGroup::new(),
         }
     }
 
     pub fn set_open_item(&self, cb: Navigate) {
-        *self.navigate.borrow_mut() = Some(cb);
+        *self.layout.navigate.borrow_mut() = Some(cb);
     }
 
     pub fn set_play_item(&self, cb: Play) {
-        *self.play.borrow_mut() = Some(cb);
+        *self.layout.play.borrow_mut() = Some(cb);
     }
 
     pub fn set_section_preferences(&self, order: Vec<String>, hidden: Vec<String>) {
-        *self.section_order.borrow_mut() = order;
-        *self.hidden_sections.borrow_mut() = hidden;
-        apply_section_layout(&self.sections, &self.section_order, &self.hidden_sections);
+        *self.layout.order.borrow_mut() = order;
+        *self.layout.hidden.borrow_mut() = hidden;
+        self.layout.apply();
     }
 
     pub fn set_use_episode_images(&self, enabled: bool) {
-        self.use_episode_images.set(enabled);
-    }
-
-    fn navigator(&self) -> Option<Navigate> {
-        self.navigate.borrow().clone()
-    }
-
-    fn player(&self) -> Option<Play> {
-        self.play.borrow().clone()
+        self.layout.use_episode_images.set(enabled);
     }
 
     pub fn clear(&self) {
-        self.refresh_generation
-            .set(self.refresh_generation.get().wrapping_add(1));
+        self.continue_slot.cancel();
+        self.next_slot.cancel();
+        self.libraries_slot.cancel();
+        self.shelf_tasks.clear();
         for shelf in [&self.continue_shelf, &self.next_shelf] {
-            for child in crate::ui::children(&shelf.cards) {
-                shelf.cards.remove(&child);
-            }
-            shelf.snapshot().finish_empty();
+            shelf.handles(&self.layout).finish_empty();
         }
-        for child in crate::ui::children(&self.sections) {
-            if child.widget_name().starts_with("latest:") {
-                self.sections.remove(&child);
-            }
-        }
+        self.layout.remove_latest();
     }
 
     pub fn refresh(&self) {
-        let generation = self.refresh_generation.get().wrapping_add(1);
-        self.refresh_generation.set(generation);
-        self.continue_shelf.spinner.start();
-        self.continue_shelf.spinner.set_visible(true);
-        self.next_shelf.spinner.start();
-        self.next_shelf.spinner.set_visible(true);
-        self.refresh_continue_watching(generation);
-        self.refresh_next_up(generation);
-        self.refresh_libraries(generation);
+        self.shelf_tasks.clear();
+        self.layout.remove_latest();
+        self.refresh_continue_watching();
+        self.refresh_next_up();
+        self.refresh_libraries();
     }
 
-    fn refresh_continue_watching(&self, generation: u64) {
-        let api_fetch = self.api.clone();
+    fn refresh_continue_watching(&self) {
+        let handles = self.continue_shelf.handles(&self.layout);
+        handles.start_loading();
         let api_card = self.api.clone();
-        let shelf = self.continue_shelf.snapshot();
-        let current_generation = self.refresh_generation.clone();
-        let navigate = self.navigator();
-        let play = self.player();
-        let use_episode_images = self.use_episode_images.get();
-        let sections = self.sections.clone();
-        let order = self.section_order.clone();
-        let hidden = self.hidden_sections.clone();
-        let (tx, rx) = bounded(1);
-        runtime().spawn(async move {
-            let result = api_fetch.continue_watching(15).await;
-            let _ = tx.send(result).await;
-        });
-        glib::spawn_future_local(async move {
-            let items = match rx.recv().await {
-                Ok(Ok(items)) if current_generation.get() == generation => items,
-                _ => {
-                    if current_generation.get() == generation {
-                        shelf.finish_empty();
-                    }
-                    return;
-                }
-            };
-            if items.is_empty() {
-                shelf.finish_empty();
-                return;
-            }
-            shelf.fill(items.iter().map(|item| {
-                let (title, subtitle) = continue_texts(item);
-                home_card(
-                    &api_card,
-                    item,
-                    &title,
-                    &subtitle,
-                    true,
-                    navigate.clone(),
-                    play.clone(),
-                    use_episode_images,
-                )
-            }));
-            apply_section_layout(&sections, &order, &hidden);
-        });
+        let layout = self.layout.clone();
+        self.continue_slot.spawn_with(
+            &self.api,
+            |api, _, _| async move { api.continue_watching(15).await },
+            move |_, result| {
+                populate_landscape_shelf(&handles, &api_card, &layout, result, true);
+            },
+        );
     }
 
-    fn refresh_next_up(&self, generation: u64) {
-        let api_fetch = self.api.clone();
-        let api_card = api_fetch.clone();
-        let shelf = self.next_shelf.snapshot();
-        let current_generation = self.refresh_generation.clone();
-        let navigate = self.navigator();
-        let play = self.player();
-        let use_episode_images = self.use_episode_images.get();
-        let sections = self.sections.clone();
-        let order = self.section_order.clone();
-        let hidden = self.hidden_sections.clone();
-        let (tx, rx) = bounded(1);
-        runtime().spawn(async move {
-            let result = api_fetch.next_up(15).await;
-            let _ = tx.send(result).await;
-        });
-        glib::spawn_future_local(async move {
-            let items = match rx.recv().await {
-                Ok(Ok(items)) if current_generation.get() == generation => items,
-                _ => {
-                    if current_generation.get() == generation {
-                        shelf.finish_empty();
-                    }
+    fn refresh_next_up(&self) {
+        let handles = self.next_shelf.handles(&self.layout);
+        handles.start_loading();
+        let api_card = self.api.clone();
+        let layout = self.layout.clone();
+        self.next_slot.spawn_with(
+            &self.api,
+            |api, _, _| async move { api.next_up(15).await },
+            move |_, result| {
+                populate_landscape_shelf(&handles, &api_card, &layout, result, false);
+            },
+        );
+    }
+
+    fn refresh_libraries(&self) {
+        let api_card = self.api.clone();
+        let layout = self.layout.clone();
+        let shelf_tasks = self.shelf_tasks.downgrade();
+        self.libraries_slot.spawn_with(
+            &self.api,
+            |api, _, _| async move { api.views().await },
+            move |_, result| {
+                let Ok(views) = result else {
                     return;
+                };
+                for view in views {
+                    if !is_movie_or_show_library(&view) {
+                        continue;
+                    }
+                    let name = view.name.clone().unwrap_or_default();
+                    let view_id = view.id.clone().unwrap_or_default();
+                    if view_id.is_empty() {
+                        continue;
+                    }
+                    library_shelf(
+                        &api_card,
+                        &layout,
+                        &shelf_tasks,
+                        &view_id,
+                        &format!("Latest {name}"),
+                        view.collection_type.as_deref(),
+                    );
                 }
+            },
+        );
+    }
+}
+
+fn populate_landscape_shelf(
+    handles: &ShelfHandles,
+    api: &Api,
+    layout: &HomeLayoutState,
+    result: anyhow::Result<Vec<BaseItemDto>>,
+    is_continue: bool,
+) {
+    let Ok(items) = result else {
+        handles.finish_empty();
+        layout.apply();
+        return;
+    };
+    if items.is_empty() {
+        handles.finish_empty();
+        layout.apply();
+        return;
+    }
+    let navigate = layout.navigate.borrow().clone();
+    let play = layout.play.borrow().clone();
+    let use_episode_images = layout.use_episode_images.get();
+    handles.fill(items.iter().map(|item| {
+        let (title, subtitle) = if is_continue {
+            continue_texts(item)
+        } else {
+            next_up_texts(item)
+        };
+        card::build_card(CardOptions {
+            api,
+            item,
+            aspect: CardAspect::Landscape,
+            width: LANDSCAPE_WIDTH,
+            title: &title,
+            subtitle: &subtitle,
+            show_progress: is_continue,
+            navigate: navigate.clone(),
+            play: play.clone(),
+            image_source: CardImageSource::Landscape { use_episode_images },
+        })
+        .widget
+    }));
+    layout.apply();
+}
+
+fn library_shelf(
+    api: &Api,
+    layout: &HomeLayoutState,
+    shelf_tasks: &TaskGroupWeak,
+    library_id: &str,
+    shelf_title: &str,
+    collection_type: Option<&str>,
+) {
+    let key = format!("latest:{library_id}");
+    let shelf = make_shelf(&layout.sections, &key, shelf_title, true, 310);
+    let handles = shelf.handles(layout);
+    handles.start_loading();
+
+    let api_card = api.clone();
+    let layout = layout.clone();
+    let library_id = library_id.to_string();
+    let item_types = library_item_types(collection_type);
+    shelf_tasks.spawn_with(
+        api,
+        move |api, _, _| async move {
+            api.items(
+                Some(&library_id),
+                item_types,
+                true,
+                Some("DateCreated"),
+                Some("Descending"),
+                None,
+                None,
+                Some(15),
+            )
+            .await
+        },
+        move |_, result| {
+            let Ok(items) = result else {
+                handles.finish_empty();
+                layout.apply();
+                return;
             };
             if items.is_empty() {
-                shelf.finish_empty();
+                handles.finish_empty();
+                layout.apply();
                 return;
             }
-            shelf.fill(items.iter().map(|item| {
-                let title = item
-                    .series_name
-                    .clone()
-                    .unwrap_or_else(|| item.name.clone().unwrap_or_default());
-                let subtitle = format!(
-                    "{} - {}",
-                    card::episode_label(item),
-                    item.name.as_deref().unwrap_or("Episode")
-                );
-                home_card(
+            let navigate = layout.navigate.borrow().clone();
+            let play = layout.play.borrow().clone();
+            handles.fill(items.iter().map(|item| {
+                card::build(
                     &api_card,
                     item,
-                    &title,
-                    &subtitle,
+                    POSTER_WIDTH,
                     false,
                     navigate.clone(),
                     play.clone(),
-                    use_episode_images,
                 )
             }));
-            apply_section_layout(&sections, &order, &hidden);
-        });
-    }
-
-    fn refresh_libraries(&self, generation: u64) {
-        let api_fetch = self.api.clone();
-        let api_request = api_fetch.clone();
-        let sections = self.sections.clone();
-        let order = self.section_order.clone();
-        let hidden = self.hidden_sections.clone();
-        let current_generation = self.refresh_generation.clone();
-        let navigate = self.navigator();
-        let play = self.player();
-        for child in crate::ui::children(&sections) {
-            if child.widget_name().starts_with("latest:") {
-                sections.remove(&child);
-            }
-        }
-        let (tx, rx) = bounded(1);
-        runtime().spawn(async move {
-            let result = api_request.views().await;
-            let _ = tx.send(result).await;
-        });
-        glib::spawn_future_local(async move {
-            let views = match rx.recv().await {
-                Ok(Ok(views)) if current_generation.get() == generation => views,
-                _ => return,
-            };
-            for view in views {
-                if !is_movie_or_show_library(&view) {
-                    continue;
-                }
-                let name = view.name.clone().unwrap_or_default();
-                let view_id = view.id.clone().unwrap_or_default();
-                if view_id.is_empty() {
-                    continue;
-                }
-                library_shelf(
-                    &api_fetch,
-                    &sections,
-                    &view_id,
-                    &format!("Latest {name}"),
-                    view.collection_type.as_deref(),
-                    generation,
-                    current_generation.clone(),
-                    navigate.clone(),
-                    play.clone(),
-                    order.clone(),
-                    hidden.clone(),
-                );
-            }
-        });
-    }
+            layout.apply();
+        },
+    );
 }
 
-#[derive(Clone)]
-struct ShelfHandles {
-    section: gtk::Box,
-    cards: gtk::Box,
-    spinner: gtk::Spinner,
-}
-
-impl Shelf {
-    fn snapshot(&self) -> ShelfHandles {
-        ShelfHandles {
-            section: self.section.clone(),
-            cards: self.cards.clone(),
-            spinner: self.spinner.clone(),
-        }
-    }
-}
-
-impl ShelfHandles {
-    fn fill(&self, cards: impl Iterator<Item = gtk::Box>) {
-        for child in crate::ui::children(&self.cards) {
-            self.cards.remove(&child);
-        }
-        for card in cards {
-            self.cards.append(&card);
-        }
-        self.spinner.stop();
-        self.spinner.set_visible(false);
-        self.section.set_visible(true);
-    }
-
-    fn finish_empty(&self) {
-        self.spinner.stop();
-        self.spinner.set_visible(false);
-        self.section.set_visible(false);
-    }
-}
-
-fn make_shelf(parent: &gtk::Box, title: &str, with_arrows: bool, min_height: i32) -> Shelf {
+fn make_shelf(
+    parent: &gtk::Box,
+    key: &str,
+    title: &str,
+    with_arrows: bool,
+    min_height: i32,
+) -> Shelf {
     let section = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    section.set_widget_name(key);
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let label = gtk::Label::new(Some(title));
     label.set_xalign(0.0);
@@ -351,10 +423,18 @@ fn make_shelf(parent: &gtk::Box, title: &str, with_arrows: bool, min_height: i32
         next.add_css_class("flat");
         next.set_tooltip_text(Some("Scroll right"));
         next.set_valign(gtk::Align::Center);
-        let scroller_clone = scroller.clone();
-        previous.connect_clicked(move |_| scroll_step(&scroller_clone, false));
-        let scroller_clone = scroller.clone();
-        next.connect_clicked(move |_| scroll_step(&scroller_clone, true));
+        let scroller_weak = scroller.downgrade();
+        previous.connect_clicked(move |_| {
+            if let Some(scroller) = scroller_weak.upgrade() {
+                scroll_step(&scroller, false);
+            }
+        });
+        let scroller_weak = scroller.downgrade();
+        next.connect_clicked(move |_| {
+            if let Some(scroller) = scroller_weak.upgrade() {
+                scroll_step(&scroller, true);
+            }
+        });
         header.append(&previous);
         header.append(&next);
     }
@@ -366,6 +446,7 @@ fn make_shelf(parent: &gtk::Box, title: &str, with_arrows: bool, min_height: i32
         section,
         cards,
         spinner,
+        key: key.to_string(),
     }
 }
 
@@ -381,169 +462,36 @@ fn scroll_step(scroller: &gtk::ScrolledWindow, forward: bool) {
     adjustment.set_value(value.clamp(adjustment.lower(), upper));
 }
 
-fn home_card(
-    api: &Api,
-    item: &crate::api::models::BaseItemDto,
-    title: &str,
-    subtitle: &str,
-    show_progress: bool,
-    navigate: Option<Navigate>,
-    play: Option<Play>,
-    use_episode_images: bool,
-) -> gtk::Box {
-    card::build_landscape_with_episode_images(
-        api,
-        item,
-        title,
-        subtitle,
-        LANDSCAPE_WIDTH,
-        show_progress,
-        navigate,
-        play,
-        use_episode_images,
-    )
+fn next_up_texts(item: &BaseItemDto) -> (String, String) {
+    let title = item
+        .series_name
+        .clone()
+        .unwrap_or_else(|| item.name.clone().unwrap_or_default());
+    let subtitle = format!(
+        "{} - {}",
+        card::episode_label(item),
+        item.name.as_deref().unwrap_or("Episode")
+    );
+    (title, subtitle)
 }
 
-fn continue_texts(item: &crate::api::models::BaseItemDto) -> (String, String) {
+fn continue_texts(item: &BaseItemDto) -> (String, String) {
     if item.item_type() == "Episode" {
-        let title = item
-            .series_name
-            .clone()
-            .unwrap_or_else(|| item.name.clone().unwrap_or_default());
-        let subtitle = format!(
-            "{} - {}",
-            card::episode_label(item),
-            item.name.as_deref().unwrap_or("Episode")
-        );
-        (title, subtitle)
+        next_up_texts(item)
     } else {
         (item.name.clone().unwrap_or_default(), year_text(item))
     }
 }
 
-fn year_text(item: &crate::api::models::BaseItemDto) -> String {
+fn year_text(item: &BaseItemDto) -> String {
     item.production_year
         .map(|year| year.to_string())
         .unwrap_or_default()
 }
 
-fn library_shelf(
-    api: &Api,
-    shelves: &gtk::Box,
-    library_id: &str,
-    shelf_title: &str,
-    collection_type: Option<&str>,
-    generation: u64,
-    current_generation: Rc<Cell<u64>>,
-    navigate: Option<Navigate>,
-    play: Option<Play>,
-    order: Rc<RefCell<Vec<String>>>,
-    hidden: Rc<RefCell<Vec<String>>>,
-) {
-    let shelf = make_shelf(shelves, shelf_title, true, 310);
-    shelf
-        .section
-        .set_widget_name(&format!("latest:{library_id}"));
-    let handles = shelf.snapshot();
-    handles.spinner.start();
-    handles.spinner.set_visible(true);
-
-    let api = api.clone();
-    let api_card = api.clone();
-    let library_id = library_id.to_string();
-    let item_types = library_item_types(collection_type);
-    let sections = shelves.clone();
-    let (tx, rx) = bounded(1);
-    runtime().spawn(async move {
-        let result = api
-            .items(
-                Some(&library_id),
-                item_types,
-                true,
-                Some("DateCreated"),
-                Some("Descending"),
-                None,
-                None,
-                Some(15),
-            )
-            .await;
-        let _ = tx.send(result).await;
-    });
-    glib::spawn_future_local(async move {
-        let items = match rx.recv().await {
-            Ok(Ok(items)) if current_generation.get() == generation => items,
-            _ => {
-                if current_generation.get() == generation {
-                    handles.finish_empty();
-                    apply_section_layout(&sections, &order, &hidden);
-                }
-                return;
-            }
-        };
-        if items.is_empty() {
-            handles.finish_empty();
-            apply_section_layout(&sections, &order, &hidden);
-            return;
-        }
-        handles.fill(items.iter().map(|item| {
-            let tile = card::build(
-                &api_card,
-                item,
-                POSTER_WIDTH,
-                false,
-                navigate.clone(),
-                play.clone(),
-            );
-            tile
-        }));
-        apply_section_layout(&sections, &order, &hidden);
-    });
-}
-
-fn apply_section_layout(
-    sections: &gtk::Box,
-    order: &Rc<RefCell<Vec<String>>>,
-    hidden: &Rc<RefCell<Vec<String>>>,
-) {
-    let children = crate::ui::children(sections);
-    let mut remaining = children.clone();
-    let mut ordered = Vec::with_capacity(children.len());
-    for id in order.borrow().iter() {
-        if let Some(index) = remaining
-            .iter()
-            .position(|child| child.widget_name() == id.as_str())
-        {
-            ordered.push(remaining.remove(index));
-        }
-    }
-    ordered.extend(remaining);
-    for child in &children {
-        sections.remove(child);
-    }
-    let hidden = hidden.borrow();
-    for child in ordered {
-        let is_hidden = hidden.iter().any(|id| id == child.widget_name().as_str());
-        child.set_visible(!is_hidden && section_has_cards(&child));
-        sections.append(&child);
-    }
-}
-
-fn section_has_cards(section: &gtk::Widget) -> bool {
-    let Some(scroller) = section.last_child() else {
-        return false;
-    };
-    let Ok(scroller) = scroller.downcast::<gtk::ScrolledWindow>() else {
-        return false;
-    };
-    let Some(cards) = scroller.child() else {
-        return false;
-    };
-    cards.observe_children().n_items() > 0
-}
-
 /// Latest shelves cover only movies and shows; collections and other video
 /// libraries are reachable through the topbar instead.
-fn is_movie_or_show_library(view: &crate::api::models::BaseItemDto) -> bool {
+fn is_movie_or_show_library(view: &BaseItemDto) -> bool {
     matches!(
         view.collection_type
             .as_deref()
