@@ -11,8 +11,9 @@ use super::media_page::{
     HeroTitle, MediaPage,
 };
 use super::season::{CompactThumbnails, EpisodeRowMedia};
-use crate::api::models::BaseItemDto;
+use crate::api::models::{BaseItemDto, UserDataChangeItem};
 use crate::api::Api;
+use crate::ui::detail::DetailSeed;
 use crate::ui::media::{fully_watched, WatchedIndicator};
 use crate::ui::series::{SeriesCommonWidgets, SeriesController, SeriesHost, SeriesProgress};
 use crate::ui::{Navigate, Play};
@@ -242,6 +243,14 @@ impl SeriesView {
 
     pub fn refresh(&self, series_id: &str, name: &str) {
         self.inner.refresh(series_id, name);
+    }
+
+    pub(crate) fn episode_seed(&self, episode_id: &str) -> Option<DetailSeed> {
+        self.inner.episode_seed(episode_id)
+    }
+
+    pub fn apply_user_data_updates(&self, updates: &[UserDataChangeItem]) -> bool {
+        self.inner.apply_user_data_updates(updates)
     }
 }
 

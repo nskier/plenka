@@ -4,7 +4,6 @@ use std::rc::Rc;
 use adw::glib;
 use adw::gtk;
 use adw::gtk::prelude::*;
-use async_channel::bounded;
 
 use super::media_page::{
     meta_chip, meta_chip_accent, meta_separator, ArtworkFrame, MediaPage, PageLayout,
@@ -13,7 +12,8 @@ use crate::api::models::BaseItemDto;
 use crate::api::Api;
 use crate::ui::async_image::AsyncImage;
 use crate::ui::media::{fully_watched, rounded_image_frame, WatchedIndicator};
-use crate::ui::{card, runtime, Navigate};
+use crate::ui::season::{RenderedSeason, SeasonBundle};
+use crate::ui::{card, Navigate};
 
 struct ThumbnailEntry {
     frame: glib::WeakRef<gtk::Overlay>,
@@ -97,6 +97,7 @@ pub struct SeasonView {
     episodes: gtk::ListBox,
     spinner: gtk::Spinner,
     navigate: Rc<RefCell<Option<Navigate>>>,
+    rendered: RenderedSeason,
 }
 
 impl SeasonView {
@@ -229,6 +230,7 @@ impl SeasonView {
             episodes,
             spinner,
             navigate,
+            rendered: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -237,40 +239,35 @@ impl SeasonView {
     }
 
     pub fn load(&self, season_id: &str, name: &str) {
-        let load = self.page.begin(&self.api, season_id);
-        self.title.set_text(name);
-        self.breadcrumb.set_visible(false);
-        *self.series_target.borrow_mut() = None;
-        for child in crate::ui::children(&self.meta_chips) {
-            self.meta_chips.remove(&child);
-        }
-        self.meta_chips.set_visible(false);
-        self.episodes_summary.set_text("");
-        self.poster.clear();
-        self.spinner.start();
-        self.compact_thumbs.clear();
-        clear_list(&self.episodes);
+        self.load_internal(season_id, name, false);
+    }
 
-        let api = self.api.clone();
-        let season_id = season_id.to_string();
-        let (tx, rx) = bounded(1);
-        runtime().spawn(async move {
-            let result = async {
-                let season = api.item(&season_id, crate::api::FIELD_DETAIL).await?;
-                let series_id = season
-                    .series_id
-                    .clone()
-                    .or_else(|| season.parent_id.clone())
-                    .ok_or_else(|| anyhow::anyhow!("season is missing its series ID"))?;
-                let (series, episodes) = tokio::try_join!(
-                    api.item(&series_id, crate::api::FIELD_DETAIL),
-                    api.episodes(&series_id, Some(&season_id)),
-                )?;
-                Ok::<_, anyhow::Error>((season, series, episodes))
+    pub fn refresh(&self, season_id: &str, name: &str) {
+        self.load_internal(season_id, name, true);
+    }
+
+    fn load_internal(&self, season_id: &str, name: &str, force_refresh: bool) {
+        let load = self.page.begin(&self.api, season_id);
+        let same_season = self
+            .rendered
+            .borrow()
+            .as_ref()
+            .is_some_and(|(sid, _)| sid == season_id);
+        if !force_refresh || !same_season {
+            *self.rendered.borrow_mut() = None;
+            self.title.set_text(name);
+            self.breadcrumb.set_visible(false);
+            *self.series_target.borrow_mut() = None;
+            for child in crate::ui::children(&self.meta_chips) {
+                self.meta_chips.remove(&child);
             }
-            .await;
-            let _ = tx.send(result).await;
-        });
+            self.meta_chips.set_visible(false);
+            self.episodes_summary.set_text("");
+            self.poster.clear();
+            self.compact_thumbs.clear();
+            clear_list(&self.episodes);
+        }
+        self.spinner.start();
 
         let api = self.api.clone();
         let title = self.title.clone();
@@ -281,21 +278,14 @@ impl SeasonView {
         let episodes_summary = self.episodes_summary.clone();
         let poster = self.poster.clone();
         let episodes_list = self.episodes.clone();
-        let spinner = self.spinner.clone();
         let navigate = self.navigate.borrow().clone();
         let page = self.page.clone();
         let compact_thumbs = self.compact_thumbs.clone();
-        glib::spawn_future_local(async move {
-            let Ok(result) = rx.recv().await else {
-                return;
-            };
-            if !load.is_current(&api) {
-                return;
-            }
-            spinner.stop();
-            let Ok((season, series, mut episodes)) = result else {
-                return;
-            };
+        let render = move |SeasonBundle {
+                               season,
+                               series,
+                               episodes,
+                           }: SeasonBundle| {
             page.set_item(&api, &series);
             let series_name = series.name.as_deref().unwrap_or_default();
             if let Some(series_id) = series.id.as_deref().filter(|id| !id.is_empty()) {
@@ -313,17 +303,23 @@ impl SeasonView {
                 .unwrap_or(series_name);
             title.set_text(season_name);
 
-            if let Some(id) = season
-                .id
-                .as_deref()
-                .filter(|_| season.image_tag("Primary").is_some())
-            {
-                poster.load_item_image(&api, id, "Primary", season.image_tag("Primary"), 420);
-            } else if let Some(id) = series.id.as_deref() {
-                poster.load_item_image(&api, id, "Primary", series.image_tag("Primary"), 420);
+            if let (Some(id), Some(tag)) = (
+                season.id.as_deref().filter(|id| !id.is_empty()),
+                season.image_tag("Primary"),
+            ) {
+                poster.load_item_image(&api, id, "Primary", Some(tag), 420);
+            } else if let (Some(id), Some(tag)) = (
+                series.id.as_deref().filter(|id| !id.is_empty()),
+                series.image_tag("Primary"),
+            ) {
+                poster.load_item_image(&api, id, "Primary", Some(tag), 420);
+            } else {
+                poster.clear();
             }
 
-            episodes.sort_by_key(|episode| episode.index_number.unwrap_or(0));
+            for child in crate::ui::children(&meta_chips) {
+                meta_chips.remove(&child);
+            }
             let watched_count = episodes.iter().filter(|ep| fully_watched(ep)).count();
             let total = episodes.len();
             if total > 0 {
@@ -346,8 +342,13 @@ impl SeasonView {
                 }
                 meta_chips.set_visible(true);
                 episodes_summary.set_text(&format!("{watched_count} of {total} watched"));
+            } else {
+                meta_chips.set_visible(false);
+                episodes_summary.set_text("");
             }
 
+            compact_thumbs.clear();
+            clear_list(&episodes_list);
             let image_width = episode_image_width(&episodes);
             let image_aspect_ratio = episode_image_aspect_ratio(&episodes);
             for episode in episodes {
@@ -365,7 +366,16 @@ impl SeasonView {
                 );
                 episodes_list.append(&row);
             }
-        });
+        };
+        crate::ui::season::run_season_load(
+            &self.api,
+            season_id,
+            force_refresh,
+            self.spinner.clone(),
+            self.rendered.clone(),
+            move |api| load.is_current(api),
+            render,
+        );
     }
 }
 
@@ -544,8 +554,12 @@ pub(super) fn episode_row(
     row.set_activatable(false);
     row.set_selectable(false);
     row.set_child(Some(&row_content));
-    let id = episode.id.clone().unwrap_or_default();
-    image.load_item_image(api, &id, "Primary", episode.image_tag("Primary"), 360);
+    if let (Some(id), Some(tag)) = (
+        episode.id.as_deref().filter(|id| !id.is_empty()),
+        episode.image_tag("Primary"),
+    ) {
+        image.load_item_image(api, id, "Primary", Some(tag), 360);
+    }
     row
 }
 

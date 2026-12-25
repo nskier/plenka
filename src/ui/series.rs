@@ -8,30 +8,20 @@ use adw::{glib, gtk, gtk::prelude::*};
 use async_channel::bounded;
 use tokio::task::AbortHandle;
 
-use crate::api::models::BaseItemDto;
+use crate::api::models::{jellyfin_ids_equal, BaseItemDto, UserDataChangeItem};
 use crate::api::{Api, Session};
 use crate::ui::cache::{self, CacheScope};
+use crate::ui::detail::DetailSeed;
 use crate::ui::editorial::media_page::MediaPage;
 use crate::ui::media::{fully_watched, season_fully_watched, WatchedIndicator};
 use crate::ui::{card, runtime, set_play_button_content, Navigate, Play};
 
-const SERIES_CACHE_NS: &str = "series";
-const SEASON_EPISODES_CACHE_NS: &str = "series_seasons";
-
-#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Default)]
 struct SeriesMetadataCache {
     series: BaseItemDto,
     seasons: Vec<BaseItemDto>,
     next_up: Option<BaseItemDto>,
-    #[serde(default)]
     revision: u64,
-}
-
-#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
-struct SeasonEpisodesCache {
-    #[serde(default)]
-    revision: u64,
-    episodes: Vec<BaseItemDto>,
 }
 
 #[derive(Clone, Debug)]
@@ -338,6 +328,69 @@ impl SeriesState {
         }
     }
 
+    pub fn episode_seed(&self, episode_id: &str) -> Option<DetailSeed> {
+        let item = self
+            .loaded_seasons
+            .values()
+            .flatten()
+            .find(|ep| {
+                ep.id
+                    .as_deref()
+                    .is_some_and(|id| jellyfin_ids_equal(id, episode_id))
+            })?
+            .clone();
+        let sid = item
+            .season_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| item.parent_id.as_deref().filter(|s| !s.is_empty()));
+        let season = sid.and_then(|sid| {
+            let eps = self
+                .loaded_seasons
+                .iter()
+                .find(|(id, _)| jellyfin_ids_equal(id, sid))
+                .map(|(_, eps)| eps.clone())?;
+            let name = self
+                .seasons
+                .iter()
+                .find(|s| {
+                    s.id.as_deref()
+                        .is_some_and(|id| jellyfin_ids_equal(id, sid))
+                })
+                .and_then(|s| s.name.clone());
+            Some((sid.to_string(), name, eps))
+        });
+        Some(DetailSeed {
+            item: Some(item),
+            season,
+        })
+    }
+
+    pub fn apply_user_data_updates(&mut self, updates: &[UserDataChangeItem]) -> (bool, bool) {
+        let mut matched_ep = false;
+        for ep in self.loaded_seasons.values_mut().flatten() {
+            if let Some(id) = ep.id.as_deref() {
+                if let Some(delta) = updates.iter().find(|u| jellyfin_ids_equal(&u.item_id, id)) {
+                    ep.user_data = Some(delta.user_data.clone());
+                    matched_ep = true;
+                }
+            }
+        }
+        if let Some(next) = self.next_up.as_mut() {
+            if let Some(id) = next.id.as_deref() {
+                if let Some(delta) = updates.iter().find(|u| jellyfin_ids_equal(&u.item_id, id)) {
+                    next.user_data = Some(delta.user_data.clone());
+                    matched_ep = true;
+                }
+            }
+        }
+        let matched_series = !self.series_id.is_empty()
+            && updates
+                .iter()
+                .any(|u| jellyfin_ids_equal(&u.item_id, &self.series_id));
+        (matched_ep, matched_series)
+    }
+
     fn persist_cache(&self, api: &Api, season_ids: &[String]) {
         let Some(series) = self.series.clone().filter(|_| !self.series_id.is_empty()) else {
             return;
@@ -366,22 +419,12 @@ impl SeriesState {
             if api.generation() != generation {
                 return;
             }
-            let rev = meta.revision;
-            cache::write_json(&scope, SERIES_CACHE_NS, &[&series_id], meta).await;
+            save_series_meta_cache(&scope, &series_id, meta).await;
             for (sid, episodes) in seasons {
                 if api.generation() != generation {
                     return;
                 }
-                cache::write_json(
-                    &scope,
-                    SEASON_EPISODES_CACHE_NS,
-                    &[&series_id, &sid],
-                    SeasonEpisodesCache {
-                        revision: rev,
-                        episodes,
-                    },
-                )
-                .await;
+                save_season_episodes_cache(&scope, &sid, episodes).await;
             }
         });
     }
@@ -432,16 +475,30 @@ pub(crate) fn configure_watched_button(
         if let Some(on_change) = &on_change {
             on_change(next);
         }
-        api.emit_local_content_changed();
         button.set_sensitive(false);
 
         let (tx, rx) = bounded(1);
         let (api_task, id) = (api.clone(), id.clone());
         runtime().spawn(async move {
-            let result = if api_task.generation() != generation {
+            let (session, cur_gen) = api_task.snapshot_with_generation();
+            let result = if cur_gen != generation {
                 Err(anyhow::anyhow!("session changed"))
             } else {
-                api_task.mark_watched(&id, next).await
+                match api_task.mark_watched(&id, next).await {
+                    Ok(user_data) => {
+                        if api_task.generation() == generation {
+                            if let Some(scope) = CacheScope::from_session(&session) {
+                                let (item_id, ud) = (id.clone(), user_data);
+                                let _ = cache::with_store(move |s| {
+                                    s.apply_user_data_updates(&scope, &[(item_id, ud)])
+                                })
+                                .await;
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
             };
             let _ = tx.send(result).await;
         });
@@ -532,7 +589,7 @@ pub(crate) struct SeriesController<H: SeriesHost> {
     watched_state: RefCell<Option<Rc<Cell<bool>>>>,
     navigate: RefCell<Option<Navigate>>,
     play: RefCell<Option<Play>>,
-    action_target: RefCell<Option<(String, String)>>,
+    action_target: RefCell<Option<BaseItemDto>>,
     autoplay: Cell<bool>,
     loaded_once: Cell<bool>,
     season_request: Cell<u64>,
@@ -611,8 +668,8 @@ impl<H: SeriesHost> SeriesController<H> {
             let Some(c) = weak.upgrade() else { return };
             let target = c.action_target.borrow().clone();
             let play = c.play.borrow().clone();
-            if let (Some((id, name)), Some(play)) = (target, play) {
-                play(id, name, "Episode".into());
+            if let (Some(episode), Some(play)) = (target, play) {
+                play(episode);
             }
         });
         let weak_unmap = Rc::downgrade(&ctrl);
@@ -643,6 +700,35 @@ impl<H: SeriesHost> SeriesController<H> {
 
     pub fn refresh(self: &Rc<Self>, series_id: &str, name: &str) {
         self.load_internal(series_id, name, true);
+    }
+
+    pub(crate) fn episode_seed(&self, episode_id: &str) -> Option<DetailSeed> {
+        self.state.borrow().episode_seed(episode_id)
+    }
+
+    pub fn apply_user_data_updates(&self, updates: &[UserDataChangeItem]) -> bool {
+        let (matched_ep, matched_series, active_items, target) = {
+            let mut st = self.state.borrow_mut();
+            let (ep, root) = st.apply_user_data_updates(updates);
+            let active = st
+                .active_season_id
+                .as_ref()
+                .and_then(|sid| st.loaded_seasons.get(sid))
+                .cloned();
+            let target = ep.then(|| st.action_target());
+            (ep, root, active, target)
+        };
+        if matched_ep {
+            self.sync_watched_indicators();
+            if let Some(items) = active_items.as_deref() {
+                self.update_episodes_summary(items);
+            }
+            if let Some(target) = target {
+                self.apply_action_button(target.as_ref(), false);
+            }
+            return false;
+        }
+        matched_series
     }
 
     fn cancel_season_load(&self) {
@@ -1119,10 +1205,14 @@ impl<H: SeriesHost> SeriesController<H> {
         let (session, generation) = api.snapshot_with_generation();
         let join = runtime().spawn(async move {
             let next_up = api
-                .next_up_for_series_with(&session, generation, &series_id)
+                .next_up_for_series_with(&session, generation, &series_id, 1)
                 .await
                 .ok()
-                .flatten()
+                .and_then(|items| {
+                    items
+                        .into_iter()
+                        .find(|ep| ep.series_id.as_deref().is_none_or(|id| id == series_id))
+                })
                 .filter(|e| {
                     !fully_watched(e) && !e.id.as_deref().is_some_and(|id| watched_ids.contains(id))
                 });
@@ -1363,14 +1453,10 @@ impl<H: SeriesHost> SeriesController<H> {
         };
         set_play_button_content(&self.action, &label);
         self.action.set_visible(true);
-        let (id, name) = (
-            ep.id.clone().unwrap_or_default(),
-            ep.name.clone().unwrap_or_default(),
-        );
-        *self.action_target.borrow_mut() = Some((id.clone(), name.clone()));
+        *self.action_target.borrow_mut() = Some(ep.clone());
         if allow_autoplay && self.autoplay.replace(false) {
             if let Some(play) = self.play.borrow().clone() {
-                play(id, name, "Episode".into());
+                play(ep.clone());
             }
         }
     }
@@ -1452,6 +1538,76 @@ pub(crate) fn resolve_initial_season_id(
         .or_else(|| find(|_| true))
 }
 
+async fn save_series_meta_cache(scope: &CacheScope, series_id: &str, meta: SeriesMetadataCache) {
+    let sc = scope.clone();
+    let seasons_key = format!("seasons:{series_id}");
+    let next_key = format!("next_up:{series_id}");
+    let next_items: Vec<BaseItemDto> = meta.next_up.into_iter().collect();
+    let _ = cache::with_store(move |s| {
+        s.upsert_items(&sc, &[meta.series], true)?;
+        s.save_bundle(
+            &sc,
+            &[],
+            &[(&seasons_key, &meta.seasons), (&next_key, &next_items)],
+        )
+    })
+    .await;
+}
+
+async fn read_series_meta_cache(
+    scope: &CacheScope,
+    series_id: &str,
+) -> Option<SeriesMetadataCache> {
+    let sc = scope.clone();
+    let sid = series_id.to_string();
+    let seasons_key = format!("seasons:{series_id}");
+    let next_key = format!("next_up:{series_id}");
+    cache::with_store(move |s| {
+        let Some(series) = s.get_item(&sc, &sid)? else {
+            return Ok(None);
+        };
+        if !series.is_detail {
+            return Ok(None);
+        }
+        let Some(seasons) = s.get_collection(&sc, &seasons_key)? else {
+            return Ok(None);
+        };
+        let next_up = s
+            .get_collection(&sc, &next_key)?
+            .and_then(|c| c.items.into_iter().next());
+        Ok(Some(SeriesMetadataCache {
+            series: series.item,
+            seasons: seasons.items,
+            next_up,
+            revision: seasons.updated_at_ms.max(1) as u64,
+        }))
+    })
+    .await
+    .flatten()
+}
+
+async fn save_season_episodes_cache(
+    scope: &CacheScope,
+    season_id: &str,
+    episodes: Vec<BaseItemDto>,
+) {
+    let sc = scope.clone();
+    let key = format!("episodes:{season_id}");
+    let _ = cache::with_store(move |s| s.save_bundle(&sc, &[], &[(&key, &episodes)])).await;
+}
+
+async fn read_season_episodes_cache(
+    scope: &CacheScope,
+    season_id: &str,
+) -> Option<Vec<BaseItemDto>> {
+    let sc = scope.clone();
+    let key = format!("episodes:{season_id}");
+    cache::with_store(move |s| s.get_collection(&sc, &key))
+        .await
+        .flatten()
+        .map(|c| c.items)
+}
+
 async fn fetch_and_cache_metadata(
     api: &Api,
     session: &Session,
@@ -1459,11 +1615,14 @@ async fn fetch_and_cache_metadata(
     scope: Option<&CacheScope>,
     series_id: &str,
 ) -> anyhow::Result<SeriesMetadataCache> {
-    let (series, seasons, next_up) = tokio::try_join!(
+    let (series, seasons, next_up_items) = tokio::try_join!(
         api.item_with(session, generation, series_id, crate::api::FIELD_DETAIL),
         api.seasons_with(session, generation, series_id),
-        api.next_up_for_series_with(session, generation, series_id),
+        api.next_up_for_series_with(session, generation, series_id, 1),
     )?;
+    let next_up = next_up_items
+        .into_iter()
+        .find(|ep| ep.series_id.as_deref().is_none_or(|id| id == series_id));
     let fresh = SeriesMetadataCache {
         series,
         seasons,
@@ -1472,7 +1631,7 @@ async fn fetch_and_cache_metadata(
     };
     if api.generation() == generation {
         if let Some(scope) = scope {
-            cache::write_json(scope, SERIES_CACHE_NS, &[series_id], fresh.clone()).await;
+            save_series_meta_cache(scope, series_id, fresh.clone()).await;
         }
     }
     Ok(fresh)
@@ -1488,9 +1647,7 @@ pub(crate) async fn fetch_series_initial(
 ) -> anyhow::Result<LoadedSeriesData> {
     let scope = CacheScope::from_session(session);
     let cached = match (use_cache, scope.as_ref()) {
-        (true, Some(scope)) => {
-            cache::read_json::<SeriesMetadataCache>(scope, SERIES_CACHE_NS, &[series_id]).await
-        }
+        (true, Some(scope)) => read_series_meta_cache(scope, series_id).await,
         _ => None,
     };
     let meta = match cached {
@@ -1534,21 +1691,14 @@ pub(crate) async fn fetch_season_episodes(
     generation: u64,
     series_id: &str,
     season_id: &str,
-    expected_revision: u64,
+    _expected_revision: u64,
     use_cache: bool,
 ) -> anyhow::Result<Vec<BaseItemDto>> {
     let scope = CacheScope::from_session(session);
     if use_cache {
         if let Some(scope) = scope.as_ref() {
-            if let Some(cached) = cache::read_json::<SeasonEpisodesCache>(
-                scope,
-                SEASON_EPISODES_CACHE_NS,
-                &[series_id, season_id],
-            )
-            .await
-            .filter(|c| c.revision == expected_revision)
-            {
-                return Ok(cached.episodes);
+            if let Some(episodes) = read_season_episodes_cache(scope, season_id).await {
+                return Ok(episodes);
             }
         }
     }
@@ -1558,16 +1708,7 @@ pub(crate) async fn fetch_season_episodes(
     episodes.sort_by_key(|e| e.index_number.unwrap_or(0));
     if api.generation() == generation {
         if let Some(scope) = scope.as_ref() {
-            cache::write_json(
-                scope,
-                SEASON_EPISODES_CACHE_NS,
-                &[series_id, season_id],
-                SeasonEpisodesCache {
-                    revision: expected_revision,
-                    episodes: episodes.clone(),
-                },
-            )
-            .await;
+            save_season_episodes_cache(scope, season_id, episodes.clone()).await;
         }
     }
     Ok(episodes)
@@ -1643,24 +1784,19 @@ impl SeriesView {
             SeriesViewInner::Editorial(view) => view.refresh(series_id, name),
         }
     }
-}
 
-pub async fn refresh_cached_series(api: &Api) {
-    let (session, generation) = api.snapshot_with_generation();
-    let Some(scope) = CacheScope::from_session(&session) else {
-        return;
-    };
-    let ids: Vec<String> = cache::list_json::<SeriesMetadataCache>(&scope, SERIES_CACHE_NS)
-        .await
-        .into_iter()
-        .filter_map(|c| c.series.id)
-        .filter(|id| !id.is_empty())
-        .collect();
-    for id in ids {
-        if api.generation() != generation {
-            break;
+    pub(crate) fn episode_seed(&self, episode_id: &str) -> Option<DetailSeed> {
+        match &self.inner {
+            SeriesViewInner::Clean(view) => view.episode_seed(episode_id),
+            SeriesViewInner::Editorial(view) => view.episode_seed(episode_id),
         }
-        let _ = fetch_and_cache_metadata(api, &session, generation, Some(&scope), &id).await;
+    }
+
+    pub fn apply_user_data_updates(&self, updates: &[UserDataChangeItem]) -> bool {
+        match &self.inner {
+            SeriesViewInner::Clean(view) => view.apply_user_data_updates(updates),
+            SeriesViewInner::Editorial(view) => view.apply_user_data_updates(updates),
+        }
     }
 }
 
@@ -1960,13 +2096,13 @@ mod lazy_series_tests {
                 let mut sb = sa.clone();
                 sb.user_id = Some("user-b".into());
                 api.set_session(sb.clone());
-                let _ = fetch_series_initial(&api, &sb, api.generation(), "series-20", None, true)
-                    .await
-                    .unwrap();
                 let before = srv.reqs.lock().unwrap().len();
-                refresh_cached_series(&api).await;
-                let after = &srv.reqs.lock().unwrap()[before..];
-                assert!(after.len() == 3 && !after.iter().any(|r| r.contains("/Episodes")));
+                let sb_init =
+                    fetch_series_initial(&api, &sb, api.generation(), "series-20", None, true)
+                        .await
+                        .unwrap();
+                assert_eq!(sb_init.active_episodes.len(), 24);
+                assert_eq!(srv.reqs.lock().unwrap().len() - before, 4);
             });
             srv.handle.abort();
         });

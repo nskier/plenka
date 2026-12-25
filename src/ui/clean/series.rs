@@ -11,9 +11,10 @@ use super::media_page::{
     MediaPage, PageLayout,
 };
 use super::season::{CompactThumbnails, EpisodeRowMedia};
-use crate::api::models::BaseItemDto;
+use crate::api::models::{BaseItemDto, UserDataChangeItem};
 use crate::api::Api;
 use crate::ui::async_image::AsyncImage;
+use crate::ui::detail::DetailSeed;
 use crate::ui::media::{fully_watched, WatchedIndicator};
 use crate::ui::series::{SeriesCommonWidgets, SeriesController, SeriesHost, SeriesProgress};
 use crate::ui::{Navigate, Play};
@@ -234,6 +235,14 @@ impl SeriesView {
     pub fn refresh(&self, series_id: &str, name: &str) {
         self.inner.refresh(series_id, name);
     }
+
+    pub(crate) fn episode_seed(&self, episode_id: &str) -> Option<DetailSeed> {
+        self.inner.episode_seed(episode_id)
+    }
+
+    pub fn apply_user_data_updates(&self, updates: &[UserDataChangeItem]) -> bool {
+        self.inner.apply_user_data_updates(updates)
+    }
 }
 
 impl SeriesHost for CleanHost {
@@ -264,9 +273,14 @@ impl SeriesHost for CleanHost {
         progress: Option<SeriesProgress>,
     ) {
         self.page.set_item(api, series);
-        if let Some(id) = series.id.as_deref().filter(|id| !id.is_empty()) {
+        if let (Some(id), Some(tag)) = (
+            series.id.as_deref().filter(|id| !id.is_empty()),
+            series.image_tag("Primary"),
+        ) {
             self.poster
-                .load_item_image(api, id, "Primary", series.image_tag("Primary"), 480);
+                .load_item_image(api, id, "Primary", Some(tag), 480);
+        } else {
+            self.poster.clear();
         }
         self.title
             .set_text(series.name.as_deref().unwrap_or_default());

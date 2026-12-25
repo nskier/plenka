@@ -205,6 +205,27 @@ impl Default for TaskGroup {
 }
 
 impl TaskGroupWeak {
+    pub fn begin(&self, api: &Api) -> Option<TaskGuard> {
+        let inner = self.inner.upgrade()?;
+        let (session, session_generation) = api.snapshot_with_generation();
+        Some(TaskGuard {
+            slot: Weak::new(),
+            group: Some(Rc::downgrade(&inner)),
+            api: api.clone(),
+            session,
+            request_generation: inner.generation.get(),
+            session_generation,
+        })
+    }
+
+    pub fn track(&self, handle: AbortHandle) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.handles.borrow_mut().push(handle);
+        } else {
+            handle.abort();
+        }
+    }
+
     pub fn spawn_with<T, Fut, MakeFut, OnComplete>(
         &self,
         api: &Api,
