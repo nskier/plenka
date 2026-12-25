@@ -315,6 +315,7 @@ mod tests {
             play_method: PLAY_DIRECT_STREAM.into(),
             play_session_id: Some("play-session".into()),
             trickplay: None,
+            trickplay_pending: false,
         }
     }
 

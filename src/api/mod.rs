@@ -619,10 +619,20 @@ impl Api {
 
     pub async fn item(&self, item_id: &str, fields: &str) -> Result<BaseItemDto> {
         let (session, generation) = self.snapshot_with_generation();
-        let user_id = encode_path_segment(require_user_id(&session)?);
+        self.item_with(&session, generation, item_id, fields).await
+    }
+
+    pub async fn item_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        item_id: &str,
+        fields: &str,
+    ) -> Result<BaseItemDto> {
+        let user_id = encode_path_segment(require_user_id(session)?);
         let item_id = encode_path_segment(item_id);
         self.send_authed(
-            &session,
+            session,
             Some(generation),
             Method::GET,
             &format!("/Users/{user_id}/Items/{item_id}"),
@@ -702,6 +712,96 @@ impl Api {
         Ok(result.items.unwrap_or_default())
     }
 
+    async fn query_items_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        path: &str,
+        query: &[(&str, &str)],
+        ctx: &str,
+    ) -> Result<Vec<BaseItemDto>> {
+        let result: QueryResult<BaseItemDto> = self
+            .send_authed(
+                session,
+                Some(generation),
+                Method::GET,
+                path,
+                |r| r.query(query),
+                ctx,
+            )
+            .await?
+            .json()
+            .await
+            .with_context(|| ctx.to_string())?;
+        Ok(result.items.unwrap_or_default())
+    }
+
+    pub async fn next_up_for_series_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        series_id: &str,
+        limit: u32,
+    ) -> Result<Vec<BaseItemDto>> {
+        let limit_str = limit.to_string();
+        self.query_items_with(
+            session,
+            generation,
+            "/Shows/NextUp",
+            &[
+                ("UserId", require_user_id(session)?),
+                ("SeriesId", series_id),
+                ("Limit", &limit_str),
+                ("Fields", "Trickplay"),
+                ("EnableUserData", "true"),
+            ],
+            "fetching series next up",
+        )
+        .await
+    }
+
+    pub async fn first_episode_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        parent_id: &str,
+        recursive: bool,
+        unplayed_only: bool,
+    ) -> Result<Option<BaseItemDto>> {
+        let user_id = encode_path_segment(require_user_id(session)?);
+        let sort = if recursive {
+            "ParentIndexNumber,IndexNumber"
+        } else {
+            "IndexNumber"
+        };
+        let mut query = vec![
+            ("ParentId", parent_id),
+            ("IncludeItemTypes", "Episode"),
+            ("SortBy", sort),
+            ("SortOrder", "Ascending"),
+            ("Limit", "1"),
+            ("Fields", "Trickplay"),
+            ("EnableUserData", "true"),
+        ];
+        if recursive {
+            query.push(("Recursive", "true"));
+        }
+        if unplayed_only {
+            query.push(("Filters", "IsUnplayed"));
+        }
+        Ok(self
+            .query_items_with(
+                session,
+                generation,
+                &format!("/Users/{user_id}/Items"),
+                &query,
+                "fetching first episode",
+            )
+            .await?
+            .into_iter()
+            .next())
+    }
+
     pub async fn seasons(&self, series_id: &str) -> Result<Vec<BaseItemDto>> {
         let (session, generation) = self.snapshot_with_generation();
         let series_id = encode_path_segment(series_id);
@@ -742,12 +842,23 @@ impl Api {
         series_id: &str,
         season_id: Option<&str>,
     ) -> Result<Vec<BaseItemDto>> {
+        let (session, generation) = self.snapshot_with_generation();
+        self.episodes_for_playback_with(&session, generation, series_id, season_id)
+            .await
+    }
+
+    pub async fn episodes_for_playback_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        series_id: &str,
+        season_id: Option<&str>,
+    ) -> Result<Vec<BaseItemDto>> {
         if season_id.is_none() {
-            let (session, generation) = self.snapshot_with_generation();
-            let user_id = encode_path_segment(require_user_id(&session)?);
+            let user_id = encode_path_segment(require_user_id(session)?);
             let result = self
                 .send_authed(
-                    &session,
+                    session,
                     Some(generation),
                     Method::GET,
                     &format!("/Users/{user_id}/Items"),
@@ -769,7 +880,7 @@ impl Api {
                 .context("parsing series episodes")?;
             return Ok(result.items.unwrap_or_default());
         }
-        self.episodes_with_fields(series_id, season_id, FIELD_DETAIL)
+        self.episodes_with_fields_with(session, generation, series_id, season_id, FIELD_DETAIL)
             .await
     }
 
@@ -780,6 +891,18 @@ impl Api {
         fields: &str,
     ) -> Result<Vec<BaseItemDto>> {
         let (session, generation) = self.snapshot_with_generation();
+        self.episodes_with_fields_with(&session, generation, series_id, season_id, fields)
+            .await
+    }
+
+    async fn episodes_with_fields_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        series_id: &str,
+        season_id: Option<&str>,
+        fields: &str,
+    ) -> Result<Vec<BaseItemDto>> {
         let series_id = encode_path_segment(series_id);
         let mut query: Vec<(&str, String)> = vec![
             ("fields", fields.to_string()),
@@ -793,7 +916,7 @@ impl Api {
         }
         let r = self
             .send_authed(
-                &session,
+                session,
                 Some(generation),
                 Method::GET,
                 &format!("/Shows/{series_id}/Episodes"),
@@ -1046,6 +1169,49 @@ impl Api {
             .bytes()
             .await?;
         Ok(bytes.to_vec())
+    }
+
+    pub async fn chapter_image_bytes_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        item_id: &str,
+        chapter_index: usize,
+        tag: Option<&str>,
+        max_width: u32,
+    ) -> Result<Vec<u8>> {
+        let width = max_width.to_string();
+        let mut query = vec![("maxWidth", width.as_str())];
+        if let Some(t) = tag.filter(|t| !t.is_empty()) {
+            query.push(("tag", t));
+        }
+        Ok(self
+            .send_authed(
+                session,
+                Some(generation),
+                Method::GET,
+                &format!(
+                    "/Items/{}/Images/Chapter/{chapter_index}",
+                    encode_path_segment(item_id)
+                ),
+                |req| req.query(&query),
+                "fetching chapter image",
+            )
+            .await?
+            .bytes()
+            .await?
+            .to_vec())
+    }
+
+    pub fn trickplay_tile_path(
+        item_id: &str,
+        media_source_id: &str,
+        width: i64,
+        tile_index: i64,
+    ) -> String {
+        let item_id = encode_path_segment(item_id);
+        let source_id = encode_path_segment(media_source_id);
+        format!("/Videos/{item_id}/Trickplay/{width}/{tile_index}.jpg?MediaSourceId={source_id}")
     }
 
     /// Fetch raw bytes from an arbitrary endpoint (used for trickplay tiles).

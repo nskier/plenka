@@ -16,7 +16,8 @@ use crate::api::Api;
 use crate::playback::{self, PlaybackManager, PlaybackRequest, TrackPreferences};
 use crate::ui::async_image::AsyncImage;
 use crate::ui::cache::{self, CacheScope};
-use crate::ui::media::{rounded_image_frame, WatchedIndicator};
+use crate::ui::media::WatchedIndicator;
+use crate::ui::scenes::SceneStrip;
 use crate::ui::style;
 use crate::ui::{runtime, set_play_button_content, Navigate, Play};
 
@@ -33,13 +34,6 @@ struct PlayState {
     external_sub: Option<String>,
     resume_ticks: Option<i64>,
     item: Option<BaseItemDto>,
-}
-
-struct TrickplayTile {
-    index: i64,
-    image: AsyncImage,
-    path: String,
-    loaded: bool,
 }
 
 #[derive(Clone)]
@@ -120,8 +114,7 @@ struct DetailInner {
     subtitle_box: gtk::Box,
     trickplay_label: gtk::Label,
     trickplay_scroller: gtk::ScrolledWindow,
-    trickplay_strip: gtk::Box,
-    trickplay_tiles: Rc<RefCell<Vec<TrickplayTile>>>,
+    scenes: SceneStrip,
     season_label: gtk::Label,
     season_strip: gtk::Box,
     season_cards: HashMap<String, gtk::Box>,
@@ -187,9 +180,10 @@ impl DetailInner {
             ps.external_sub = None;
         }
 
-        self.play_button.set_sensitive(true);
-        self.resume_button.set_sensitive(true);
-        self.restart_button.set_sensitive(true);
+        let can_play = !self.busy.get();
+        self.play_button.set_sensitive(can_play);
+        self.resume_button.set_sensitive(can_play);
+        self.restart_button.set_sensitive(can_play);
         let watched = item
             .user_data
             .as_ref()
@@ -487,93 +481,9 @@ impl DetailInner {
     }
 
     fn populate_trickplay(&mut self, api: &Api, item: &BaseItemDto) {
-        self.trickplay_label.set_visible(false);
-        self.trickplay_scroller.set_visible(false);
-        self.trickplay_tiles.borrow_mut().clear();
-        for child in crate::ui::children(&self.trickplay_strip) {
-            self.trickplay_strip.remove(&child);
-        }
-
-        let Some(trickplay) = &item.trickplay else {
-            return;
-        };
-        let Some(source_id) = item
-            .media_sources
-            .as_ref()
-            .and_then(|s| s.first())
-            .and_then(|s| s.id.clone())
-        else {
-            return;
-        };
-        let Some(by_source) = trickplay.get(&source_id) else {
-            return;
-        };
-        let widths: Vec<i64> = by_source.keys().filter_map(|k| k.parse().ok()).collect();
-        if widths.is_empty() {
-            return;
-        }
-        let width = widths
-            .iter()
-            .min_by_key(|w| (**w - 320).abs())
-            .copied()
-            .unwrap_or(320);
-        let Some(info) = by_source.get(&width.to_string()) else {
-            return;
-        };
-        let tile_count = info.tile_count.unwrap_or(0);
-        if tile_count <= 0 {
-            return;
-        }
-        let id = item.id.clone().unwrap_or_default();
-        self.trickplay_label.set_visible(true);
-        self.trickplay_scroller.set_visible(true);
-        {
-            let mut tiles = self.trickplay_tiles.borrow_mut();
-            for index in 0..tile_count {
-                let img = AsyncImage::new();
-                let frame = rounded_image_frame(&img.picture, 288, 162);
-                frame.add_css_class("trickplay-tile");
-                let path =
-                    format!("/Videos/{id}/Trickplay/{width}/{index}.jpg?MediaSourceId={source_id}");
-                self.trickplay_strip.append(&frame);
-                tiles.push(TrickplayTile {
-                    index,
-                    image: img,
-                    path,
-                    loaded: false,
-                });
-            }
-        }
-        load_visible_trickplay_tiles(
-            api,
-            &self.trickplay_scroller.hadjustment(),
-            &self.trickplay_tiles,
-        );
-    }
-}
-
-fn load_visible_trickplay_tiles(
-    api: &Api,
-    adjustment: &gtk::Adjustment,
-    tiles: &Rc<RefCell<Vec<TrickplayTile>>>,
-) {
-    let page_size = adjustment.page_size();
-    let max_x = if page_size > 0.0 {
-        adjustment.value() + page_size + 320.0
-    } else {
-        // Before first layout, pre-fetch only the leading tiles visible on open.
-        3.0 * 324.0
-    };
-    let mut tiles = tiles.borrow_mut();
-    for tile in tiles.iter_mut() {
-        if tile.loaded {
-            continue;
-        }
-        let tile_x = tile.index as f64 * 324.0;
-        if tile_x <= max_x {
-            tile.loaded = true;
-            tile.image.load_path_image(api, &tile.path);
-        }
+        let visible = self.scenes.populate(api, item);
+        self.trickplay_label.set_visible(visible);
+        self.trickplay_scroller.set_visible(visible);
     }
 }
 
@@ -651,23 +561,11 @@ impl DetailView {
         outer.set_vexpand(true);
         outer.append(&page.widget);
 
-        let trickplay_tiles = Rc::new(RefCell::new(Vec::new()));
-        {
-            let api = api.clone();
-            let tiles = trickplay_tiles.clone();
-            let hadj = body_widgets.trickplay_scroller.hadjustment();
-            let api_changed = api.clone();
-            let tiles_changed = tiles.clone();
-            hadj.connect_value_changed(move |adj| {
-                load_visible_trickplay_tiles(&api, adj, &tiles);
-            });
-            body_widgets
-                .trickplay_scroller
-                .hadjustment()
-                .connect_changed(move |adj| {
-                    load_visible_trickplay_tiles(&api_changed, adj, &tiles_changed);
-                });
-        }
+        let scenes = SceneStrip::new(
+            &api,
+            body_widgets.trickplay_scroller.clone(),
+            body_widgets.trickplay_strip,
+        );
 
         let inner = Rc::new(RefCell::new(DetailInner {
             page: page.clone(),
@@ -692,8 +590,7 @@ impl DetailView {
             subtitle_box: body_widgets.subtitle_box,
             trickplay_label: body_widgets.trickplay_label,
             trickplay_scroller: body_widgets.trickplay_scroller,
-            trickplay_strip: body_widgets.trickplay_strip,
-            trickplay_tiles,
+            scenes,
             season_label: body_widgets.season_label,
             season_strip: body_widgets.season_strip,
             season_cards: HashMap::new(),
@@ -794,14 +691,7 @@ impl DetailView {
         }
 
         let network_done = Rc::new(Cell::new(false));
-        spawn_detail_cache_load(
-            &self.api,
-            item_id,
-            &self.inner,
-            &self.play_state,
-            &load,
-            &network_done,
-        );
+        spawn_detail_cache_load(self, item_id, &load, &network_done);
 
         let api = self.api.clone();
         let api_fetch = api.clone();
@@ -843,7 +733,9 @@ impl DetailView {
                     let should_autoplay = {
                         let mut b = inner_rc.borrow_mut();
                         b.populate(&api, &item, &play_state);
-                        b.spinner.stop();
+                        if !b.busy.get() {
+                            b.spinner.stop();
+                        }
                         let tag = item.image_tag("Primary");
                         let item_image_id = item.id.clone().unwrap_or_default();
                         b.poster
@@ -867,23 +759,30 @@ impl DetailView {
                     };
 
                     if should_autoplay {
+                        let resume = play_state.borrow().resume_ticks.is_some();
                         trigger_play(
                             api,
                             playback,
                             inner_weak,
                             play_state,
                             on_error,
-                            false,
+                            resume,
                             play_whole_series.get(),
                         );
                     }
                 }
                 Ok(Err(e)) => {
-                    inner_rc.borrow().spinner.stop();
+                    let b = inner_rc.borrow();
+                    if !b.busy.get() {
+                        b.spinner.stop();
+                    }
                     eprintln!("detail load error: {e}");
                 }
                 Err(_) => {
-                    inner_rc.borrow().spinner.stop();
+                    let b = inner_rc.borrow();
+                    if !b.busy.get() {
+                        b.spinner.stop();
+                    }
                 }
             }
         });
@@ -891,14 +790,12 @@ impl DetailView {
 }
 
 fn spawn_detail_cache_load(
-    api: &Api,
+    view: &DetailView,
     item_id: &str,
-    inner: &Rc<RefCell<DetailInner>>,
-    play_state: &Rc<RefCell<PlayState>>,
     load: &super::media_page::PageLoad,
     network_done: &Rc<Cell<bool>>,
 ) {
-    let Some(scope) = CacheScope::from_session(&api.snapshot()) else {
+    let Some(scope) = CacheScope::from_session(&view.api.snapshot()) else {
         return;
     };
     let cache_item_id = item_id.to_string();
@@ -909,9 +806,13 @@ fn spawn_detail_cache_load(
         let _ = tx.send(cached).await;
     });
 
-    let api = api.clone();
-    let inner_weak = Rc::downgrade(inner);
-    let play_state = play_state.clone();
+    let api = view.api.clone();
+    let playback = view.playback.clone();
+    let inner_weak = Rc::downgrade(&view.inner);
+    let play_state = view.play_state.clone();
+    let autoplay = view.autoplay.clone();
+    let on_error = view.on_error.clone();
+    let play_whole_series = view.play_whole_series.clone();
     let load = load.clone();
     let network_done = network_done.clone();
     glib::spawn_future_local(async move {
@@ -924,14 +825,31 @@ fn spawn_detail_cache_load(
         let Some(inner_rc) = inner_weak.upgrade() else {
             return;
         };
-        let mut detail = inner_rc.borrow_mut();
-        detail.populate(&api, &item, &play_state);
-        detail.spinner.stop();
-        let tag = item.image_tag("Primary");
-        let image_id = item.id.clone().unwrap_or_default();
-        detail
-            .poster
-            .load_item_image(&api, &image_id, "Primary", tag, 480);
+        let should_autoplay = {
+            let mut detail = inner_rc.borrow_mut();
+            detail.populate(&api, &item, &play_state);
+            if !detail.busy.get() {
+                detail.spinner.stop();
+            }
+            let tag = item.image_tag("Primary");
+            let image_id = item.id.clone().unwrap_or_default();
+            detail
+                .poster
+                .load_item_image(&api, &image_id, "Primary", tag, 480);
+            autoplay.replace(false)
+        };
+        if should_autoplay {
+            let resume = play_state.borrow().resume_ticks.is_some();
+            trigger_play(
+                api,
+                playback,
+                inner_weak,
+                play_state,
+                on_error,
+                resume,
+                play_whole_series.get(),
+            );
+        }
     });
 }
 
@@ -1498,11 +1416,12 @@ fn trigger_play(
             },
             resume_ticks: if resume { state.resume_ticks } else { None },
             resume,
+            auto_resume: false,
             play_whole_series,
         }
     };
 
-    let generation = api.generation();
+    let (session, generation) = api.snapshot_with_generation();
     let api_task = api.clone();
     let (tx, rx) = bounded(1);
     runtime().spawn(async move {
@@ -1510,11 +1429,15 @@ fn trigger_play(
             if api_task.generation() != generation {
                 return Ok(());
             }
-            let prepared = playback::prepare_item_playback(&api_task, request).await?;
+            let prepared =
+                playback::prepare_item_playback_with(&api_task, &session, generation, request)
+                    .await?;
             if api_task.generation() != generation {
                 return Ok(());
             }
-            playback.play_prepared(&api_task, prepared).await?;
+            playback
+                .play_prepared_with(&api_task, session, generation, prepared)
+                .await?;
             Ok(())
         }
         .await;

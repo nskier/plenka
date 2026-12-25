@@ -206,17 +206,13 @@ pub fn build_card(options: CardOptions<'_>) -> MediaCard {
         frame.add_css_class("media-card-image-button");
         frame.set_cursor_from_name(Some("pointer"));
 
-        let item_id = options.item.id.clone().unwrap_or_default();
-        let item_name = options.item.name.clone().unwrap_or_default();
-        let item_type = options.item.item_type().to_string();
+        let item = options.item.clone();
 
         {
             let play = play.clone();
-            let item_id = item_id.clone();
-            let item_name = item_name.clone();
-            let item_type = item_type.clone();
+            let item = item.clone();
             play_button.connect_clicked(move |_| {
-                play(item_id.clone(), item_name.clone(), item_type.clone());
+                play(item.clone());
             });
         }
 
@@ -233,7 +229,7 @@ pub fn build_card(options: CardOptions<'_>) -> MediaCard {
                 }
             }
             gesture.set_state(gtk::EventSequenceState::Claimed);
-            play(item_id.clone(), item_name.clone(), item_type.clone());
+            play(item.clone());
         });
         frame.add_controller(click);
     } else {

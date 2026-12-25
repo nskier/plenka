@@ -49,31 +49,74 @@ impl AsyncImage {
         tag: Option<String>,
         max_width: u32,
     ) {
-        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let api = api.clone();
         let item_id = item_id.to_string();
         let kind = kind.to_string();
+        let tag_key = tag.clone().unwrap_or_default();
+        let cache_parts = vec![
+            item_id.clone(),
+            kind.clone(),
+            tag_key,
+            max_width.to_string(),
+        ];
+        self.load_cached_image(api, cache_parts, move |api, session, gen| async move {
+            api.image_bytes_with(&session, gen, &item_id, &kind, tag.as_deref(), max_width)
+                .await
+                .ok()
+        });
+    }
+
+    /// Load a chapter still (`/Items/{id}/Images/Chapter/{chapter_index}`)
+    /// with account-scoped disk caching and off-main-thread decoding.
+    pub fn load_chapter_image(
+        &self,
+        api: &Api,
+        item_id: &str,
+        chapter_index: usize,
+        tag: Option<String>,
+        max_width: u32,
+    ) {
+        let item_id = item_id.to_string();
+        let tag_key = tag.clone().unwrap_or_default();
+        let cache_parts = vec![
+            item_id.clone(),
+            "Chapter".to_string(),
+            chapter_index.to_string(),
+            tag_key,
+            max_width.to_string(),
+        ];
+        self.load_cached_image(api, cache_parts, move |api, session, gen| async move {
+            api.chapter_image_bytes_with(
+                &session,
+                gen,
+                &item_id,
+                chapter_index,
+                tag.as_deref(),
+                max_width,
+            )
+            .await
+            .ok()
+        });
+    }
+
+    fn load_cached_image<F, Fut>(&self, api: &Api, cache_parts: Vec<String>, fetch: F)
+    where
+        F: FnOnce(Api, crate::api::Session, u64) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Option<Vec<u8>>> + Send + 'static,
+    {
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let api = api.clone();
         let (session, session_generation) = api.snapshot_with_generation();
         let scope = CacheScope::from_session(&session);
-        let width_key = max_width.to_string();
         let (tx, rx) = bounded(1);
         let fetch_api = api.clone();
         let generation_check = self.generation.clone();
         runtime().spawn(async move {
-            let tag_key = tag.as_deref().unwrap_or_default();
-            let bytes = if let Some(scope) = &scope {
-                cache::read_bytes(
-                    scope,
-                    "images",
-                    &[&item_id, &kind, tag_key, &width_key],
-                    "img",
-                )
-                .await
-            } else {
-                None
+            let key_refs: Vec<&str> = cache_parts.iter().map(String::as_str).collect();
+            let cached = match &scope {
+                Some(scope) => cache::read_bytes(scope, "images", &key_refs, "img").await,
+                None => None,
             };
-
-            let bytes = match bytes {
+            let bytes = match cached {
                 Some(bytes) => bytes,
                 None => {
                     let Ok(_permit) = IMAGE_FETCH_SEMAPHORE.acquire().await else {
@@ -87,83 +130,15 @@ impl AsyncImage {
                     ) {
                         return;
                     }
-                    let Ok(bytes) = fetch_api
-                        .image_bytes_with(
-                            &session,
-                            session_generation,
-                            &item_id,
-                            &kind,
-                            tag.as_deref(),
-                            max_width,
-                        )
-                        .await
+                    let Some(bytes) = fetch(fetch_api.clone(), session, session_generation).await
                     else {
                         return;
                     };
                     if let Some(scope) = &scope {
-                        cache::write_bytes(
-                            scope,
-                            "images",
-                            &[&item_id, &kind, tag_key, &width_key],
-                            "img",
-                            bytes.clone(),
-                        )
-                        .await;
+                        cache::write_bytes(scope, "images", &key_refs, "img", bytes.clone()).await;
                     }
                     bytes
                 }
-            };
-
-            if let Some(texture) = decode_texture_if_current(
-                bytes,
-                &generation_check,
-                generation,
-                &fetch_api,
-                session_generation,
-            )
-            .await
-            {
-                let _ = tx.send(texture).await;
-            }
-        });
-
-        apply_received_texture(
-            rx,
-            self.picture.downgrade(),
-            self.generation.clone(),
-            generation,
-            api,
-            session_generation,
-        );
-    }
-
-    /// Load an arbitrary image from a full path fragment (e.g. trickplay
-    /// tiles) on the server.
-    pub fn load_path_image(&self, api: &Api, path: &str) {
-        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let api = api.clone();
-        let (session, session_generation) = api.snapshot_with_generation();
-        let path = path.to_string();
-        let (tx, rx) = bounded(1);
-        let fetch_api = api.clone();
-        let generation_check = self.generation.clone();
-        runtime().spawn(async move {
-            let Ok(_permit) = IMAGE_FETCH_SEMAPHORE.acquire().await else {
-                return;
-            };
-            if !is_current(
-                &generation_check,
-                generation,
-                &fetch_api,
-                session_generation,
-            ) {
-                return;
-            }
-            let Ok(bytes) = fetch_api
-                .get_bytes_with(&session, session_generation, &path)
-                .await
-            else {
-                return;
             };
             if let Some(texture) = decode_texture_if_current(
                 bytes,

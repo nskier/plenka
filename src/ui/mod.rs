@@ -11,6 +11,7 @@ pub mod login;
 pub mod media;
 pub mod palette;
 pub mod preferences;
+pub mod scenes;
 pub mod search;
 pub mod season;
 pub mod series;
@@ -28,7 +29,8 @@ use crate::api::models::BaseItemDto;
 
 /// Shared item-navigation callback: (item_id, item_name, item_type).
 pub type Navigate = Rc<dyn Fn(String, String, String)>;
-pub type Play = Rc<dyn Fn(String, String, String)>;
+/// Direct-to-mpv card/action playback callback carrying the item metadata.
+pub type Play = Rc<dyn Fn(BaseItemDto)>;
 
 pub fn set_play_button_content(button: &gtk::Button, text: &str) {
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);

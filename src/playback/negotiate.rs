@@ -41,6 +41,10 @@ pub struct PlayOptions {
     pub play_method: String,
     pub play_session_id: Option<String>,
     pub trickplay: Option<TrickplayInfo>,
+    /// True when the starting item came from a fast-start query that did not
+    /// request `Fields=Trickplay`; `report_loop` lazily checks the manifest in
+    /// the background after `mpv` launches without fetching any tiles.
+    pub trickplay_pending: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -64,19 +68,22 @@ pub struct PlaybackRequest {
     pub tracks: TrackPreferences,
     pub resume_ticks: Option<i64>,
     pub resume: bool,
+    pub auto_resume: bool,
     pub play_whole_series: bool,
 }
 
 #[derive(Clone, Debug)]
-pub struct PendingPlaylistEpisode {
+pub(crate) struct PendingPlaylistEpisode {
     pub entry_id: usize,
     pub item: BaseItemDto,
 }
 
 #[derive(Clone, Debug)]
 pub struct DeferredEpisodeQueue {
-    pub before: Vec<PendingPlaylistEpisode>,
-    pub after: Vec<PendingPlaylistEpisode>,
+    pub episode_id: String,
+    pub series_id: Option<String>,
+    pub season_id: Option<String>,
+    pub play_whole_series: bool,
     pub tracks: TrackPreferences,
 }
 
@@ -90,27 +97,22 @@ pub struct PreparedPlayback {
 
 impl PreparedPlayback {
     pub fn has_any_trickplay(&self) -> bool {
-        if self
-            .entries
-            .iter()
-            .any(|entry| entry.options.trickplay.is_some())
-        {
-            return true;
-        }
-        self.deferred.as_ref().is_some_and(|deferred| {
-            deferred
-                .before
+        self.deferred.is_some()
+            || self
+                .entries
                 .iter()
-                .chain(deferred.after.iter())
-                .any(|pending| {
-                    pending
-                        .item
-                        .trickplay
-                        .as_ref()
-                        .is_some_and(|by_source| !by_source.is_empty())
-                })
-        })
+                .any(|entry| entry.options.trickplay.is_some() || entry.options.trickplay_pending)
     }
+}
+
+/// Extract a valid resume position from an item's `UserData` (ignoring watched
+/// items and zero/negative positions).
+pub fn item_resume_ticks(item: &BaseItemDto) -> Option<i64> {
+    let user_data = item.user_data.as_ref()?;
+    if user_data.played == Some(true) {
+        return None;
+    }
+    user_data.playback_position_ticks.filter(|&ticks| ticks > 0)
 }
 
 /// Pick the highest-quality media source, preferring direct-play capability.
@@ -182,7 +184,9 @@ pub async fn negotiate_with(
     let play_session_id = info.play_session_id;
     let resumable_ticks = info
         .user_data
-        .and_then(|user_data| user_data.playback_position_ticks);
+        .filter(|user_data| user_data.played != Some(true))
+        .and_then(|user_data| user_data.playback_position_ticks)
+        .filter(|&ticks| ticks > 0);
     let sources = info.media_sources.unwrap_or_default();
     let src = best_media_source(&sources).context("no playable media source")?;
 
@@ -410,26 +414,6 @@ pub fn item_display_title(item: &BaseItemDto) -> String {
     }
 }
 
-pub async fn prepare_playlist_entry(
-    api: &Api,
-    item: BaseItemDto,
-    tracks: &TrackPreferences,
-    resume_ticks: Option<i64>,
-    use_negotiated_resume: bool,
-) -> Result<PlaylistEntry> {
-    let (session, generation) = api.snapshot_with_generation();
-    prepare_playlist_entry_with(
-        api,
-        &session,
-        generation,
-        item,
-        tracks,
-        resume_ticks,
-        use_negotiated_resume,
-    )
-    .await
-}
-
 pub async fn prepare_playlist_entry_with(
     api: &Api,
     session: &Session,
@@ -460,6 +444,7 @@ pub async fn prepare_playlist_entry_with(
     } else {
         None
     };
+    let trickplay = select_trickplay(&item, decision.media_source.id.as_deref());
     let options = PlayOptions {
         item_id: item.id.clone().unwrap_or_default(),
         media_source_id: decision.media_source.id.clone().unwrap_or_default(),
@@ -471,143 +456,180 @@ pub async fn prepare_playlist_entry_with(
         resume_ticks: effective_resume_ticks,
         play_method: decision.play_method.clone(),
         play_session_id: decision.play_session_id.clone(),
-        trickplay: select_trickplay(&item, decision.media_source.id.as_deref()),
+        trickplay,
+        trickplay_pending: false,
     };
     Ok(PlaylistEntry { decision, options })
+}
+
+fn has_required_direct_fields(item: &BaseItemDto) -> bool {
+    let has_id = item.id.as_deref().is_some_and(|id| !id.is_empty());
+    let ty = item.item_type();
+    has_id
+        && !ty.is_empty()
+        && (matches!(ty, "Series" | "Season")
+            || item.name.as_deref().is_some_and(|n| !n.is_empty()))
+}
+
+pub(crate) fn split_episode_queue(
+    mut episodes: Vec<BaseItemDto>,
+    current_id: &str,
+    whole_series: bool,
+    next_entry_id_start: usize,
+) -> (Vec<PendingPlaylistEpisode>, Vec<PendingPlaylistEpisode>) {
+    episodes.sort_by_key(|ep| {
+        (
+            if whole_series {
+                ep.parent_index_number.unwrap_or(i64::MAX)
+            } else {
+                0
+            },
+            ep.index_number.unwrap_or(i64::MAX),
+        )
+    });
+    let Some(start_pos) = episodes
+        .iter()
+        .position(|ep| ep.id.as_deref() == Some(current_id))
+    else {
+        return (Vec::new(), Vec::new());
+    };
+    let (mut before, mut after, mut next_id) = (Vec::new(), Vec::new(), next_entry_id_start);
+    for (idx, item) in episodes.into_iter().enumerate() {
+        if idx == start_pos {
+            continue;
+        }
+        let pending = PendingPlaylistEpisode {
+            entry_id: next_id,
+            item,
+        };
+        next_id += 1;
+        if idx < start_pos {
+            before.push(pending);
+        } else {
+            after.push(pending);
+        }
+    }
+    (before, after)
 }
 
 pub async fn prepare_item_playback(
     api: &Api,
     request: PlaybackRequest,
 ) -> Result<PreparedPlayback> {
+    let (session, generation) = api.snapshot_with_generation();
+    prepare_item_playback_with(api, &session, generation, request).await
+}
+
+pub async fn prepare_item_playback_with(
+    api: &Api,
+    session: &Session,
+    generation: u64,
+    request: PlaybackRequest,
+) -> Result<PreparedPlayback> {
+    let mut fetched_trickplay = !request.auto_resume;
     let mut item = match request.item.clone() {
-        Some(item) => item,
-        None => api.item(&request.item_id, crate::api::FIELD_DETAIL).await?,
+        Some(item) if has_required_direct_fields(&item) => item,
+        _ => {
+            fetched_trickplay = true;
+            api.item_with(
+                session,
+                generation,
+                &request.item_id,
+                crate::api::FIELD_DETAIL,
+            )
+            .await?
+        }
     };
-    if item.trickplay.is_none() {
-        let lookup_id = item.id.as_deref().unwrap_or(&request.item_id);
-        item.trickplay = api
-            .item(lookup_id, "Trickplay")
-            .await
-            .ok()
-            .and_then(|fetched| fetched.trickplay);
+    fetched_trickplay |= item.trickplay.is_some();
+
+    if matches!(item.item_type(), "Series" | "Season") {
+        let id = item
+            .id
+            .clone()
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| request.item_id.clone());
+        let is_series = item.item_type() == "Series";
+        let mut ep = if is_series {
+            match api
+                .next_up_for_series_with(session, generation, &id, 1)
+                .await?
+                .into_iter()
+                .find(|ep| ep.series_id.as_deref().is_none_or(|s| s == id))
+            {
+                Some(ep) => ep,
+                None => api
+                    .first_episode_with(session, generation, &id, true, false)
+                    .await?
+                    .context("no playable episodes found for this series")?,
+            }
+        } else {
+            match api
+                .first_episode_with(session, generation, &id, false, true)
+                .await?
+            {
+                Some(ep) => ep,
+                None => api
+                    .first_episode_with(session, generation, &id, false, false)
+                    .await?
+                    .context("no playable episodes found for this season")?,
+            }
+        };
+        if is_series && ep.series_id.as_deref().is_none_or(str::is_empty) {
+            ep.series_id = Some(id);
+        } else if !is_series {
+            if ep.season_id.as_deref().is_none_or(str::is_empty) {
+                ep.season_id = Some(id);
+            }
+            if ep.series_id.as_deref().is_none_or(str::is_empty) {
+                ep.series_id = item.series_id.clone();
+            }
+        }
+        if ep.type_field.as_deref().is_none_or(str::is_empty) {
+            ep.type_field = Some("Episode".into());
+        }
+        item = ep;
+        fetched_trickplay = true;
     }
 
-    if item.item_type() == "Episode" {
-        return prepare_episode_playlist(api, item, &request).await;
-    }
+    let (resume_ticks, use_negotiated_resume) = if request.auto_resume {
+        let ticks = item_resume_ticks(&item);
+        (ticks, ticks.is_some() || item.user_data.is_none())
+    } else {
+        (
+            request.resume.then_some(request.resume_ticks).flatten(),
+            request.resume,
+        )
+    };
+    let is_episode = item.item_type() == "Episode";
+    let episode_id = item.id.clone().unwrap_or_else(|| request.item_id.clone());
+    let (series_id, season_id) = (item.series_id.clone(), item.season_id.clone());
 
-    let entry = prepare_playlist_entry(
+    let mut entry = prepare_playlist_entry_with(
         api,
+        session,
+        generation,
         item,
         &request.tracks,
-        request.resume.then_some(request.resume_ticks).flatten(),
-        request.resume,
+        resume_ticks,
+        use_negotiated_resume,
     )
     .await?;
+    entry.options.trickplay_pending = entry.options.trickplay.is_none() && !fetched_trickplay;
+
     Ok(PreparedPlayback {
         entries: vec![entry],
         start_index: 0,
         start_entry_id: 0,
-        deferred: None,
-    })
-}
-
-pub async fn prepare_episode_playlist(
-    api: &Api,
-    item: BaseItemDto,
-    request: &PlaybackRequest,
-) -> Result<PreparedPlayback> {
-    let series_id = item
-        .series_id
-        .as_deref()
-        .context("episode has no series ID")?;
-    let season_id = item.season_id.as_deref();
-    let current_id = item.id.as_deref().context("episode has no ID")?.to_string();
-    let whole_series = request.play_whole_series;
-    let mut episodes = if whole_series {
-        api.episodes_for_playback(series_id, None).await?
-    } else {
-        let season_id = season_id.context("episode has no season ID")?;
-        api.episodes_for_playback(series_id, Some(season_id))
-            .await?
-    };
-
-    let sort_key = |episode: &BaseItemDto| {
-        if whole_series {
-            (
-                episode.parent_index_number.unwrap_or(i64::MAX),
-                episode.index_number.unwrap_or(i64::MAX),
-            )
-        } else {
-            (0, episode.index_number.unwrap_or(i64::MAX))
-        }
-    };
-    episodes.sort_by_key(sort_key);
-    if let Some(current) = episodes
-        .iter_mut()
-        .find(|episode| episode.id.as_deref() == Some(&current_id))
-    {
-        *current = item;
-    } else {
-        episodes.push(item);
-        episodes.sort_by_key(sort_key);
-    }
-
-    let start_pos = episodes
-        .iter()
-        .position(|episode| episode.id.as_deref() == Some(&current_id))
-        .context("selected episode is missing from season")?;
-
-    // Negotiate ONLY the starting episode upfront so mpv launches immediately
-    // even on 100+ episode whole-series queues; remaining episodes negotiate in
-    // the background and attach over persistent IPC.
-    let mut before = Vec::with_capacity(start_pos);
-    let mut after = Vec::with_capacity(episodes.len().saturating_sub(start_pos + 1));
-    let mut start_episode = None;
-    for (entry_id, episode) in episodes.into_iter().enumerate() {
-        if entry_id < start_pos {
-            before.push(PendingPlaylistEpisode {
-                entry_id,
-                item: episode,
-            });
-        } else if entry_id == start_pos {
-            start_episode = Some(episode);
-        } else {
-            after.push(PendingPlaylistEpisode {
-                entry_id,
-                item: episode,
-            });
-        }
-    }
-
-    let start_episode = start_episode.context("selected episode is missing from season")?;
-    let resume_ticks = request.resume.then_some(request.resume_ticks).flatten();
-    let start_entry = prepare_playlist_entry(
-        api,
-        start_episode,
-        &request.tracks,
-        resume_ticks,
-        request.resume,
-    )
-    .await?;
-
-    let deferred = (!before.is_empty() || !after.is_empty()).then_some(DeferredEpisodeQueue {
-        before,
-        after,
-        tracks: TrackPreferences {
-            aid: request.tracks.aid,
-            sid: request.tracks.sid,
-            subtitle_off: request.tracks.subtitle_off,
-            external_subtitle_url: None,
-        },
-    });
-
-    Ok(PreparedPlayback {
-        entries: vec![start_entry],
-        start_index: 0,
-        start_entry_id: start_pos,
-        deferred,
+        deferred: is_episode.then(|| DeferredEpisodeQueue {
+            episode_id,
+            series_id,
+            season_id,
+            play_whole_series: request.play_whole_series,
+            tracks: TrackPreferences {
+                external_subtitle_url: None,
+                ..request.tracks.clone()
+            },
+        }),
     })
 }
 
@@ -944,37 +966,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepare_episode_playlist_negotiates_only_start_upfront_and_defers_rest() {
+    async fn direct_card_playback_minimizes_rtts_for_movie_episode_series_and_season() {
+        use crate::api::session_contract_tests::{read_request, respond};
+        use std::sync::{Arc, Mutex};
+
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = seen.clone();
         let server = tokio::spawn(async move {
-            // Expect ONLY 2 requests: 1 episodes GET + 1 PlaybackInfo POST for ep-2.
-            for _ in 0..2 {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let request = read_http_request(&mut socket).await;
-                let line = request.lines().next().unwrap();
-                if line.starts_with("GET /Shows/series-1/Episodes") {
-                    respond_json(
-                        &mut socket,
-                        &json!({
-                            "Items": [
-                                {"Id": "ep-3", "Name": "Three", "Type": "Episode", "SeriesId": "series-1", "SeasonId": "season-1", "SeriesName": "Show", "IndexNumber": 3},
-                                {"Id": "ep-2", "Name": "Two", "Type": "Episode", "SeriesId": "series-1", "SeasonId": "season-1", "SeriesName": "Show", "IndexNumber": 2},
-                                {"Id": "ep-1", "Name": "One", "Type": "Episode", "SeriesId": "series-1", "SeasonId": "season-1", "SeriesName": "Show", "IndexNumber": 1}
-                            ]
-                        })
-                        .to_string(),
-                    )
-                    .await;
-                } else if line.contains("/Items/ep-2/PlaybackInfo") {
-                    respond_json(
-                        &mut socket,
-                        r#"{"PlaySessionId":"s2","UserData":{"PlaybackPositionTicks":90000000},"MediaSources":[{"Id":"src-2","SupportsDirectPlay":true}]}"#,
-                    )
-                    .await;
-                } else {
-                    panic!("unexpected upfront request: {line}");
-                }
+            while let Ok((mut s, _)) = listener.accept().await {
+                let req = read_request(&mut s).await;
+                seen_srv
+                    .lock()
+                    .unwrap()
+                    .push(format!("{} {}", req.method, req.target));
+                let body = match req.target.as_str() {
+                    t if t.ends_with("/PlaybackInfo") => {
+                        r#"{"PlaySessionId":"ps","MediaSources":[{"Id":"src","SupportsDirectPlay":true}]}"#
+                    }
+                    t if t.starts_with("/Shows/NextUp?") && t.contains("SeriesId=s-hit") => {
+                        assert!(t.contains("Limit=1"));
+                        r#"{"Items":[{"Id":"ep-5","Name":"Five","Type":"Episode","SeriesId":"s-hit","SeasonId":"sea-2","UserData":{"Played":false,"PlaybackPositionTicks":60000000}}]}"#
+                    }
+                    t if t.starts_with("/Shows/NextUp?") => r#"{"Items":[]}"#,
+                    t if t.contains("ParentId=s-miss") => {
+                        assert!(t.contains("Limit=1"));
+                        r#"{"Items":[{"Id":"ep-1","Name":"Pilot","Type":"Episode","SeriesId":"s-miss","UserData":{"Played":true,"PlaybackPositionTicks":50000000}}]}"#
+                    }
+                    t if t.contains("ParentId=sea-unplayed") && t.contains("IsUnplayed") => {
+                        r#"{"Items":[{"Id":"ep-4","Name":"Four","Type":"Episode","SeriesId":"s1","SeasonId":"sea-unplayed"}]}"#
+                    }
+                    t if t.contains("ParentId=sea-watched") && t.contains("IsUnplayed") => {
+                        r#"{"Items":[]}"#
+                    }
+                    t if t.contains("ParentId=sea-watched") => {
+                        r#"{"Items":[{"Id":"ep-31","Name":"Premiere","Type":"Episode","SeriesId":"s1","SeasonId":"sea-watched","UserData":{"Played":true}}]}"#
+                    }
+                    t if t.starts_with("/Users/user-a/Items/m-detail?") => {
+                        r#"{"Id":"m-detail","Name":"Arrival","Type":"Movie"}"#
+                    }
+                    other => panic!("unexpected direct playback request: {other}"),
+                };
+                respond(&mut s, body).await;
             }
         });
 
@@ -982,25 +1016,46 @@ mod tests {
         let mut session = api.snapshot();
         session.user_id = Some("user-a".into());
         session.token = Some("fixture-token".into());
-        api.set_session(session);
-
-        let ep2 = BaseItemDto {
-            id: Some("ep-2".into()),
-            name: Some("Two".into()),
-            type_field: Some("Episode".into()),
-            series_id: Some("series-1".into()),
-            season_id: Some("season-1".into()),
-            series_name: Some("Show".into()),
-            index_number: Some(2),
-            trickplay: Some(HashMap::new()),
-            ..Default::default()
+        api.set_session(session.clone());
+        let gen = api.generation();
+        let take = || std::mem::take(&mut *seen.lock().unwrap());
+        let prep = |id: &str, item: Option<BaseItemDto>, whole: bool| {
+            prepare_item_playback_with(
+                &api,
+                &session,
+                gen,
+                PlaybackRequest {
+                    item_id: id.into(),
+                    item,
+                    auto_resume: true,
+                    play_whole_series: whole,
+                    ..Default::default()
+                },
+            )
         };
 
-        let prepared = prepare_item_playback(
+        // Movie: 1 RTT + resume + lazy trickplay.
+        let m: BaseItemDto = serde_json::from_str(
+            r#"{"Id":"m1","Name":"Dune","Type":"Movie","UserData":{"Played":false,"PlaybackPositionTicks":420000000}}"#,
+        )
+        .unwrap();
+        let p = prep("m1", Some(m), false).await.unwrap();
+        assert_eq!(take(), vec!["POST /Items/m1/PlaybackInfo"]);
+        assert_eq!(p.entries[0].options.resume_ticks, Some(420_000_000));
+        assert!(p.entries[0].options.trickplay_pending && p.has_any_trickplay());
+
+        // Episode: 1 RTT + explicit resume/title + deferred discovery keeping aid/sid without external sub.
+        let ep: BaseItemDto = serde_json::from_str(
+            r#"{"Id":"ep-2","Name":"Two","Type":"Episode","SeriesId":"s1","SeasonId":"sea-1","SeriesName":"Show","IndexNumber":2}"#,
+        )
+        .unwrap();
+        let p = prepare_item_playback_with(
             &api,
+            &session,
+            gen,
             PlaybackRequest {
                 item_id: "ep-2".into(),
-                item: Some(ep2),
+                item: Some(ep),
                 tracks: TrackPreferences {
                     aid: Some(1),
                     sid: Some(2),
@@ -1009,30 +1064,56 @@ mod tests {
                 },
                 resume_ticks: Some(77_000_000),
                 resume: true,
-                play_whole_series: false,
+                auto_resume: false,
+                play_whole_series: true,
             },
         )
         .await
         .unwrap();
+        assert_eq!(take(), vec!["POST /Items/ep-2/PlaybackInfo"]);
+        assert_eq!(p.entries[0].options.resume_ticks, Some(77_000_000));
+        assert_eq!(p.entries[0].options.title, "Show  ·  E02  ·  Two");
+        let d = p.deferred.unwrap();
+        assert_eq!(
+            (
+                d.episode_id.as_str(),
+                d.series_id.as_deref(),
+                d.play_whole_series
+            ),
+            ("ep-2", Some("s1"), true)
+        );
+        assert_eq!(
+            (d.tracks.aid, d.tracks.sid, d.tracks.external_subtitle_url),
+            (Some(1), Some(2), None)
+        );
 
-        assert_eq!(prepared.start_index, 0);
-        assert_eq!(prepared.start_entry_id, 1);
-        assert_eq!(prepared.entries.len(), 1);
-        assert_eq!(prepared.entries[0].options.item_id, "ep-2");
-        assert_eq!(prepared.entries[0].options.resume_ticks, Some(77_000_000));
-        assert_eq!(prepared.entries[0].options.title, "Show  ·  E02  ·  Two");
+        // Series NextUp hit (2 RTTs), empty fallback (3), Season unplayed (2) & watched fallback (3).
+        for (id, ty, ep_id, rtts, resume) in [
+            ("s-hit", "Series", "ep-5", 2, Some(60_000_000)),
+            ("s-miss", "Series", "ep-1", 3, None),
+            ("sea-unplayed", "Season", "ep-4", 2, None),
+            ("sea-watched", "Season", "ep-31", 3, None),
+        ] {
+            let dto: BaseItemDto =
+                serde_json::from_str(&format!(r#"{{"Id":"{id}","Type":"{ty}","SeriesId":"s1"}}"#))
+                    .unwrap();
+            let p = prep(id, Some(dto), false).await.unwrap();
+            assert_eq!(take().len(), rtts);
+            assert_eq!(
+                (
+                    p.entries[0].options.item_id.as_str(),
+                    p.entries[0].options.resume_ticks
+                ),
+                (ep_id, resume)
+            );
+        }
 
-        let deferred = prepared.deferred.expect("deferred queue must exist");
-        assert_eq!(deferred.before.len(), 1);
-        assert_eq!(deferred.before[0].entry_id, 0);
-        assert_eq!(deferred.before[0].item.id.as_deref(), Some("ep-1"));
-        assert_eq!(deferred.after.len(), 1);
-        assert_eq!(deferred.after[0].entry_id, 2);
-        assert_eq!(deferred.after[0].item.id.as_deref(), Some("ep-3"));
-        assert_eq!(deferred.tracks.aid, Some(1));
-        assert_eq!(deferred.tracks.sid, Some(2));
-        assert!(deferred.tracks.external_subtitle_url.is_none());
-        server.await.unwrap();
+        // Missing fields fetches item detail before PlaybackInfo.
+        let p = prep("m-detail", None, false).await.unwrap();
+        assert_eq!(take().len(), 2);
+        assert_eq!(p.entries[0].options.title, "Arrival");
+        assert!(!p.entries[0].options.trickplay_pending);
+        server.abort();
     }
 }
 

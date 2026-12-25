@@ -39,7 +39,7 @@ struct HeroSpotlight {
     subtitle: gtk::Label,
     play_button: gtk::Button,
     priority: Rc<Cell<u8>>,
-    target: Rc<RefCell<Option<(String, String, String)>>>,
+    target: Rc<RefCell<Option<(BaseItemDto, String)>>>,
 }
 
 impl HeroSpotlight {
@@ -78,9 +78,10 @@ impl HeroSpotlight {
         if priority > self.priority.get() {
             return;
         }
-        let Some(id) = item.id.clone().filter(|id| !id.is_empty()) else {
+        let Some(id) = item.id.as_deref().filter(|id| !id.is_empty()) else {
             return;
         };
+        let _ = id;
         self.priority.set(priority);
 
         let item_type = item.item_type().to_string();
@@ -152,7 +153,7 @@ impl HeroSpotlight {
         set_play_button_content(&self.play_button, resume_label.as_deref().unwrap_or("Play"));
 
         let nav_name = item.name.clone().unwrap_or_else(|| display_name.clone());
-        *self.target.borrow_mut() = Some((id, nav_name, item_type));
+        *self.target.borrow_mut() = Some((item.clone(), nav_name));
         self.page.set_backdrop_for_item(api, item);
         self.container.set_visible(true);
     }
@@ -350,8 +351,8 @@ impl HomeView {
             play_button.connect_clicked(move |_| {
                 let t = target.borrow().clone();
                 let cb = play.borrow().clone();
-                if let (Some((id, name, kind)), Some(cb)) = (t, cb) {
-                    cb(id, name, kind);
+                if let (Some((item, _)), Some(cb)) = (t, cb) {
+                    cb(item);
                 }
             });
         }
@@ -361,8 +362,10 @@ impl HomeView {
             info_button.connect_clicked(move |_| {
                 let t = target.borrow().clone();
                 let cb = nav.borrow().clone();
-                if let (Some((id, name, kind)), Some(cb)) = (t, cb) {
-                    cb(id, name, kind);
+                if let (Some((item, nav_name)), Some(cb)) = (t, cb) {
+                    let id = item.id.clone().unwrap_or_default();
+                    let kind = item.item_type().to_string();
+                    cb(id, nav_name, kind);
                 }
             });
         }

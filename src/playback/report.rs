@@ -12,13 +12,14 @@ use crate::api::{Api, Session};
 
 use super::ipc;
 use super::negotiate::{
-    build_ipc_config, prepare_playlist_entry_with, DeferredEpisodeQueue, PendingPlaylistEpisode,
-    PlayOptions, PlaylistEntry, TrackPreferences,
+    build_ipc_config, prepare_playlist_entry_with, select_trickplay, split_episode_queue,
+    DeferredEpisodeQueue, PendingPlaylistEpisode, PlayOptions, PlaylistEntry, TrackPreferences,
 };
 use super::process::{write_dynamic_playlist_file, PlaybackResources};
 use super::trickplay::{
-    fetch_trickplay_window, send_trickplay_clear, TrickplayBuffers, TrickplayFetchRequest,
-    TrickplayTarget, TrickplayTileCache, TrickplayWindow,
+    fetch_trickplay_window, send_trickplay_clear, send_trickplay_info, trickplay_geometry,
+    window_plan, TrickplayBuffers, TrickplayFetchRequest, TrickplayTarget, TrickplayTileCache,
+    TrickplayWindow, TrickplayWindowPlan,
 };
 
 const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_secs(10);
@@ -213,25 +214,22 @@ async fn wait_for_child_exit(
 }
 
 struct TrickplayController {
-    tx: mpsc::Sender<(u64, Result<TrickplayWindow>)>,
-    rx: mpsc::Receiver<(u64, Result<TrickplayWindow>)>,
-    loading: bool,
-    task: Option<tokio::task::JoinHandle<()>>,
+    task: Option<tokio::task::JoinHandle<Result<TrickplayWindow>>>,
+    manifest_task: Option<tokio::task::JoinHandle<Option<crate::api::models::TrickplayInfo>>>,
     current: Option<TrickplayWindow>,
-    generation: u64,
+    in_flight_plan: Option<(i64, i64)>,
+    pending_prefetch: Option<f64>,
     tile_cache: Arc<tokio::sync::Mutex<TrickplayTileCache>>,
 }
 
 impl TrickplayController {
     fn new() -> Self {
-        let (tx, rx) = mpsc::channel(2);
         Self {
-            tx,
-            rx,
-            loading: false,
             task: None,
+            manifest_task: None,
             current: None,
-            generation: 0,
+            in_flight_plan: None,
+            pending_prefetch: None,
             tile_cache: Arc::new(tokio::sync::Mutex::new(TrickplayTileCache::default())),
         }
     }
@@ -240,54 +238,104 @@ impl TrickplayController {
         if let Some(task) = self.task.take() {
             task.abort();
         }
-        self.loading = false;
-        self.generation = self.generation.wrapping_add(1);
+        if let Some(task) = self.manifest_task.take() {
+            task.abort();
+        }
+        self.in_flight_plan = None;
+        self.pending_prefetch = None;
     }
 
     fn reset_for_episode(&mut self, buffers: Option<&mut TrickplayBuffers>) {
         self.cancel();
         self.current = None;
-        self.tile_cache = Arc::new(tokio::sync::Mutex::new(TrickplayTileCache::default()));
+        // Keep `tile_cache` warm across episode switches alongside disk cache.
         if let Some(buffers) = buffers {
             buffers.clear_queued();
         }
     }
 
-    fn start_fetch(
+    async fn publish_metadata_or_fetch(&mut self, ctx: &ReportContext, opts: &PlayOptions) {
+        if ctx.trickplay_buffers.is_none() {
+            return;
+        }
+        if let Some(info) = opts.trickplay.as_ref() {
+            let _ = send_trickplay_info(&ctx.ipc_commands, info).await;
+            return;
+        }
+        if !opts.trickplay_pending || opts.item_id.is_empty() {
+            return;
+        }
+        if let Some(task) = self.manifest_task.take() {
+            task.abort();
+        }
+        let (api, session, session_gen, item_id, source_id) = (
+            ctx.api.clone(),
+            ctx.session.clone(),
+            ctx.generation,
+            opts.item_id.clone(),
+            opts.media_source_id.clone(),
+        );
+        self.manifest_task = Some(tokio::spawn(async move {
+            api.item_with(&session, session_gen, &item_id, "Trickplay")
+                .await
+                .ok()
+                .and_then(|item| select_trickplay(&item, Some(&source_id)))
+        }));
+    }
+
+    fn start_plan(
         &mut self,
-        api: &Api,
-        session: &Session,
-        session_generation: u64,
+        ctx: &ReportContext,
         opts: &PlayOptions,
-        seconds: f64,
+        plan: TrickplayWindowPlan,
         debounce: bool,
     ) {
         let Some(info) = opts.trickplay.clone() else {
             return;
         };
+        let Ok(geometry) = trickplay_geometry(&info) else {
+            return;
+        };
+        let same = self
+            .current
+            .as_ref()
+            .is_some_and(|w| w.first == plan.first && w.count == plan.count);
+        if same || self.in_flight_plan == Some((plan.first, plan.count)) {
+            return;
+        }
         if let Some(task) = self.task.take() {
             task.abort();
         }
-        self.generation = self.generation.wrapping_add(1);
-        self.loading = true;
-        let previous = if debounce { self.current.clone() } else { None };
-        let target = TrickplayTarget {
-            item_id: opts.item_id.clone(),
-            media_source_id: opts.media_source_id.clone(),
-            info,
-        };
+        self.in_flight_plan = Some((plan.first, plan.count));
         self.task = Some(fetch_trickplay_window(TrickplayFetchRequest {
-            api: api.clone(),
-            session: session.clone(),
-            session_generation,
-            target,
-            seconds,
-            previous,
+            api: ctx.api.clone(),
+            session: ctx.session.clone(),
+            session_generation: ctx.generation,
+            target: TrickplayTarget {
+                item_id: opts.item_id.clone(),
+                media_source_id: opts.media_source_id.clone(),
+                info,
+            },
+            geometry,
+            plan,
+            previous: self.current.clone(),
             tile_cache: self.tile_cache.clone(),
-            generation: self.generation,
             debounce,
-            tx: self.tx.clone(),
         }));
+    }
+
+    fn handle_need(&mut self, ctx: &ReportContext, opts: &PlayOptions, seconds: f64) {
+        let Some(geom) = opts
+            .trickplay
+            .as_ref()
+            .and_then(|i| trickplay_geometry(i).ok())
+        else {
+            return;
+        };
+        let covered = self.current.as_ref().is_some_and(|w| w.covers(seconds));
+        self.pending_prefetch = (!covered).then_some(seconds);
+        let debounce = covered || self.task.is_some();
+        self.start_plan(ctx, opts, window_plan(geom, seconds, covered), debounce);
     }
 }
 
@@ -406,13 +454,54 @@ fn spawn_deferred_episode_loader(
         .unwrap_or_default()
         .as_nanos();
     let handle = tokio::spawn(async move {
+        if api.generation() != generation || tx.is_closed() {
+            return;
+        }
+        let mut series_id = deferred.series_id.filter(|id| !id.is_empty());
+        let mut season_id = deferred.season_id.filter(|id| !id.is_empty());
+        if series_id.is_none() || (!deferred.play_whole_series && season_id.is_none()) {
+            if let Ok(item) = api
+                .item_with(
+                    &session,
+                    generation,
+                    &deferred.episode_id,
+                    "SeriesId,SeasonId",
+                )
+                .await
+            {
+                series_id = series_id.or(item.series_id.filter(|id| !id.is_empty()));
+                season_id = season_id.or(item.season_id.filter(|id| !id.is_empty()));
+            }
+        }
+        let target_season = (!deferred.play_whole_series)
+            .then_some(season_id.as_deref())
+            .flatten();
+        let Some(sid) = series_id
+            .as_deref()
+            .filter(|_| deferred.play_whole_series || target_season.is_some())
+        else {
+            return;
+        };
+        let Ok(episodes) = api
+            .episodes_for_playback_with(&session, generation, sid, target_season)
+            .await
+        else {
+            return;
+        };
+        let (before, after) = split_episode_queue(
+            episodes,
+            &deferred.episode_id,
+            deferred.play_whole_series,
+            1,
+        );
+
         let mut seq = 0usize;
         let batches: Vec<(BatchDirection, Vec<PendingPlaylistEpisode>)> =
-            chunk_after_episodes(deferred.after)
+            chunk_after_episodes(after)
                 .into_iter()
                 .map(|chunk| (BatchDirection::Append, chunk))
                 .chain(
-                    chunk_before_episodes(deferred.before)
+                    chunk_before_episodes(before)
                         .into_iter()
                         .map(|chunk| (BatchDirection::Prepend, chunk)),
                 )
@@ -505,16 +594,7 @@ pub async fn report_loop(mut ctx: ReportContext) {
     );
 
     let mut trickplay = TrickplayController::new();
-    if ctx.trickplay_buffers.is_some() && opts.trickplay.is_some() {
-        trickplay.start_fetch(
-            &ctx.api,
-            &ctx.session,
-            ctx.generation,
-            &opts,
-            position,
-            false,
-        );
-    }
+    trickplay.publish_metadata_or_fetch(&ctx, &opts).await;
 
     loop {
         tokio::select! {
@@ -570,26 +650,39 @@ pub async fn report_loop(mut ctx: ReportContext) {
                     ipc::MpvEvent::Pause(p) => paused = p,
                     ipc::MpvEvent::TrickplayNeed(seconds) => {
                         if active && ctx.trickplay_buffers.is_some() && opts.trickplay.is_some() {
-                            trickplay.start_fetch(
-                                &ctx.api,
-                                &ctx.session,
-                                ctx.generation,
-                                &opts,
-                                seconds,
-                                true,
-                            );
+                            trickplay.handle_need(&ctx, &opts, seconds);
                         }
                     }
                     ipc::MpvEvent::TrickplayReady(fd) => {
+                        let mut prefetch_secs = None;
                         if let Some(buffers) = ctx.trickplay_buffers.as_mut() {
                             if let Some(queued) = buffers.acknowledge(fd).await {
                                 if active && opts.trickplay.is_some() {
-                                    match buffers.publish_or_queue(&ctx.ipc_commands, queued.clone()).await {
+                                    match buffers
+                                        .publish_or_queue(&ctx.ipc_commands, queued.clone())
+                                        .await
+                                    {
                                         Ok(true) => trickplay.current = Some(queued),
                                         Ok(false) => {}
                                         Err(error) => eprintln!("trickplay publish failed: {error:#}"),
                                     }
                                 }
+                            } else if active && trickplay.task.is_none() {
+                                prefetch_secs = trickplay.pending_prefetch.take();
+                            }
+                        }
+                        if let Some(secs) = prefetch_secs {
+                            if let Some(geom) = opts
+                                .trickplay
+                                .as_ref()
+                                .and_then(|i| trickplay_geometry(i).ok())
+                            {
+                                trickplay.start_plan(
+                                    &ctx,
+                                    &opts,
+                                    window_plan(geom, secs, true),
+                                    false,
+                                );
                             }
                         }
                     }
@@ -619,16 +712,7 @@ pub async fn report_loop(mut ctx: ReportContext) {
                         media_source_id = entry.decision.media_source.id.clone();
                         position = resume_ticks.unwrap_or(0) as f64 / 10_000_000.0;
                         paused = false;
-                        if ctx.trickplay_buffers.is_some() && opts.trickplay.is_some() {
-                            trickplay.start_fetch(
-                                &ctx.api,
-                                &ctx.session,
-                                ctx.generation,
-                                &opts,
-                                position,
-                                false,
-                            );
-                        }
+                        trickplay.publish_metadata_or_fetch(&ctx, &opts).await;
                         reporter.send_nonblocking(
                             ReportKind::Playing,
                             session_payload(
@@ -692,18 +776,23 @@ pub async fn report_loop(mut ctx: ReportContext) {
                 }
                 next_report = tokio::time::Instant::now() + PROGRESS_REPORT_INTERVAL;
             }
-            result = trickplay.rx.recv(), if trickplay.loading => {
-                let Some((gen_id, result)) = result else {
-                    trickplay.loading = false;
-                    continue;
-                };
-                if gen_id != trickplay.generation {
-                    continue;
+            manifest = async { trickplay.manifest_task.as_mut().unwrap().await }, if trickplay.manifest_task.is_some() => {
+                trickplay.manifest_task = None;
+                opts.trickplay_pending = false;
+                if active {
+                    if let Ok(Some(info)) = manifest {
+                        opts.trickplay = Some(info.clone());
+                        if ctx.trickplay_buffers.is_some() {
+                            let _ = send_trickplay_info(&ctx.ipc_commands, &info).await;
+                        }
+                    }
                 }
-                trickplay.loading = false;
+            }
+            result = async { trickplay.task.as_mut().unwrap().await }, if trickplay.task.is_some() => {
                 trickplay.task = None;
+                trickplay.in_flight_plan = None;
                 match result {
-                    Ok(window) => {
+                    Ok(Ok(window)) => {
                         if let Some(buffers) = ctx.trickplay_buffers.as_mut() {
                             match buffers.publish_or_queue(&ctx.ipc_commands, window.clone()).await {
                                 Ok(true) => trickplay.current = Some(window),
@@ -712,7 +801,11 @@ pub async fn report_loop(mut ctx: ReportContext) {
                             }
                         }
                     }
-                    Err(error) => eprintln!("trickplay window failed: {error:#}"),
+                    Ok(Err(error)) => {
+                        trickplay.pending_prefetch = None;
+                        eprintln!("trickplay window failed: {error:#}");
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -830,7 +923,11 @@ mod tests {
             .unwrap_or(0);
         request.resize(header_end + content_length, 0);
         socket.read_exact(&mut request[header_end..]).await.unwrap();
-        let body = serde_json::from_slice(&request[header_end..]).unwrap();
+        let body = if content_length == 0 {
+            Value::Null
+        } else {
+            serde_json::from_slice(&request[header_end..]).unwrap()
+        };
         (line, body)
     }
 
@@ -854,6 +951,7 @@ mod tests {
             play_method: PLAY_DIRECT_STREAM.into(),
             play_session_id: Some("play-session".into()),
             trickplay,
+            trickplay_pending: false,
         }
     }
 
@@ -1144,7 +1242,20 @@ mod tests {
             let mut reported_items = Vec::new();
             while let Ok((mut socket, _)) = listener.accept().await {
                 let (line, body) = read_http_request(&mut socket).await;
-                if line.starts_with("POST /Items/ep-3/PlaybackInfo") {
+                if line.starts_with("GET /Shows/series-1/Episodes") {
+                    let resp = r#"{"Items":[{"Id":"ep-3","Name":"Three","Type":"Episode","IndexNumber":3},{"Id":"ep-1","Name":"One","Type":"Episode","IndexNumber":1},{"Id":"ep-2","Name":"Two","Type":"Episode","IndexNumber":2}]}"#;
+                    socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                resp.len(),
+                                resp
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                } else if line.starts_with("POST /Items/ep-3/PlaybackInfo") {
                     negotiated_order.push("ep-3".to_string());
                     let resp = r#"{"PlaySessionId":"s3","MediaSources":[{"Id":"src-3","SupportsDirectPlay":true}]}"#;
                     socket
@@ -1204,26 +1315,10 @@ mod tests {
             PlaybackResources::new(dir.join("mpv.sock"), Vec::new(), None, Some(dir.clone()));
 
         let deferred = DeferredEpisodeQueue {
-            before: vec![PendingPlaylistEpisode {
-                entry_id: 0,
-                item: crate::api::models::BaseItemDto {
-                    id: Some("ep-1".into()),
-                    name: Some("One".into()),
-                    type_field: Some("Episode".into()),
-                    index_number: Some(1),
-                    ..Default::default()
-                },
-            }],
-            after: vec![PendingPlaylistEpisode {
-                entry_id: 2,
-                item: crate::api::models::BaseItemDto {
-                    id: Some("ep-3".into()),
-                    name: Some("Three".into()),
-                    type_field: Some("Episode".into()),
-                    index_number: Some(3),
-                    ..Default::default()
-                },
-            }],
+            episode_id: "ep-2".into(),
+            series_id: Some("series-1".into()),
+            season_id: Some("season-1".into()),
+            play_whole_series: false,
             tracks: TrackPreferences::default(),
         };
 
@@ -1236,8 +1331,8 @@ mod tests {
             api,
             session,
             generation,
-            entries: HashMap::from([(1, entry("ep-2", None))]),
-            initial_entry_id: 1,
+            entries: HashMap::from([(0, entry("ep-2", None))]),
+            initial_entry_id: 0,
             deferred: Some(deferred),
             rx: ev_rx,
             ipc_commands: cmd_tx,
@@ -1265,7 +1360,7 @@ mod tests {
             other => panic!("expected AppendPlaylist, got {other:?}"),
         };
 
-        // Second IPC command must prepend ep-1 (entry_id = 0).
+        // Second IPC command must prepend ep-1 (entry_id = 1).
         let prepend_cmd = tokio::time::timeout(Duration::from_secs(3), cmd_rx.recv())
             .await
             .unwrap()
@@ -1276,7 +1371,7 @@ mod tests {
                 playlist_file,
             } => {
                 assert_eq!(entries.len(), 1);
-                assert_eq!(entries[0].0, 0);
+                assert_eq!(entries[0].0, 1);
                 assert!(std::path::Path::new(&playlist_file).exists());
                 PathBuf::from(playlist_file)
             }
@@ -1308,5 +1403,174 @@ mod tests {
         assert_eq!(reported_items[1].1, "ep-2");
         assert_eq!(reported_items[2].1, "ep-3");
         assert_eq!(reported_items[3].1, "ep-3");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn report_loop_lazy_trickplay_zero_startup_single_tile_hover_and_cache_reuse() {
+        use crate::api::session_contract_tests::{read_request, respond};
+        use std::sync::Mutex;
+
+        let pb =
+            gdk_pixbuf::Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, false, 8, 3200, 1800).unwrap();
+        pb.fill(0x3366_99ff);
+        let tile_jpeg = Arc::new(pb.save_to_bufferv("jpeg", &[]).unwrap());
+        let item_id = format!("ep-tp-{}", std::process::id());
+        let source_id = format!("src-{item_id}");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let fetched_tiles: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let (fetched_srv, jpeg_srv, item_srv, source_srv) = (
+            fetched_tiles.clone(),
+            tile_jpeg.clone(),
+            item_id.clone(),
+            source_id.clone(),
+        );
+        let server = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let req = read_request(&mut s).await;
+                if req.target.contains("Fields=Trickplay") {
+                    let body = format!(
+                        r#"{{"Id":"{item_srv}","Trickplay":{{"{source_srv}":{{"320":{{"Width":320,"Height":180,"Interval":10000,"TileWidth":10,"TileHeight":10,"TileCount":10,"ThumbnailCount":1000}}}}}}}}"#
+                    );
+                    respond(&mut s, &body).await;
+                } else if req.target.contains("/Trickplay/") {
+                    fetched_srv.lock().unwrap().push(req.target);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        jpeg_srv.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let _ = s.write_all(&jpeg_srv).await;
+                } else {
+                    respond_empty(&mut s).await;
+                }
+            }
+        });
+
+        let (api, _) = Api::new(Client::new(&base, "device".into()));
+        let mut session = api.snapshot();
+        session.user_id = Some("user-a".into());
+        session.token = Some("token-a".into());
+        api.set_session(session.clone());
+        let scope = crate::ui::cache::CacheScope::from_session(&session).unwrap();
+        let cached: Vec<_> = ["0", "1"]
+            .into_iter()
+            .map(|t| scope.path("trickplay", &[&item_id, &source_id, "320", t], "jpg"))
+            .collect();
+        cached.iter().for_each(|p| {
+            let _ = std::fs::remove_file(p);
+        });
+
+        let mut ep0 = entry(&item_id, None);
+        ep0.options.trickplay_pending = true;
+        let (ev_tx, ev_rx) = mpsc::channel(16);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(16);
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (finished_tx, mut finished_rx) = watch::channel(false);
+        let handle = tokio::spawn(report_loop(ReportContext {
+            api: api.clone(),
+            session,
+            generation: api.generation(),
+            entries: HashMap::from([(0, ep0), (1, entry("ep-other", None))]),
+            initial_entry_id: 0,
+            deferred: None,
+            rx: ev_rx,
+            ipc_commands: cmd_tx,
+            resources: PlaybackResources::new(
+                std::env::temp_dir().join("nonexistent-tp-lazy.sock"),
+                Vec::new(),
+                None,
+                None,
+            ),
+            trickplay_buffers: create_trickplay_buffers().unwrap(),
+            shutdown_rx,
+            finished_tx: Some(finished_tx),
+        }));
+
+        async fn recv_tp(rx: &mut mpsc::Receiver<ipc::MpvCommand>) -> Vec<String> {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                ipc::MpvCommand::ScriptMessageTo { target, args } => {
+                    assert_eq!(target, "thumbfast");
+                    args
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+
+        // Startup emits lazy trickplay-info with 0 trickplay tile bytes fetched.
+        assert_eq!(
+            recv_tp(&mut cmd_rx).await,
+            vec![
+                "jellyfin-trickplay-info",
+                "10000",
+                "320",
+                "180",
+                "1000",
+                "100"
+            ]
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(fetched_tiles.lock().unwrap().is_empty());
+
+        // First hover fetches ONLY tile 0 (1 RTT) -> 100-frame window on @fd0.
+        ev_tx
+            .send(ipc::MpvEvent::TrickplayNeed(450.0))
+            .await
+            .unwrap();
+        let w1 = recv_tp(&mut cmd_rx).await;
+        assert_eq!(
+            (w1[0].as_str(), w1[1].as_str(), w1[6].as_str()),
+            ("jellyfin-trickplay-window", "100", "0")
+        );
+        assert_eq!(fetched_tiles.lock().unwrap().len(), 1);
+        assert!(fetched_tiles.lock().unwrap()[0].contains("/Trickplay/320/0.jpg"));
+        let fd0: i32 = w1[5].trim_start_matches('@').parse().unwrap();
+
+        // Acking @fd0 triggers async neighbor prefetch of ONLY tile 1 -> 200-frame window on @fd1.
+        ev_tx
+            .send(ipc::MpvEvent::TrickplayReady(fd0))
+            .await
+            .unwrap();
+        let w2 = recv_tp(&mut cmd_rx).await;
+        let fd1: i32 = w2[5].trim_start_matches('@').parse().unwrap();
+        assert!(
+            fd0 != fd1 && (w2[1].as_str(), w2[8].as_str(), w2[9].as_str()) == ("200", "0", "174")
+        );
+        assert_eq!(fetched_tiles.lock().unwrap().len(), 2);
+        assert!(fetched_tiles.lock().unwrap()[1].contains("/Trickplay/320/1.jpg"));
+        ev_tx
+            .send(ipc::MpvEvent::TrickplayReady(fd1))
+            .await
+            .unwrap();
+
+        // Switching episodes and returning reuses preserved TrickplayTileCache with 0 new fetches.
+        ev_tx.send(ipc::MpvEvent::Loaded(1)).await.unwrap();
+        assert_eq!(recv_tp(&mut cmd_rx).await, vec!["jellyfin-trickplay-clear"]);
+        ev_tx.send(ipc::MpvEvent::Loaded(0)).await.unwrap();
+        assert_eq!(recv_tp(&mut cmd_rx).await, vec!["jellyfin-trickplay-clear"]);
+        assert_eq!(recv_tp(&mut cmd_rx).await[0], "jellyfin-trickplay-info");
+        ev_tx
+            .send(ipc::MpvEvent::TrickplayNeed(450.0))
+            .await
+            .unwrap();
+        assert_eq!(recv_tp(&mut cmd_rx).await[0], "jellyfin-trickplay-window");
+        assert_eq!(fetched_tiles.lock().unwrap().len(), 2);
+
+        ev_tx.send(ipc::MpvEvent::Closed).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), finished_rx.wait_for(|d| *d))
+            .await
+            .unwrap()
+            .unwrap();
+        handle.await.unwrap();
+        server.abort();
+        cached.iter().for_each(|p| {
+            let _ = std::fs::remove_file(p);
+        });
     }
 }
