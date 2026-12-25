@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use futures::{stream, StreamExt};
+use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -253,6 +253,7 @@ impl TrickplayController {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_fetch(
         &mut self,
         api: &Api,
@@ -261,6 +262,7 @@ impl TrickplayController {
         opts: &PlayOptions,
         seconds: f64,
         debounce: bool,
+        buffers: Option<&TrickplayBuffers>,
     ) {
         let Some(info) = opts.trickplay.clone() else {
             return;
@@ -276,6 +278,7 @@ impl TrickplayController {
             media_source_id: opts.media_source_id.clone(),
             info,
         };
+        let memfd_target = buffers.map(TrickplayBuffers::prepare_target);
         self.task = Some(fetch_trickplay_window(TrickplayFetchRequest {
             api: api.clone(),
             session: session.clone(),
@@ -284,6 +287,7 @@ impl TrickplayController {
             seconds,
             previous,
             tile_cache: self.tile_cache.clone(),
+            memfd_target,
             generation: self.generation,
             debounce,
             tx: self.tx.clone(),
@@ -513,6 +517,7 @@ pub async fn report_loop(mut ctx: ReportContext) {
             &opts,
             position,
             false,
+            ctx.trickplay_buffers.as_ref(),
         );
     }
 
@@ -577,6 +582,7 @@ pub async fn report_loop(mut ctx: ReportContext) {
                                 &opts,
                                 seconds,
                                 true,
+                                ctx.trickplay_buffers.as_ref(),
                             );
                         }
                     }
@@ -627,6 +633,7 @@ pub async fn report_loop(mut ctx: ReportContext) {
                                 &opts,
                                 position,
                                 false,
+                                ctx.trickplay_buffers.as_ref(),
                             );
                         }
                         reporter.send_nonblocking(

@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
+use bytes::Bytes;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::api::Session;
@@ -109,12 +110,12 @@ pub async fn read_bytes(
     namespace: &str,
     key_parts: &[&str],
     ext: &str,
-) -> Option<Vec<u8>> {
+) -> Option<Bytes> {
     let path = scope.path(namespace, key_parts, ext);
     tokio::task::spawn_blocking(move || {
         let bytes = std::fs::read(&path).ok()?;
         touch_mtime(&path);
-        Some(bytes)
+        Some(Bytes::from(bytes))
     })
     .await
     .ok()
@@ -259,7 +260,11 @@ fn spawn_eviction_worker(coord: &'static EvictionCoordinator) {
             tokio::time::sleep(Duration::from_millis(400)).await;
             while coord.dirty.swap(false, Ordering::AcqRel) {
                 let limit_mb = coord.pending_limit_mb.load(Ordering::Acquire);
-                let _ = tokio::task::spawn_blocking(move || enforce_cache_limit(limit_mb)).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    enforce_cache_limit(limit_mb);
+                    crate::ui::trim_c_heap();
+                })
+                .await;
             }
             coord.running.store(false, Ordering::Release);
             if coord.dirty.load(Ordering::Acquire)
@@ -382,7 +387,7 @@ mod tests {
                 "images",
                 &["item1", "Primary", "tag1", "360"],
                 "img",
-                vec![1, 2, 3],
+                Bytes::from_static(&[1, 2, 3]),
             )
             .await;
             assert_eq!(
@@ -393,7 +398,7 @@ mod tests {
                     "img"
                 )
                 .await,
-                Some(vec![1, 2, 3])
+                Some(Bytes::from_static(&[1, 2, 3]))
             );
             assert_eq!(
                 read_bytes(

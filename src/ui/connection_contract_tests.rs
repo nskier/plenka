@@ -65,19 +65,23 @@ fn wait_until(condition: impl Fn() -> bool) {
 #[ignore = "requires a GTK display; run with the Broadway backend or a desktop session"]
 fn server_account_navigation_password_and_quick_connect() {
     if std::env::var_os("JELLYFIN_UI_CONTRACT_CHILD").is_none() {
-        let root = std::env::temp_dir().join(format!(
-            "jellyfin-connection-ui-test-{}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("plenka-ui-contract-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir(&root).unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "ui::app::connection_contract_tests::server_account_navigation_password_and_quick_connect", "--ignored", "--nocapture"])
+            .args([
+                "--exact",
+                "ui::app::connection_contract_tests::server_account_navigation_password_and_quick_connect",
+                "--ignored",
+                "--nocapture",
+            ])
             .env("JELLYFIN_UI_CONTRACT_CHILD", "1")
             .env("XDG_CONFIG_HOME", &root)
             .env("XDG_CACHE_HOME", &root)
             .env("NO_PROXY", "127.0.0.1,localhost")
             .env("no_proxy", "127.0.0.1,localhost")
-            .output().unwrap();
+            .output()
+            .unwrap();
         let _ = std::fs::remove_dir_all(root);
         assert!(
             output.status.success(),
@@ -88,8 +92,10 @@ fn server_account_navigation_password_and_quick_connect() {
         return;
     }
 
+    use std::os::unix::fs::MetadataExt;
+
     adw::init().unwrap();
-    keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+    let keyring_writes = crate::config::install_test_keyring();
     let listener = runtime()
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
         .unwrap();
@@ -120,10 +126,10 @@ fn server_account_navigation_password_and_quick_connect() {
                 } else if request.target.ends_with("/Users/AuthenticateWithQuickConnect") {
                     assert!(request.target.starts_with("/c/"));
                     r#"{"AccessToken":"quick-user-token","User":{"Id":"quick-c","Name":"Quick User"}}"#
+                } else if request.target.ends_with("/Users/alice-a/Views") {
+                    assert!(request.header("authorization").unwrap().contains("Token=\"alice-token\""));
+                    r#"{"Items":[{"Id":"lib-movies","Name":"Movies","CollectionType":"movies","Type":"CollectionFolder"}]}"#
                 } else {
-                    if request.target.ends_with("/Users/alice-a/Views") {
-                        assert!(request.header("authorization").unwrap().contains("Token=\"alice-token\""));
-                    }
                     if request.target.ends_with("/Users/bob-b/Views") {
                         assert!(request.header("authorization").unwrap().contains("Token=\"bob-token\""));
                     }
@@ -184,6 +190,47 @@ fn server_account_navigation_password_and_quick_connect() {
         controller.borrow().api.snapshot().user_id.as_deref(),
         Some("alice-a")
     );
+    // Simulate cold restart with saved Alice session: auto-login reuses preloaded
+    // libraries without rewriting config.json, token fallback files, or keyring.
+    {
+        let stamp = |p: &std::path::Path| {
+            let m = std::fs::metadata(p).unwrap();
+            (m.ino(), m.mtime(), m.mtime_nsec())
+        };
+        let token_stamps = || {
+            let mut entries: Vec<_> = std::fs::read_dir(crate::config::config_dir().join("tokens"))
+                .unwrap()
+                .map(|e| {
+                    let p = e.unwrap().path();
+                    (p.clone(), stamp(&p))
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries
+        };
+        let cfg_path = crate::config::config_path();
+        let (cfg_before, toks_before, writes_before) = (
+            stamp(&cfg_path),
+            token_stamps(),
+            keyring_writes.load(Ordering::SeqCst),
+        );
+        let auto_ctrl = build_views(&application);
+        let auto_win = application
+            .windows()
+            .into_iter()
+            .find(|w| w != window.upcast_ref::<gtk::Window>())
+            .unwrap();
+        wait_until(|| auto_ctrl.borrow().stack.visible_child_name().as_deref() == Some("main"));
+        assert_eq!(
+            auto_ctrl.borrow().api.snapshot().user_id.as_deref(),
+            Some("alice-a")
+        );
+        assert_eq!(auto_ctrl.borrow().libraries.len(), 1);
+        assert_eq!(stamp(&cfg_path), cfg_before);
+        assert_eq!(token_stamps(), toks_before);
+        assert_eq!(keyring_writes.load(Ordering::SeqCst), writes_before);
+        auto_win.close();
+    }
     button(&window, "Back to Accounts").emit_clicked();
     assert!(!controller.borrow().api.is_authenticated());
     assert!(has_label(&window, "Accounts"));

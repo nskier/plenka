@@ -471,9 +471,19 @@ impl MediaPage {
         self.state.image.clear();
         self.state.background.clear_palette();
         if let Some((id, tag)) = &source {
-            self.state
-                .image
-                .load_item_image(api, id, "Backdrop", Some(tag.clone()), 1600);
+            let bg_weak = self.state.background.downgrade();
+            self.state.image.load_item_image_with_palette(
+                api,
+                id,
+                "Backdrop",
+                Some(tag.clone()),
+                1600,
+                move |pal| {
+                    if let Some(bg) = bg_weak.upgrade() {
+                        bg.stage_palette(pal);
+                    }
+                },
+            );
         }
         *self.state.source.borrow_mut() = source;
     }
@@ -902,6 +912,7 @@ mod canvas_imp {
     pub struct EditorialCanvas {
         pub picture: OnceCell<gtk::Picture>,
         pub palette: Cell<Option<CanvasPalette>>,
+        pub pending_palette: Cell<Option<Option<CanvasPalette>>>,
         pub reveal: Cell<f64>,
         pub scroll_offset: Cell<f64>,
         pub tall_hero: Cell<bool>,
@@ -1137,10 +1148,17 @@ impl EditorialCanvas {
             let Some(widget) = weak.upgrade() else {
                 return;
             };
-            let extracted = picture
-                .paintable()
-                .and_then(|p| p.downcast::<gtk::gdk::Texture>().ok())
-                .and_then(|tex| CanvasPalette::extract_from_texture(&tex));
+            let extracted = if picture.paintable().is_none() {
+                widget.imp().pending_palette.set(None);
+                None
+            } else if let Some(precomputed) = widget.imp().pending_palette.take() {
+                precomputed
+            } else {
+                picture
+                    .paintable()
+                    .and_then(|p| p.downcast::<gtk::gdk::Texture>().ok())
+                    .and_then(|tex| CanvasPalette::extract_from_texture(&tex))
+            };
             widget.imp().palette.set(extracted);
             if let Some(cb) = widget.imp().on_palette_change.borrow().as_ref() {
                 cb(extracted);
@@ -1167,7 +1185,12 @@ impl EditorialCanvas {
         self.queue_draw();
     }
 
+    pub fn stage_palette(&self, palette: Option<CanvasPalette>) {
+        self.imp().pending_palette.set(Some(palette));
+    }
+
     pub fn clear_palette(&self) {
+        self.imp().pending_palette.set(None);
         self.imp().palette.set(None);
         self.imp().reveal.set(0.0);
         if let Some(cb) = self.imp().on_palette_change.borrow().as_ref() {
