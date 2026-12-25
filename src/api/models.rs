@@ -138,6 +138,8 @@ pub struct BaseItemDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub child_count: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub recursive_item_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub season_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub series_id: Option<String>,

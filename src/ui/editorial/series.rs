@@ -1,32 +1,29 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 use adw::glib;
 use adw::gtk;
 use adw::gtk::prelude::*;
-use async_channel::bounded;
-use tokio::task::AbortHandle;
 
 use super::media_page::{
     make_spec_strip, populate_spec_strip, wrap_details_column, EditorialBand, EditorialSection,
     HeroTitle, MediaPage,
 };
 use super::season::{CompactThumbnails, EpisodeRowMedia};
-use crate::api::models::{items_content_eq, BaseItemDto, UserDataChangeItem};
+use crate::api::models::{BaseItemDto, UserDataChangeItem};
 use crate::api::Api;
 use crate::ui::detail::DetailSeed;
-use crate::ui::media::{fully_watched, season_fully_watched, WatchedIndicator};
-use crate::ui::series::{SeriesBundle, SeriesDelta, SeriesEvent};
-use crate::ui::{card, runtime, set_play_button_content, Navigate, Play};
+use crate::ui::media::{fully_watched, WatchedIndicator};
+use crate::ui::series::{SeriesCommonWidgets, SeriesController, SeriesHost, SeriesProgress};
+use crate::ui::{Navigate, Play};
 
 pub struct SeriesView {
     pub widget: gtk::Box,
-    inner: Rc<SeriesInner>,
+    inner: Rc<SeriesController<EditorialHost>>,
 }
 
-struct SeriesInner {
-    api: Api,
+struct EditorialHost {
     page: MediaPage,
     compact_thumbs: CompactThumbnails,
     hero_title: HeroTitle,
@@ -35,59 +32,11 @@ struct SeriesInner {
     about_band: gtk::Box,
     overview: gtk::Label,
     tags: gtk::Label,
-    action: gtk::Button,
-    watched: gtk::Button,
-    watched_handler: RefCell<Option<glib::SignalHandlerId>>,
-    seasons_band: gtk::Box,
-    seasons: adw::WrapBox,
-    episodes_summary: gtk::Label,
     episodes: gtk::FlowBox,
-    status: gtk::Label,
-    navigate: RefCell<Option<Navigate>>,
-    play: RefCell<Option<Play>>,
-    action_target: RefCell<Option<BaseItemDto>>,
-    autoplay: Cell<bool>,
-    loaded_once: Cell<bool>,
-    season_request: Cell<u64>,
-    series_abort: RefCell<Option<AbortHandle>>,
-    season_abort: RefCell<Option<AbortHandle>>,
-    season_indicators: RefCell<HashMap<String, WatchedIndicator>>,
-    episode_indicators: RefCell<HashMap<String, WatchedIndicator>>,
-    seasons_state: RefCell<Vec<BaseItemDto>>,
-    episode_state: RefCell<Vec<BaseItemDto>>,
-    active_season_episodes: RefCell<Vec<String>>,
-    selected_season: RefCell<Option<String>>,
-    rendered_bundle: RefCell<Option<SeriesBundle>>,
-    rendered_season_episodes: RefCell<Option<(String, Vec<BaseItemDto>)>>,
-}
-
-impl Drop for SeriesInner {
-    fn drop(&mut self) {
-        if let Some(handle) = self.series_abort.borrow_mut().take() {
-            handle.abort();
-        }
-        if let Some(handle) = self.season_abort.borrow_mut().take() {
-            handle.abort();
-        }
-    }
 }
 
 pub(super) fn set_watched_icon(button: &gtk::Button, watched: bool) {
-    button.set_icon_name(if watched {
-        "view-conceal-symbolic"
-    } else {
-        "view-reveal-symbolic"
-    });
-    if watched {
-        button.add_css_class("editorial-watched-active");
-    } else {
-        button.remove_css_class("editorial-watched-active");
-    }
-    button.set_tooltip_text(Some(if watched {
-        "Mark as unwatched"
-    } else {
-        "Mark as watched"
-    }));
+    crate::ui::series::set_watched_icon(button, watched, "editorial-watched-active");
 }
 
 pub(super) fn configure_watched_button_with_change(
@@ -96,57 +45,14 @@ pub(super) fn configure_watched_button_with_change(
     item: &BaseItemDto,
     on_change: Option<Rc<dyn Fn(bool)>>,
 ) -> (Rc<Cell<bool>>, Option<glib::SignalHandlerId>) {
-    let watched = fully_watched(item);
-    let state = Rc::new(Cell::new(watched));
-    let Some(id) = item.id.clone().filter(|id| !id.is_empty()) else {
-        button.set_visible(false);
-        return (state, None);
-    };
-    set_watched_icon(button, watched);
-    button.set_visible(true);
-    button.set_sensitive(true);
-    let state_ref = state.clone();
-    let api = api.clone();
-    let handler = button.connect_clicked(move |button| {
-        let next = !state.get();
-        let generation = api.generation();
-        state.set(next);
-        set_watched_icon(button, next);
-        if let Some(on_change) = &on_change {
-            on_change(next);
-        }
-        button.set_sensitive(false);
-
-        let (tx, rx) = bounded(1);
-        let api_task = api.clone();
-        let id = id.clone();
-        runtime().spawn(async move {
-            let result =
-                crate::ui::series::mark_watched_with_cache(&api_task, generation, &id, next).await;
-            let _ = tx.send(result).await;
-        });
-
-        let api_main = api.clone();
-        let button = button.clone();
-        let state = state.clone();
-        let on_change = on_change.clone();
-        glib::spawn_future_local(async move {
-            let result = rx.recv().await;
-            if api_main.generation() != generation {
-                return;
-            }
-            if matches!(result, Ok(Err(_))) {
-                state.set(!next);
-                set_watched_icon(&button, !next);
-                if let Some(on_change) = on_change {
-                    on_change(!next);
-                }
-                button.set_tooltip_text(Some("Could not update watched state"));
-            }
-            button.set_sensitive(true);
-        });
-    });
-    (state_ref, Some(handler))
+    crate::ui::series::configure_watched_button(
+        button,
+        api,
+        item,
+        "editorial-watched-active",
+        on_change,
+        None,
+    )
 }
 
 impl SeriesView {
@@ -287,59 +193,36 @@ impl SeriesView {
         widget.set_vexpand(true);
         widget.append(&page.widget);
 
-        let inner = Rc::new(SeriesInner {
+        let episodes_widget: gtk::Widget = episodes.clone().upcast();
+        let inner = SeriesController::new(
             api,
-            page,
-            compact_thumbs,
-            hero_title,
-            subtitle,
-            spec_strip,
-            about_band: about_band.widget,
-            overview,
-            tags,
-            action: action.clone(),
-            watched,
-            watched_handler: RefCell::new(None),
-            seasons_band: seasons_band.widget,
-            seasons,
-            episodes_summary,
-            episodes,
-            status,
-            navigate: RefCell::new(None),
-            play: RefCell::new(None),
-            action_target: RefCell::new(None),
-            autoplay: Cell::new(false),
-            loaded_once: Cell::new(false),
-            season_request: Cell::new(0),
-            series_abort: RefCell::new(None),
-            season_abort: RefCell::new(None),
-            season_indicators: RefCell::new(HashMap::new()),
-            episode_indicators: RefCell::new(HashMap::new()),
-            seasons_state: RefCell::new(Vec::new()),
-            episode_state: RefCell::new(Vec::new()),
-            active_season_episodes: RefCell::new(Vec::new()),
-            selected_season: RefCell::new(None),
-            rendered_bundle: RefCell::new(None),
-            rendered_season_episodes: RefCell::new(None),
-        });
-
-        let weak = Rc::downgrade(&inner);
-        action.connect_clicked(move |_| {
-            let Some(inner) = weak.upgrade() else {
-                return;
-            };
-            let target = inner.action_target.borrow().clone();
-            let play = inner.play.borrow().clone();
-            if let (Some(episode), Some(play)) = (target, play) {
-                play(episode);
-            }
-        });
-
+            EditorialHost {
+                page,
+                compact_thumbs,
+                hero_title,
+                subtitle,
+                spec_strip,
+                about_band: about_band.widget,
+                overview,
+                tags,
+                episodes,
+            },
+            SeriesCommonWidgets {
+                action,
+                watched,
+                seasons_section: seasons_band.widget,
+                seasons,
+                episodes_summary,
+                episodes_widget,
+                status,
+                hide_empty_summary: true,
+            },
+        );
         Self { widget, inner }
     }
 
     pub fn set_open_item(&self, cb: Navigate) {
-        *self.inner.navigate.borrow_mut() = Some(cb);
+        self.inner.set_open_item(cb);
     }
 
     pub fn page(&self) -> &MediaPage {
@@ -347,177 +230,61 @@ impl SeriesView {
     }
 
     pub fn set_play_item(&self, cb: Play) {
-        *self.inner.play.borrow_mut() = Some(cb);
+        self.inner.set_play_item(cb);
     }
 
     pub fn load(&self, series_id: &str, name: &str) {
-        self.load_internal(series_id, name, false);
+        self.inner.load(series_id, name);
     }
 
     pub fn load_and_play(&self, series_id: &str, name: &str) {
-        self.inner.autoplay.set(true);
-        self.load_internal(series_id, name, false);
+        self.inner.load_and_play(series_id, name);
     }
 
     pub fn refresh(&self, series_id: &str, name: &str) {
-        self.load_internal(series_id, name, true);
+        self.inner.refresh(series_id, name);
     }
 
     pub(crate) fn episode_seed(&self, episode_id: &str) -> Option<DetailSeed> {
-        self.inner
-            .rendered_bundle
-            .borrow()
-            .as_ref()
-            .and_then(|bundle| bundle.episode_seed(episode_id))
+        self.inner.episode_seed(episode_id)
     }
 
     pub fn apply_user_data_updates(&self, updates: &[UserDataChangeItem]) -> bool {
-        let delta = {
-            let mut bundle_ref = self.inner.rendered_bundle.borrow_mut();
-            let Some(bundle) = bundle_ref.as_mut() else {
-                return false;
-            };
-            let mut episode_state = self.inner.episode_state.borrow_mut();
-            bundle.apply_user_data_updates(updates, &mut episode_state)
-        };
-        match delta {
-            SeriesDelta::Unchanged => false,
-            SeriesDelta::SeriesRootChanged => true,
-            SeriesDelta::EpisodesUpdated => {
-                self.inner.sync_watched_indicators();
-                let summary_count = {
-                    let active = self.inner.active_season_episodes.borrow();
-                    let all_eps = self.inner.episode_state.borrow();
-                    (!active.is_empty()).then(|| {
-                        let watched = all_eps
-                            .iter()
-                            .filter(|ep| {
-                                ep.id
-                                    .as_deref()
-                                    .is_some_and(|id| active.iter().any(|a| a == id))
-                                    && fully_watched(ep)
-                            })
-                            .count();
-                        (active.len(), watched)
-                    })
-                };
-                if let Some((total, watched)) = summary_count {
-                    self.inner
-                        .episodes_summary
-                        .set_text(&format!("{watched}/{total} watched"));
-                }
-                false
-            }
-        }
-    }
-
-    fn load_internal(&self, series_id: &str, name: &str, preserve_episode_content: bool) {
-        let load = self.inner.page.begin(&self.inner.api, series_id);
-        if let Some(handle) = self.inner.series_abort.borrow_mut().take() {
-            handle.abort();
-        }
-        if !preserve_episode_content {
-            if let Some(handle) = self.inner.season_abort.borrow_mut().take() {
-                handle.abort();
-            }
-            self.inner.hero_title.clear_logo();
-            self.inner.season_indicators.borrow_mut().clear();
-            self.inner.episode_indicators.borrow_mut().clear();
-            self.inner.active_season_episodes.borrow_mut().clear();
-            *self.inner.selected_season.borrow_mut() = None;
-            *self.inner.rendered_bundle.borrow_mut() = None;
-            *self.inner.rendered_season_episodes.borrow_mut() = None;
-            self.inner.episodes_summary.set_text("");
-            self.inner.episodes_summary.set_visible(false);
-            self.inner.status.set_text("Loading series…");
-            self.inner.status.set_visible(true);
-            for child in crate::ui::children(&self.inner.seasons) {
-                self.inner.seasons.remove(&child);
-            }
-        }
-        self.inner.hero_title.set_text(name);
-        if !self.inner.loaded_once.get() {
-            self.inner.action.set_visible(false);
-            self.inner.watched.set_visible(false);
-        }
-
-        let (rx, abort) = crate::ui::series::spawn_series_load(
-            &self.inner.api,
-            series_id,
-            preserve_episode_content,
-        );
-        *self.inner.series_abort.borrow_mut() = Some(abort);
-
-        let inner_weak = Rc::downgrade(&self.inner);
-        let id = series_id.to_string();
-        glib::spawn_future_local(async move {
-            while let Ok(event) = rx.recv().await {
-                let Some(inner) = inner_weak.upgrade() else {
-                    return;
-                };
-                if !load.is_current(&inner.api) {
-                    return;
-                }
-                match event {
-                    SeriesEvent::Preview(series) => {
-                        if inner.rendered_bundle.borrow().is_none() {
-                            inner.apply_header_preview(&series);
-                        }
-                    }
-                    SeriesEvent::Bundle(bundle) => {
-                        inner.loaded_once.set(true);
-                        if inner
-                            .rendered_bundle
-                            .borrow()
-                            .as_ref()
-                            .is_some_and(|cur| cur.content_eq(&bundle))
-                        {
-                            continue;
-                        }
-                        let (had_bundle, seasons_same) = {
-                            let prev = inner.rendered_bundle.borrow();
-                            match prev.as_ref() {
-                                Some(cur) => {
-                                    (true, items_content_eq(&cur.seasons, &bundle.seasons))
-                                }
-                                None => (false, false),
-                            }
-                        };
-                        *inner.rendered_bundle.borrow_mut() = Some(bundle.clone());
-                        let keep_seasons = (preserve_episode_content || had_bundle) && seasons_same;
-                        let selected = inner.selected_season.borrow().clone();
-                        let selected_eps = selected
-                            .as_deref()
-                            .and_then(|sid| bundle.episodes.get(sid).cloned());
-                        inner.apply_loaded_series(&id, bundle, keep_seasons, &load, &inner_weak);
-                        if keep_seasons {
-                            if let (Some(sid), Some(eps)) = (selected, selected_eps) {
-                                inner.render_episodes(&sid, eps, &inner_weak);
-                            }
-                        }
-                    }
-                    SeriesEvent::Done => {}
-                    SeriesEvent::Error => {
-                        inner.loaded_once.set(true);
-                        inner.autoplay.set(false);
-                        if inner.rendered_bundle.borrow().is_none() {
-                            inner
-                                .status
-                                .set_text("Could not load this series. Reopen the page to retry.");
-                        }
-                    }
-                }
-            }
-        });
+        self.inner.apply_user_data_updates(updates)
     }
 }
 
-impl SeriesInner {
-    fn apply_header_preview(&self, series: &BaseItemDto) {
-        self.page.set_item(&self.api, series);
+impl SeriesHost for EditorialHost {
+    type Load = super::media_page::PageLoad;
+    const WATCHED_ACTIVE_CLASS: &'static str = "editorial-watched-active";
+
+    fn begin_load(&self, api: &Api, series_id: &str) -> Self::Load {
+        self.page.begin(api, series_id)
+    }
+
+    fn is_current(&self, load: &Self::Load, api: &Api) -> bool {
+        load.is_current(api)
+    }
+
+    fn set_title(&self, name: &str) {
+        self.hero_title.set_text(name);
+    }
+
+    fn reset_header(&self) {
+        self.hero_title.clear_logo();
+    }
+
+    fn apply_header(
+        &self,
+        api: &Api,
+        series: &BaseItemDto,
+        season_count: usize,
+        progress: Option<SeriesProgress>,
+    ) {
+        self.page.set_item(api, series);
         self.hero_title
             .set_text(series.name.as_deref().unwrap_or_default());
-        self.hero_title.load_logo_for_item(&self.api, series);
+        self.hero_title.load_logo_for_item(api, series);
         let sub = series_subtitle(series);
         self.subtitle.set_text(&sub);
         self.subtitle.set_visible(!sub.is_empty());
@@ -528,85 +295,68 @@ impl SeriesInner {
         self.tags.set_visible(!tags_text.is_empty());
         self.about_band
             .set_visible(!overview_text.is_empty() || !tags_text.is_empty());
+        self.populate_specs(series, season_count, progress);
     }
 
-    fn apply_loaded_series(
+    fn update_progress(
         &self,
-        series_id: &str,
-        cache: SeriesBundle,
-        preserve_episode_content: bool,
-        load: &super::media_page::PageLoad,
-        self_weak: &Weak<SeriesInner>,
+        series: &BaseItemDto,
+        season_count: usize,
+        progress: Option<SeriesProgress>,
     ) {
-        let SeriesBundle {
-            series,
-            seasons,
-            next_up,
-            episodes: cached_episodes,
-        } = cache;
-
-        self.page.set_item(&self.api, &series);
-        self.hero_title
-            .set_text(series.name.as_deref().unwrap_or_default());
-        self.hero_title.load_logo_for_item(&self.api, &series);
-
-        let sub = series_subtitle(&series);
-        self.subtitle.set_text(&sub);
-        self.subtitle.set_visible(!sub.is_empty());
-
-        let flat_episodes: Vec<BaseItemDto> = cached_episodes.values().flatten().cloned().collect();
-        self.populate_specs(&series, seasons.len(), &flat_episodes);
-
-        let overview_text = series.overview.as_deref().unwrap_or("").trim();
-        self.overview.set_text(overview_text);
-        let tags_text = series_tags(&series);
-        self.tags.set_text(&tags_text);
-        self.tags.set_visible(!tags_text.is_empty());
-        self.about_band
-            .set_visible(!overview_text.is_empty() || !tags_text.is_empty());
-
-        *self.seasons_state.borrow_mut() = seasons.clone();
-        *self.episode_state.borrow_mut() = flat_episodes;
-
-        self.sync_watched_indicators();
-
-        let next = next_up
-            .iter()
-            .find(|episode| episode.series_id.as_deref() == Some(series_id));
-        let fallback = if next.is_none() {
-            let episodes = self.episode_state.borrow().clone();
-            pick_fallback_episode(episodes)
-        } else {
-            None
-        };
-        let selected = next.or(fallback.as_ref().map(|(episode, _)| episode));
-        self.configure_series_actions(
-            &series,
-            selected,
-            fallback.as_ref().is_some_and(|(_, r)| *r),
-        );
-
-        if preserve_episode_content {
-            return;
-        }
-        self.season_indicators.borrow_mut().clear();
-        for child in crate::ui::children(&self.seasons) {
-            self.seasons.remove(&child);
-        }
-        let next_season_id =
-            self.selected_season.borrow().clone().or_else(|| {
-                next.and_then(|ep| ep.season_id.clone().or_else(|| ep.parent_id.clone()))
-            });
-        self.populate_season_buttons(
-            series_id,
-            seasons,
-            next_season_id.as_deref(),
-            load,
-            self_weak,
-        );
+        self.populate_specs(series, season_count, progress);
     }
 
-    fn populate_specs(&self, series: &BaseItemDto, season_count: usize, episodes: &[BaseItemDto]) {
+    fn clear_episodes(&self) {
+        self.compact_thumbs.clear();
+        for child in crate::ui::children(&self.episodes) {
+            self.episodes.remove(&child);
+        }
+    }
+
+    fn render_episodes(
+        &self,
+        api: &Api,
+        items: Vec<BaseItemDto>,
+        navigate: Option<Navigate>,
+        on_watch_change: Rc<dyn Fn(String, bool)>,
+        indicators: &RefCell<HashMap<String, WatchedIndicator>>,
+    ) {
+        let image_width = super::season::episode_image_width(&items);
+        let image_aspect_ratio = super::season::episode_image_aspect_ratio(&items);
+        for item in items {
+            let indicator = WatchedIndicator::new(fully_watched(&item));
+            if let Some(id) = &item.id {
+                indicators
+                    .borrow_mut()
+                    .insert(id.clone(), indicator.clone());
+            }
+            self.episodes.insert(
+                &super::season::episode_row(
+                    api,
+                    &item,
+                    navigate.clone(),
+                    EpisodeRowMedia {
+                        image_width,
+                        image_aspect_ratio,
+                        compact_thumbs: Some(&self.compact_thumbs),
+                        on_watch_change: Some(on_watch_change.clone()),
+                        indicator: Some(indicator),
+                    },
+                ),
+                -1,
+            );
+        }
+    }
+}
+
+impl EditorialHost {
+    fn populate_specs(
+        &self,
+        series: &BaseItemDto,
+        season_count: usize,
+        progress: Option<SeriesProgress>,
+    ) {
         let mut specs: Vec<(String, String)> = Vec::new();
         if let Some(studio) = series
             .studios
@@ -626,16 +376,14 @@ impl SeriesInner {
         if season_count > 0 {
             specs.push(("SEASONS".into(), season_count.to_string()));
         }
-        if !episodes.is_empty() {
-            let watched = episodes.iter().filter(|ep| fully_watched(ep)).count();
-            let total = episodes.len();
-            specs.push(("EPISODES".into(), total.to_string()));
+        if let Some(progress) = progress.filter(|p| p.total > 0) {
+            specs.push(("EPISODES".into(), progress.total.to_string()));
             specs.push((
                 "PROGRESS".into(),
-                if watched == total {
+                if progress.watched >= progress.total {
                     "Watched".to_string()
                 } else {
-                    format!("{watched} / {total}")
+                    format!("{} / {}", progress.watched, progress.total)
                 },
             ));
         }
@@ -643,410 +391,6 @@ impl SeriesInner {
             specs.push(("CONTENT".into(), official.to_string()));
         }
         populate_spec_strip(&self.spec_strip, &specs);
-    }
-
-    fn sync_watched_indicators(&self) {
-        let season_updates = {
-            let seasons = self.seasons_state.borrow();
-            let episodes = self.episode_state.borrow();
-            seasons
-                .iter()
-                .filter_map(|season| {
-                    let id = season.id.clone()?;
-                    Some((id, season_fully_watched(season, &episodes)))
-                })
-                .collect::<Vec<_>>()
-        };
-        let episode_updates = {
-            let episodes = self.episode_state.borrow();
-            episodes
-                .iter()
-                .filter_map(|episode| {
-                    let id = episode.id.clone()?;
-                    Some((id, fully_watched(episode)))
-                })
-                .collect::<Vec<_>>()
-        };
-        let season_markers = self.season_indicators.borrow().clone();
-        for (id, watched) in season_updates {
-            if let Some(marker) = season_markers.get(&id) {
-                marker.set_watched(watched);
-            }
-        }
-        let episode_markers = self.episode_indicators.borrow().clone();
-        for (id, watched) in episode_updates {
-            if let Some(marker) = episode_markers.get(&id) {
-                marker.set_watched(watched);
-            }
-        }
-    }
-
-    fn configure_series_actions(
-        &self,
-        series: &BaseItemDto,
-        selected: Option<&BaseItemDto>,
-        rewatch: bool,
-    ) {
-        let next_label =
-            selected.map(|episode| format!("Next up: {}", card::episode_label(episode)));
-        let action_for_watch = self.action.clone();
-        let watch_change: Rc<dyn Fn(bool)> = Rc::new(move |is_watched| {
-            if is_watched {
-                set_play_button_content(&action_for_watch, "Rewatch");
-            } else if let Some(label) = &next_label {
-                set_play_button_content(&action_for_watch, label);
-            }
-        });
-        if let Some(handler) = self.watched_handler.borrow_mut().take() {
-            self.watched.disconnect(handler);
-        }
-        let (_, handler) = configure_watched_button_with_change(
-            &self.watched,
-            &self.api,
-            series,
-            Some(watch_change),
-        );
-        *self.watched_handler.borrow_mut() = handler;
-
-        if let Some(episode) = selected {
-            let has_progress = episode
-                .user_data
-                .as_ref()
-                .and_then(|user_data| user_data.playback_position_ticks)
-                .is_some_and(|ticks| {
-                    ticks > 0
-                        && !episode
-                            .user_data
-                            .as_ref()
-                            .and_then(|user_data| user_data.played)
-                            .unwrap_or(false)
-                });
-            if rewatch {
-                set_play_button_content(&self.action, "Rewatch");
-            } else if has_progress {
-                set_play_button_content(
-                    &self.action,
-                    &format!("Resume: {}", card::episode_label(episode)),
-                );
-            } else {
-                set_play_button_content(
-                    &self.action,
-                    &format!("Next up: {}", card::episode_label(episode)),
-                );
-            }
-            self.action.set_visible(true);
-            let mut target_episode = episode.clone();
-            if target_episode
-                .type_field
-                .as_deref()
-                .is_none_or(str::is_empty)
-            {
-                target_episode.type_field = Some("Episode".into());
-            }
-            *self.action_target.borrow_mut() = Some(target_episode.clone());
-            if self.autoplay.replace(false) {
-                let play = self.play.borrow().clone();
-                if let Some(play) = play {
-                    play(target_episode);
-                }
-            }
-        } else {
-            self.action.set_visible(false);
-            *self.action_target.borrow_mut() = None;
-            self.autoplay.set(false);
-        }
-    }
-
-    fn populate_season_buttons(
-        &self,
-        series_id: &str,
-        seasons: Vec<BaseItemDto>,
-        next_season_id: Option<&str>,
-        load: &super::media_page::PageLoad,
-        self_weak: &Weak<SeriesInner>,
-    ) {
-        let mut first: Option<gtk::ToggleButton> = None;
-        let mut selected: Option<gtk::ToggleButton> = None;
-        let episode_snapshot = self.episode_state.borrow().clone();
-        self.seasons_band.set_visible(!seasons.is_empty());
-
-        for season in seasons {
-            let Some(season_id) = season.id.clone().filter(|id| !id.is_empty()) else {
-                continue;
-            };
-            let button = gtk::ToggleButton::with_label(season.name.as_deref().unwrap_or("Season"));
-            button.add_css_class("season-pill");
-            button.set_cursor_from_name(Some("pointer"));
-            if let Some(label) = button
-                .child()
-                .and_then(|child| child.downcast::<gtk::Label>().ok())
-            {
-                label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                label.set_max_width_chars(24);
-            }
-            let frame = gtk::Overlay::new();
-            frame.set_child(Some(&button));
-            let marker = WatchedIndicator::add_to_season(
-                &frame,
-                season_fully_watched(&season, &episode_snapshot),
-            );
-            self.season_indicators
-                .borrow_mut()
-                .insert(season_id.clone(), marker);
-            if let Some(first) = &first {
-                button.set_group(Some(first));
-            } else {
-                first = Some(button.clone());
-            }
-            if next_season_id == Some(&season_id) {
-                selected = Some(button.clone());
-            }
-
-            let weak = self_weak.clone();
-            let id = series_id.to_string();
-            let load = load.clone();
-            button.connect_toggled(move |button| {
-                if !button.is_active() {
-                    return;
-                }
-                if let Some(inner) = weak.upgrade() {
-                    inner.load_season_episodes(&id, &season_id, &load, &weak);
-                }
-            });
-            self.seasons.append(&frame);
-        }
-
-        if let Some(button) = selected.or(first) {
-            button.set_active(true);
-        } else {
-            self.status.set_text("No seasons available.");
-            self.status.set_visible(true);
-            self.episodes.set_visible(false);
-        }
-    }
-
-    fn load_season_episodes(
-        &self,
-        series_id: &str,
-        season_id: &str,
-        load: &super::media_page::PageLoad,
-        self_weak: &Weak<SeriesInner>,
-    ) {
-        if !load.is_current(&self.api) {
-            return;
-        }
-        let serial = self.season_request.get().wrapping_add(1);
-        self.season_request.set(serial);
-        if let Some(handle) = self.season_abort.borrow_mut().take() {
-            handle.abort();
-        }
-        let same_season = self
-            .rendered_season_episodes
-            .borrow()
-            .as_ref()
-            .is_some_and(|(sid, _)| sid == season_id);
-        *self.selected_season.borrow_mut() = Some(season_id.to_string());
-        if !same_season {
-            *self.rendered_season_episodes.borrow_mut() = None;
-            self.compact_thumbs.clear();
-            self.episode_indicators.borrow_mut().clear();
-            for child in crate::ui::children(&self.episodes) {
-                self.episodes.remove(&child);
-            }
-            self.status.set_text("Loading episodes…");
-            self.status.set_visible(true);
-        }
-
-        let (rx, abort) =
-            crate::ui::series::spawn_season_episodes_load(&self.api, series_id, season_id);
-        *self.season_abort.borrow_mut() = Some(abort);
-
-        let weak = self_weak.clone();
-        let load = load.clone();
-        let season_id = season_id.to_string();
-        glib::spawn_future_local(async move {
-            let Ok(result) = rx.recv().await else {
-                return;
-            };
-            let Some(inner) = weak.upgrade() else {
-                return;
-            };
-            if !load.is_current(&inner.api) || inner.season_request.get() != serial {
-                return;
-            }
-            match result {
-                Ok(items) => inner.render_episodes(&season_id, items, &weak),
-                Err(_) => inner
-                    .status
-                    .set_text("Could not load episodes. Select another season and try again."),
-            }
-        });
-    }
-
-    fn render_episodes(
-        &self,
-        season_id: &str,
-        mut items: Vec<BaseItemDto>,
-        self_weak: &Weak<SeriesInner>,
-    ) {
-        items.sort_by_key(|episode| episode.index_number.unwrap_or(0));
-        if self
-            .rendered_season_episodes
-            .borrow()
-            .as_ref()
-            .is_some_and(|(sid, cur)| sid == season_id && items_content_eq(cur, &items))
-        {
-            return;
-        }
-        *self.rendered_season_episodes.borrow_mut() = Some((season_id.to_string(), items.clone()));
-        self.compact_thumbs.clear();
-        self.episode_indicators.borrow_mut().clear();
-        for child in crate::ui::children(&self.episodes) {
-            self.episodes.remove(&child);
-        }
-        self.status.set_text("No episodes available.");
-        self.status.set_visible(items.is_empty());
-        self.episodes.set_visible(!items.is_empty());
-        let active_ids: Vec<String> = items.iter().filter_map(|ep| ep.id.clone()).collect();
-        *self.active_season_episodes.borrow_mut() = active_ids;
-        self.update_season_summary(&items);
-
-        let image_width = super::season::episode_image_width(&items);
-        let image_aspect_ratio = super::season::episode_image_aspect_ratio(&items);
-        let navigate = self.navigate.borrow().clone();
-
-        let on_watch_change: Rc<dyn Fn(String, bool)> = {
-            let weak = self_weak.clone();
-            Rc::new(move |id, watched| {
-                if let Some(inner) = weak.upgrade() {
-                    inner.handle_episode_watch_change(&id, watched);
-                }
-            })
-        };
-
-        for item in items {
-            let indicator = WatchedIndicator::new(fully_watched(&item));
-            if let Some(id) = &item.id {
-                self.episode_indicators
-                    .borrow_mut()
-                    .insert(id.clone(), indicator.clone());
-            }
-            self.episodes.insert(
-                &super::season::episode_row(
-                    &self.api,
-                    &item,
-                    navigate.clone(),
-                    EpisodeRowMedia {
-                        image_width,
-                        image_aspect_ratio,
-                        compact_thumbs: Some(&self.compact_thumbs),
-                        on_watch_change: Some(on_watch_change.clone()),
-                        indicator: Some(indicator),
-                    },
-                ),
-                -1,
-            );
-        }
-    }
-
-    fn update_season_summary(&self, items: &[BaseItemDto]) {
-        if items.is_empty() {
-            self.episodes_summary.set_text("");
-            self.episodes_summary.set_visible(false);
-            return;
-        }
-        let watched = items.iter().filter(|ep| fully_watched(ep)).count();
-        let total = items.len();
-        self.episodes_summary.set_text(&format!(
-            "{total} {}  ·  {watched} watched",
-            if total == 1 { "episode" } else { "episodes" }
-        ));
-        self.episodes_summary.set_visible(true);
-    }
-
-    fn handle_episode_watch_change(&self, episode_id: &str, watched: bool) {
-        let (season_updates, all_watched, next_target, active_summary) = {
-            let mut episodes = self.episode_state.borrow_mut();
-            if let Some(episode) = episodes
-                .iter_mut()
-                .find(|episode| episode.id.as_deref() == Some(episode_id))
-            {
-                episode.user_data.get_or_insert_default().played = Some(watched);
-            }
-            episodes.sort_by_key(|episode| {
-                (
-                    episode.parent_index_number.unwrap_or(0),
-                    episode.index_number.unwrap_or(0),
-                )
-            });
-
-            let seasons = self.seasons_state.borrow();
-            let season_updates = seasons
-                .iter()
-                .filter_map(|season| {
-                    let id = season.id.clone()?;
-                    Some((id, season_fully_watched(season, &episodes)))
-                })
-                .collect::<Vec<_>>();
-
-            let all_watched = !episodes.is_empty() && episodes.iter().all(fully_watched);
-            let selected = episodes
-                .iter()
-                .find(|episode| !fully_watched(episode))
-                .or_else(|| episodes.first())
-                .map(|episode| {
-                    let mut target = episode.clone();
-                    if target.type_field.as_deref().is_none_or(str::is_empty) {
-                        target.type_field = Some("Episode".into());
-                    }
-                    let label = card::episode_label(episode);
-                    (target, label)
-                });
-            let active_ids = self.active_season_episodes.borrow();
-            let active_summary = if active_ids.is_empty() {
-                None
-            } else {
-                let total = active_ids.len();
-                let watched_count = episodes
-                    .iter()
-                    .filter(|ep| {
-                        ep.id
-                            .as_deref()
-                            .is_some_and(|id| active_ids.iter().any(|a| a == id))
-                            && fully_watched(ep)
-                    })
-                    .count();
-                Some((total, watched_count))
-            };
-            (season_updates, all_watched, selected, active_summary)
-        };
-
-        if let Some((total, watched_count)) = active_summary {
-            self.episodes_summary.set_text(&format!(
-                "{total} {}  ·  {watched_count} watched",
-                if total == 1 { "episode" } else { "episodes" }
-            ));
-            self.episodes_summary.set_visible(true);
-        }
-
-        let season_markers = self.season_indicators.borrow().clone();
-        for (season_id, season_watched) in season_updates {
-            if let Some(marker) = season_markers.get(&season_id) {
-                marker.set_watched(season_watched);
-            }
-        }
-
-        set_watched_icon(&self.watched, all_watched);
-        if let Some((episode, ep_label)) = next_target {
-            let label = if all_watched {
-                "Rewatch".to_string()
-            } else {
-                format!("Next up: {ep_label}")
-            };
-            set_play_button_content(&self.action, &label);
-            *self.action_target.borrow_mut() = Some(episode);
-            self.action.set_visible(true);
-        }
     }
 }
 
@@ -1091,23 +435,10 @@ fn series_tags(series: &BaseItemDto) -> String {
     parts.join("   /   ")
 }
 
-fn pick_fallback_episode(mut episodes: Vec<BaseItemDto>) -> Option<(BaseItemDto, bool)> {
-    episodes.sort_by_key(|episode| {
-        (
-            episode.parent_index_number.unwrap_or(0),
-            episode.index_number.unwrap_or(0),
-        )
-    });
-    let first_unwatched = episodes.iter().find(|episode| !fully_watched(episode));
-    first_unwatched
-        .cloned()
-        .map(|episode| (episode, false))
-        .or_else(|| episodes.into_iter().next().map(|episode| (episode, true)))
-}
-
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+    use crate::ui::set_play_button_content;
 
     fn settle() {
         let context = glib::MainContext::default();

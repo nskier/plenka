@@ -23,9 +23,56 @@ pub const FIELD_INFO: &str = "Overview,ParentId,PrimaryImageAspectRatio";
 pub const FIELD_DETAIL: &str = "MediaSources,MediaStreams,Overview,Chapters,Trickplay,Studios,Genres,ParentId,PrimaryImageAspectRatio,DateLastSaved,Etag,RecursiveItemCount";
 pub const FIELD_PLAYBACK: &str = "MediaSources,MediaStreams,Trickplay,SeriesId,SeasonId,SeriesName,IndexNumber,ParentIndexNumber";
 pub const FIELD_LIBRARY_SYNC: &str = "DateLastSaved,Etag,SortName,OriginalTitle,Overview,Genres,Studios,OfficialRating,CommunityRating,ProductionYear,PremiereDate,RunTimeTicks,Container,DateCreated,ParentId,SeriesId,SeasonId,SeriesName,SeasonName,ParentIndexNumber,IndexNumber,PrimaryImageAspectRatio,ImageTags,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ParentLogoItemId,ParentLogoImageTag,ChildCount,RecursiveItemCount";
+pub const FIELD_SEASON: &str = "ChildCount,RecursiveItemCount,ParentId,PrimaryImageAspectRatio";
+pub const FIELD_EPISODE: &str = "Overview,ParentId,PrimaryImageAspectRatio";
+pub const MAX_DIRECT_PLAY_BITRATE: i32 = 1_000_000_000;
 
 const IMAGE_TYPES_LIST: &str = "Primary,Thumb";
 const IMAGE_TYPES_HOME: &str = "Primary,Thumb,Backdrop,Logo";
+
+const SUBTITLE_EMBED_AND_EXTERNAL: &str = "srt subrip ass ssa vtt webvtt sub idx vobsub smi sami tx3g mov_text pgs pgssub dvdsub dvbsub dvb_teletext xsub ttml lrc microdvd mpl2 jacosub realtext vplayer";
+const SUBTITLE_EMBED_ONLY: &str = "eia_608 eia_708";
+
+fn hls_profile(container: &str, video: &str, audio: &str) -> serde_json::Value {
+    json!({
+        "Type": "Video", "Container": container, "Protocol": "hls",
+        "VideoCodec": video, "AudioCodec": audio, "Context": "Streaming",
+        "EnableMpegtsM2TsMode": false, "TranscodeSeekInfo": "Auto",
+        "CopyTimestamps": false, "EnableSubtitlesInManifest": false,
+        "MinSegments": 1, "SegmentLength": 0, "BreakOnNonKeyFrames": false
+    })
+}
+
+pub fn device_profile() -> serde_json::Value {
+    let mut subs: Vec<serde_json::Value> = SUBTITLE_EMBED_AND_EXTERNAL
+        .split_whitespace()
+        .flat_map(|f| {
+            [
+                json!({"Format": f, "Method": "Embed"}),
+                json!({"Format": f, "Method": "External"}),
+            ]
+        })
+        .collect();
+    subs.extend(
+        SUBTITLE_EMBED_ONLY
+            .split_whitespace()
+            .map(|f| json!({"Format": f, "Method": "Embed"})),
+    );
+    json!({
+        "MaxStreamingBitrate": MAX_DIRECT_PLAY_BITRATE,
+        "MaxStaticBitrate": MAX_DIRECT_PLAY_BITRATE,
+        "MusicStreamingTranscodingBitrate": 192000,
+        "DirectPlayProfiles": [{"Type": "Video"}],
+        "TranscodingProfiles": [
+            hls_profile("mp4", "hevc,av1,h264", "aac,opus,ac3,eac3,flac"),
+            hls_profile("ts", "hevc,h264", "aac,ac3,eac3,mp3")
+        ],
+        "ContainerProfiles": [],
+        "CodecProfiles": [],
+        "ResponseProfiles": [],
+        "SubtitleProfiles": subs
+    })
+}
 
 /// Query options for listing items under the active user's library.
 #[derive(Clone, Debug, Default)]
@@ -1066,6 +1113,7 @@ impl Api {
             ("UserId", user_id.to_string()),
             ("Limit", limit.to_string()),
             ("Fields", FIELD_INFO.to_string()),
+            ("EnableUserData", "true".to_string()),
             ("EnableTotalRecordCount", "false".to_string()),
             ("ImageTypeLimit", "1".to_string()),
             (
@@ -1137,8 +1185,12 @@ impl Api {
                 ("UserId", require_user_id(session)?),
                 ("SeriesId", series_id),
                 ("Limit", &limit_str),
-                ("Fields", "Trickplay"),
+                (
+                    "Fields",
+                    "Overview,ParentId,PrimaryImageAspectRatio,Trickplay",
+                ),
                 ("EnableUserData", "true"),
+                ("ImageTypeLimit", "1"),
             ],
             "fetching series next up",
         )
@@ -1189,9 +1241,18 @@ impl Api {
 
     pub async fn seasons(&self, series_id: &str) -> Result<Vec<BaseItemDto>> {
         let (session, generation) = self.snapshot_with_generation();
+        self.seasons_with(&session, generation, series_id).await
+    }
+
+    pub async fn seasons_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        series_id: &str,
+    ) -> Result<Vec<BaseItemDto>> {
         let series_id = encode_path_segment(series_id);
         let mut query = vec![
-            ("fields", FIELD_INFO.to_string()),
+            ("fields", FIELD_SEASON.to_string()),
             ("EnableUserData", "true".to_string()),
             ("ImageTypeLimit", "1".to_string()),
             ("EnableImageTypes", "Primary".to_string()),
@@ -1201,7 +1262,7 @@ impl Api {
         }
         let r = self
             .send_authed(
-                &session,
+                session,
                 Some(generation),
                 Method::GET,
                 &format!("/Shows/{series_id}/Seasons"),
@@ -1221,8 +1282,26 @@ impl Api {
         season_id: Option<&str>,
     ) -> Result<Vec<BaseItemDto>> {
         let (session, generation) = self.snapshot_with_generation();
-        self.episodes_with_fields(&session, generation, series_id, season_id, FIELD_INFO, true)
+        self.episodes_with(&session, generation, series_id, season_id)
             .await
+    }
+
+    pub async fn episodes_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        series_id: &str,
+        season_id: Option<&str>,
+    ) -> Result<Vec<BaseItemDto>> {
+        self.episodes_with_fields(
+            session,
+            generation,
+            series_id,
+            season_id,
+            FIELD_EPISODE,
+            true,
+        )
+        .await
     }
 
     pub async fn episodes_for_playback(
@@ -1362,38 +1441,7 @@ impl Api {
             "UserId": session.user_id.as_deref().unwrap_or_default(),
             "IsPlayback": true,
             "AutoOpenLiveStream": true,
-            "DeviceProfile": {
-                "MaxStreamingBitrate": 120000000,
-                "MaxStaticBitrate": 120000000,
-                "MusicStreamingTranscodingBitrate": 192000,
-                "DirectPlayProfiles": [{"Type": "Video"}],
-                "TranscodingProfiles": [
-                    {"Type": "Video", "Container": "mkv", "VideoCodec": "h264"},
-                    {"Type": "Video", "Container": "ts", "VideoCodec": "h264", "AudioCodec": "aac,mp3,ac3"}
-                ],
-                "ContainerProfiles": [],
-                "CodecProfiles": [],
-                "ResponseProfiles": [],
-                "SubtitleProfiles": [
-                    {"Format": "srt", "Method": "Embed"},
-                    {"Format": "srt", "Method": "External"},
-                    {"Format": "ass", "Method": "Embed"},
-                    {"Format": "ass", "Method": "External"},
-                    {"Format": "ssa", "Method": "Embed"},
-                    {"Format": "ssa", "Method": "External"},
-                    {"Format": "sub", "Method": "Embed"},
-                    {"Format": "sub", "Method": "External"},
-                    {"Format": "smi", "Method": "Embed"},
-                    {"Format": "smi", "Method": "External"},
-                    {"Format": "vtt", "Method": "Embed"},
-                    {"Format": "vtt", "Method": "External"},
-                    {"Format": "mov_text", "Method": "Embed"},
-                    {"Format": "pgssub", "Method": "Embed"},
-                    {"Format": "pgs", "Method": "Embed"},
-                    {"Format": "dvdsub", "Method": "Embed"},
-                    {"Format": "dvbsub", "Method": "Embed"}
-                ]
-            }
+            "DeviceProfile": device_profile(),
         });
         if let Some(src) = media_source_id {
             body["MediaSourceId"] = json!(src);

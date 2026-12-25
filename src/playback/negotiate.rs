@@ -976,6 +976,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn subtitle_capabilities_preserve_direct_play_for_movies_and_episodes() {
+        for item_type in ["Movie", "Episode"] {
+            for codec in [
+                "srt", "subrip", "webvtt", "tx3g", "mov_text", "ass", "pgssub", "vobsub",
+            ] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let base = format!("http://{}", listener.local_addr().unwrap());
+                let server = tokio::spawn(async move {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let request = read_http_request(&mut socket).await;
+                    let body: serde_json::Value =
+                        serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+                    assert_eq!(body["SubtitleStreamIndex"], 7);
+                    assert_eq!(body["MediaSourceId"], "source");
+                    let subs = body["DeviceProfile"]["SubtitleProfiles"]
+                        .as_array()
+                        .unwrap();
+                    assert!(subs
+                        .iter()
+                        .any(|profile| profile["Format"] == codec && profile["Method"] == "Embed"));
+                    assert!(subs.iter().any(|profile| {
+                        profile["Format"] == codec && profile["Method"] == "External"
+                    }));
+                    respond_json(
+                        &mut socket,
+                        r#"{"PlaySessionId":"selected-sub","MediaSources":[{"Id":"source","SupportsDirectPlay":true,"MediaStreams":[{"Type":"Subtitle","Index":7}]}]}"#,
+                    )
+                    .await;
+                });
+                let (api, _) = Api::new(Client::new(&base, "device".into()));
+                let item: BaseItemDto = serde_json::from_value(json!({
+                    "Id": "item", "Type": item_type,
+                    "MediaSources": [{"Id": "source", "SupportsDirectPlay": true}]
+                }))
+                .unwrap();
+                let decision = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    negotiate(&api, &item, None, Some(7), false),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(decision.play_method, PLAY_DIRECT);
+                assert!(decision.url.contains("static=true"));
+                assert!(decision.url.contains("PlaySessionId=selected-sub"));
+                assert_eq!(decision.play_session_id.as_deref(), Some("selected-sub"));
+                server.await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn negotiation_and_ipc_config_handle_direct_play_direct_stream_and_hls_transcode() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());

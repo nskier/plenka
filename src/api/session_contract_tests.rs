@@ -240,34 +240,43 @@ async fn season_and_episode_lists_include_watched_data_for_the_active_user() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
-        for kind in ["Seasons", "Episodes"] {
+        for (path, key, val) in [
+            ("/Shows/series-a/Seasons", "fields", FIELD_SEASON),
+            ("/Shows/series-a/Episodes", "fields", FIELD_EPISODE),
+            ("/Shows/NextUp", "SeriesId", "series-a"),
+        ] {
             let (mut socket, _) = listener.accept().await.unwrap();
             let request = read_request(&mut socket).await;
             let url = reqwest::Url::parse(&format!("http://test{}", request.target)).unwrap();
-            assert_eq!(url.path(), format!("/Shows/series-a/{kind}"));
+            assert_eq!(url.path(), path);
             let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
             assert_eq!(query.get("UserId").map(String::as_str), Some("user-a"));
             assert_eq!(
                 query.get("EnableUserData").map(String::as_str),
                 Some("true")
             );
-            assert_eq!(query["fields"], FIELD_INFO);
+            assert_eq!(query.get(key).map(String::as_str), Some(val));
             assert_eq!(query["ImageTypeLimit"], "1");
-            assert_eq!(
-                query["EnableImageTypes"],
-                if kind == "Seasons" {
-                    "Primary"
-                } else {
-                    "Primary,Thumb"
-                }
-            );
+            if path == "/Shows/NextUp" {
+                assert_eq!(query.get("Limit").map(String::as_str), Some("1"));
+                assert_eq!(query.get("Fields").map(String::as_str), Some(FIELD_EPISODE));
+            } else {
+                assert_eq!(
+                    query["EnableImageTypes"],
+                    if path.ends_with("/Seasons") {
+                        "Primary"
+                    } else {
+                        "Primary,Thumb"
+                    }
+                );
+            }
             assert!(request
                 .header("authorization")
                 .unwrap()
                 .contains("Token=\"fixture-token\""));
             respond(
                 &mut socket,
-                r#"{"Items":[{"Id":"item-a","UserData":{"Played":true,"UnplayedItemCount":0}}]}"#,
+                r#"{"Items":[{"Id":"item-a","SeasonId":"season-2","UserData":{"Played":true,"UnplayedItemCount":0}}]}"#,
             )
             .await;
         }
@@ -293,6 +302,12 @@ async fn season_and_episode_lists_include_watched_data_for_the_active_user() {
                 .unwrap()
                 .played,
             Some(true)
+        );
+        assert_eq!(
+            api.next_up_for_series("series-a", 1).await.unwrap()[0]
+                .season_id
+                .as_deref(),
+            Some("season-2")
         );
         server.await.unwrap();
     })
@@ -809,6 +824,49 @@ async fn session_pinned_methods_use_snapshot_and_mark_unwatched_reports_correct_
     let err = api.mark_watched("item/1", false).await.unwrap_err();
     assert!(format!("{err:#}").contains("marking unwatched"));
     server.await.unwrap();
+}
+
+#[test]
+fn device_profile_declares_complete_mpv_subtitles_high_bitrate_and_hls_transcoding() {
+    let p = device_profile();
+    for k in ["MaxStreamingBitrate", "MaxStaticBitrate"] {
+        assert!((500_000_000..=i64::from(i32::MAX)).contains(&p[k].as_i64().unwrap()));
+    }
+    assert!(p["DirectPlayProfiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|x| x["Type"] == "Video"));
+
+    let subs = p["SubtitleProfiles"].as_array().unwrap();
+    for fmt in
+        "subrip srt webvtt vtt tx3g mov_text pgs pgssub dvdsub dvbsub vobsub ass ssa smi sami sub"
+            .split_whitespace()
+    {
+        for m in ["Embed", "External"] {
+            assert!(
+                subs.iter().any(|x| x["Format"] == fmt && x["Method"] == m),
+                "missing {m} {fmt}"
+            );
+        }
+    }
+
+    let tc = p["TranscodingProfiles"].as_array().unwrap();
+    assert!(
+        tc.len() >= 2
+            && tc
+                .iter()
+                .all(|x| x["Protocol"] == "hls" && x["Container"] != "mkv")
+    );
+    let mp4 = tc.iter().find(|x| x["Container"] == "mp4").unwrap();
+    let has = |f: &str, c: &str| mp4[f].as_str().unwrap().split(',').any(|v| v == c);
+    assert!(["hevc", "av1", "h264"]
+        .into_iter()
+        .all(|c| has("VideoCodec", c)));
+    assert!(["aac", "opus", "ac3", "eac3", "flac"]
+        .into_iter()
+        .all(|c| has("AudioCodec", c)));
+    assert!(tc.iter().any(|x| x["Container"] == "ts"));
 }
 
 #[tokio::test]
