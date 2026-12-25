@@ -566,8 +566,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn trickplay_memfds_are_inherited_only_when_configured_for_mpv() {
-        use std::os::fd::AsRawFd;
-
         let buffers = crate::playback::trickplay::create_trickplay_buffers()
             .unwrap()
             .unwrap();
@@ -619,7 +617,7 @@ mod tests {
             "configured child did not inherit memfd"
         );
         // Verify parent descriptors still keep FD_CLOEXEC.
-        for fd in [buffers.files[0].as_raw_fd(), buffers.files[1].as_raw_fd()] {
+        for fd in buffers.raw_fds() {
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
             assert_ne!(flags & libc::FD_CLOEXEC, 0);
         }

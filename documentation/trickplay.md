@@ -15,7 +15,7 @@ Agent reference for Jellyfin seek-preview images shown by `mpv`/`uosc`.
 - `src/api/models.rs`: `BaseItemDto::trickplay` and `TrickplayInfo` DTOs.
 - `src/api/mod.rs`: `FIELD_DETAIL` requests `Trickplay`; `Api::get_bytes_with(&session, generation, path)` fetches authenticated tiles on the pinned `Session`.
 - `src/playback/negotiate.rs`: `select_trickplay()` chooses the width nearest 320 px for the negotiated `MediaSourceId` (fetching missing manifests in `prepare_item_playback()`).
-- `src/playback/trickplay.rs`: `trickplay_geometry()`, `trickplay_window_plan()`, tile LRU cache, JPEG→BGRA decode (`spawn_blocking`), and Linux `memfd` double-buffer state machine (`TrickplayBuffers`, stub returning `None` on non-Linux).
+- `src/playback/trickplay.rs`: `trickplay_geometry()`, `trickplay_window_plan()`, tile LRU cache (`bytes::Bytes`), in-process `zune-jpeg` decode directly into `MAP_SHARED`-mapped `memfd` (`spawn_blocking` workers), and Linux `memfd` double-buffer state machine (`TrickplayBuffers`, stub returning `None` on non-Linux).
 - `src/playback/process.rs`: `PlaybackResources` RAII lifecycle, `0o700` `/tmp` runtime fallback dir for the Lua adapter, and `Command::pre_exec` clearing `FD_CLOEXEC` only for the `mpv` child.
 - `src/playback/report.rs`: `TrickplayController` inside `report_loop()`, handling initial/cursor fetches, `jellyfin-trickplay-clear` on episode transitions, and `publish_or_queue` / `acknowledge`.
 - `src/playback/ipc.rs`: typed outbound commands and inbound trickplay events.
@@ -25,19 +25,19 @@ Agent reference for Jellyfin seek-preview images shown by `mpv`/`uosc`.
 
 1. `prepare_item_playback()` requests `Trickplay` and selects the manifest for the negotiated `MediaSourceId`.
 2. `prepare_runtime_artifacts()` writes `thumbfast.lua` under `$XDG_RUNTIME_DIR` (or a `0o700` `/tmp` fallback) and creates two anonymous `memfd` buffers with `MFD_CLOEXEC`, clearing `FD_CLOEXEC` only in `mpv`'s `pre_exec`.
-3. `TrickplayController` plans an initial window around the start/resume position, fetches required mosaic JPEGs (up to 2 concurrent requests, byte-bounded compressed LRU), decodes to tightly packed BGRA (`stride = width * 4`) and writes the inactive `memfd` in `spawn_blocking`, then publishes via `publish_or_queue` over persistent IPC.
+3. `TrickplayController` plans an initial window around the start/resume position, pipelines concurrent mosaic JPEG fetches (up to 4 concurrent requests, byte-bounded compressed LRU, cursor-closest tile first) directly into parallel `zune-jpeg` `spawn_blocking` workers that decode to tightly packed BGRA (`stride = width * 4`) in the inactive `MAP_SHARED`-mapped `memfd`, then publishes via `publish_or_queue` over persistent IPC.
 4. Lua answers `uosc` `thumb` requests with `overlay-add`, clears the overlay without wedging `count = 0` when out of window, and requests recentering when the cursor changes microbatch (40 ms debounce on the Rust side).
-5. Rust reuses overlapping decoded frames, fetching only exposed edge tiles. Newer cursor requests abort prior async jobs and increment the generation (in-flight blocking decodes finish harmlessly and are discarded).
-6. When Lua replies `jellyfin-trickplay-ready @fd`, Rust truncates the old `memfd` in `spawn_blocking` and publishes any queued latest window.
+5. Rust reuses overlapping decoded frames directly between `memfd` mappings, fetching and decoding only tiles with uncovered frames. Newer cursor requests abort prior async jobs, cooperatively cancel in-flight JPEG decodes, and increment the generation.
+6. When Lua replies `jellyfin-trickplay-ready @fd`, Rust unlocks the inactive `memfd` for zero-page-fault reuse (releasing unused mappings on episode transitions and drop) and publishes any queued latest window.
 7. Episode transitions send `jellyfin-trickplay-clear`. Dropping `PlaybackResources` or exiting `report_loop()` drops `TrickplayBuffers`, reaps `mpv`, and removes the temporary adapter directory.
 
 ## Windowing & Memory
 
 Authoritative constants live at the top of `src/playback/trickplay.rs`:
 
-- `TRICKPLAY_WINDOW_BYTES`: 50 MiB target for one decoded Rust window (total RSS may briefly hold old/new windows, memfd copies, and compressed tiles during swaps).
+- `TRICKPLAY_WINDOW_BYTES`: 50 MiB target for one decoded window (at most two `MAP_SHARED` `memfd` slots plus compressed tile cache; no duplicate 50 MiB Rust heap copy).
 - `TRICKPLAY_MICROBATCHES`: 10 (~5 MiB each).
-- `TRICKPLAY_TILE_CACHE_SIZE`: max 4 compressed mosaics.
+- `TRICKPLAY_TILE_CACHE_SIZE`: max 16 compressed mosaics.
 - `TRICKPLAY_TILE_CACHE_BYTES`: max 8 MiB compressed data.
 
 `trickplay_window_plan()` centers the cursor's microbatch except at media boundaries. Because Jellyfin serves whole mosaic JPEGs, a one-microbatch shift may fetch one full mosaic even when only missing frames are retained.

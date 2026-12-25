@@ -2,16 +2,18 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use bytes::Bytes;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::api::Session;
-use crate::config::{cache_dir, cache_key, enforce_cache_limit, StoredConfig};
+use crate::config::{cache_dir, cache_key, enforce_cache_limit, DEFAULT_CACHE_SIZE_MB};
 use crate::ui::runtime;
 
-/// Account/server identity that isolates disk cache entries across logins.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Account/server identity that isolates disk and in-memory cache entries
+/// across logins.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CacheScope {
     pub server_url: String,
     pub user_id: String,
@@ -62,6 +64,17 @@ struct ScopedPayload<T> {
 }
 
 static NEXT_CACHE_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+static CACHE_SIZE_MB: AtomicU32 = AtomicU32::new(DEFAULT_CACHE_SIZE_MB);
+
+/// Store the active disk cache size budget (in MiB) in memory so cache writes
+/// never need to re-read and parse `config.json`.
+pub fn set_cache_size_mb(limit_mb: u32) {
+    CACHE_SIZE_MB.store(limit_mb, Ordering::Release);
+}
+
+pub fn cache_size_mb() -> u32 {
+    CACHE_SIZE_MB.load(Ordering::Acquire)
+}
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path
@@ -82,43 +95,54 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_res
 }
 
-/// Read raw bytes from a scoped cache path on Tokio's blocking pool.
+/// Refresh `mtime` on cache hits so size-based eviction removes least-recently
+/// used files rather than evicting hot Home/Library assets in FIFO order.
+fn touch_mtime(path: &Path) {
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
+}
+
+/// Read raw bytes from a scoped cache path on Tokio's blocking pool, updating
+/// its `mtime` on hit for true LRU eviction.
 pub async fn read_bytes(
     scope: &CacheScope,
     namespace: &str,
     key_parts: &[&str],
     ext: &str,
-) -> Option<Vec<u8>> {
+) -> Option<Bytes> {
     let path = scope.path(namespace, key_parts, ext);
-    tokio::task::spawn_blocking(move || std::fs::read(path).ok())
-        .await
-        .ok()
-        .flatten()
+    tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::read(&path).ok()?;
+        touch_mtime(&path);
+        Some(Bytes::from(bytes))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Write raw bytes atomically to a scoped cache path on Tokio's blocking pool
-/// and schedule a debounced cache eviction pass.
+/// and schedule a debounced cache eviction pass using the in-memory size cap.
 pub async fn write_bytes(
     scope: &CacheScope,
     namespace: &str,
     key_parts: &[&str],
     ext: &str,
-    bytes: Vec<u8>,
+    bytes: impl AsRef<[u8]> + Send + 'static,
 ) {
     let path = scope.path(namespace, key_parts, ext);
-    let limit = tokio::task::spawn_blocking(move || {
-        let _ = write_atomic(&path, &bytes);
-        StoredConfig::load().cache_size_mb
-    })
-    .await
-    .ok();
-    if let Some(limit_mb) = limit {
-        schedule_cache_eviction(limit_mb);
+    let wrote = tokio::task::spawn_blocking(move || write_atomic(&path, bytes.as_ref()).is_ok())
+        .await
+        .unwrap_or(false);
+    if wrote {
+        schedule_cache_eviction(cache_size_mb());
     }
 }
 
 /// Read a scoped JSON cache entry on Tokio's blocking pool, verifying that
-/// the stored `(server_url, user_id)` matches `scope`.
+/// the stored `(server_url, user_id)` matches `scope` and updating `mtime`
+/// on valid hits for true LRU eviction.
 pub async fn read_json<T>(scope: &CacheScope, namespace: &str, key_parts: &[&str]) -> Option<T>
 where
     T: DeserializeOwned + Send + 'static,
@@ -127,10 +151,14 @@ where
     let expected_server = scope.server_url.clone();
     let expected_user = scope.user_id.clone();
     tokio::task::spawn_blocking(move || {
-        let bytes = std::fs::read(path).ok()?;
+        let bytes = std::fs::read(&path).ok()?;
         let entry: ScopedPayload<T> = serde_json::from_slice(&bytes).ok()?;
-        (entry.server_url == expected_server && entry.user_id == expected_user)
-            .then_some(entry.value)
+        if entry.server_url == expected_server && entry.user_id == expected_user {
+            touch_mtime(&path);
+            Some(entry.value)
+        } else {
+            None
+        }
     })
     .await
     .ok()
@@ -138,7 +166,7 @@ where
 }
 
 /// Write a scoped JSON cache entry atomically on Tokio's blocking pool and
-/// schedule a debounced cache eviction pass.
+/// schedule a debounced cache eviction pass using the in-memory size cap.
 pub async fn write_json<T>(scope: &CacheScope, namespace: &str, key_parts: &[&str], value: T)
 where
     T: Serialize + Send + 'static,
@@ -149,16 +177,15 @@ where
         user_id: scope.user_id.clone(),
         value,
     };
-    let limit = tokio::task::spawn_blocking(move || {
-        if let Ok(bytes) = serde_json::to_vec(&entry) {
-            let _ = write_atomic(&path, &bytes);
-        }
-        StoredConfig::load().cache_size_mb
+    let wrote = tokio::task::spawn_blocking(move || {
+        serde_json::to_vec(&entry)
+            .ok()
+            .is_some_and(|bytes| write_atomic(&path, &bytes).is_ok())
     })
     .await
-    .ok();
-    if let Some(limit_mb) = limit {
-        schedule_cache_eviction(limit_mb);
+    .unwrap_or(false);
+    if wrote {
+        schedule_cache_eviction(cache_size_mb());
     }
 }
 
@@ -233,7 +260,11 @@ fn spawn_eviction_worker(coord: &'static EvictionCoordinator) {
             tokio::time::sleep(Duration::from_millis(400)).await;
             while coord.dirty.swap(false, Ordering::AcqRel) {
                 let limit_mb = coord.pending_limit_mb.load(Ordering::Acquire);
-                let _ = tokio::task::spawn_blocking(move || enforce_cache_limit(limit_mb)).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    enforce_cache_limit(limit_mb);
+                    crate::ui::trim_c_heap();
+                })
+                .await;
             }
             coord.running.store(false, Ordering::Release);
             if coord.dirty.load(Ordering::Acquire)
@@ -250,22 +281,75 @@ fn spawn_eviction_worker(coord: &'static EvictionCoordinator) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, MutexGuard};
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+    pub(crate) struct TestCacheEnv {
+        _lock: MutexGuard<'static, ()>,
+        pub(crate) root: PathBuf,
+        prev_cache: Option<std::ffi::OsString>,
+        prev_config: Option<std::ffi::OsString>,
+        prev_size: u32,
+    }
+
+    impl TestCacheEnv {
+        pub(crate) fn new(name: &str) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let root = std::env::temp_dir()
+                .join(format!("plenka-cache-test-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let env = Self {
+                _lock: lock,
+                prev_cache: std::env::var_os("XDG_CACHE_HOME"),
+                prev_config: std::env::var_os("XDG_CONFIG_HOME"),
+                prev_size: cache_size_mb(),
+                root: root.clone(),
+            };
+            std::env::set_var("XDG_CACHE_HOME", &root);
+            std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
+            env
+        }
+    }
+
+    impl Drop for TestCacheEnv {
+        fn drop(&mut self) {
+            set_cache_size_mb(self.prev_size);
+            for (var, prev) in [
+                ("XDG_CACHE_HOME", &self.prev_cache),
+                ("XDG_CONFIG_HOME", &self.prev_config),
+            ] {
+                match prev {
+                    Some(v) => std::env::set_var(var, v),
+                    None => std::env::remove_var(var),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::TestCacheEnv;
+    use super::*;
+    use crate::config::{config_load_call_count, enforce_cache_limit_in};
+
+    fn set_age_secs(path: &Path, secs: u64) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(secs))
+            .unwrap();
+    }
+
     #[test]
     fn scoped_cache_isolates_accounts_and_servers() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        let root =
-            std::env::temp_dir().join(format!("jellyfin-ui-cache-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let prev = std::env::var_os("XDG_CACHE_HOME");
-        std::env::set_var("XDG_CACHE_HOME", &root);
-
+        let _env = TestCacheEnv::new("scoped");
         let scope_a = CacheScope::new("https://server-a.test/", "alice").unwrap();
         let scope_b = CacheScope::new("https://server-a.test", "bob").unwrap();
         let scope_c = CacheScope::new("https://server-b.test", "alice").unwrap();
@@ -303,7 +387,7 @@ mod tests {
                 "images",
                 &["item1", "Primary", "tag1", "360"],
                 "img",
-                vec![1, 2, 3],
+                Bytes::from_static(&[1, 2, 3]),
             )
             .await;
             assert_eq!(
@@ -314,7 +398,7 @@ mod tests {
                     "img"
                 )
                 .await,
-                Some(vec![1, 2, 3])
+                Some(Bytes::from_static(&[1, 2, 3]))
             );
             assert_eq!(
                 read_bytes(
@@ -327,11 +411,48 @@ mod tests {
                 None
             );
         });
+    }
 
-        match prev {
-            Some(val) => std::env::set_var("XDG_CACHE_HOME", val),
-            None => std::env::remove_var("XDG_CACHE_HOME"),
-        }
-        let _ = std::fs::remove_dir_all(&root);
+    #[test]
+    fn writes_skip_config_reads_and_reads_refresh_lru_eviction() {
+        let env = TestCacheEnv::new("lru-no-config");
+        set_cache_size_mb(128);
+        let scope = CacheScope::new("https://server-a.test", "alice").unwrap();
+        let loads_before = config_load_call_count();
+
+        let hot_img = scope.path("images", &["hot"], "img");
+        let cold_img = scope.path("images", &["cold"], "img");
+        let hot_json = scope.path("details", &["hot"], "json");
+        let cold_json = scope.path("details", &["cold"], "json");
+
+        runtime().block_on(async {
+            let chunk = vec![b'x'; 700 * 1024];
+            write_bytes(&scope, "images", &["hot"], "img", chunk.clone()).await;
+            write_bytes(&scope, "images", &["cold"], "img", chunk).await;
+            set_age_secs(&hot_img, 600);
+            set_age_secs(&cold_img, 300);
+            assert!(read_bytes(&scope, "images", &["hot"], "img")
+                .await
+                .is_some());
+        });
+        enforce_cache_limit_in(&cache_dir(), 1);
+        assert!(hot_img.exists() && !cold_img.exists());
+        let _ = std::fs::remove_file(&hot_img);
+
+        runtime().block_on(async {
+            let text = "a".repeat(700 * 1024);
+            write_json(&scope, "details", &["hot"], text.clone()).await;
+            write_json(&scope, "details", &["cold"], text).await;
+            set_age_secs(&hot_json, 600);
+            set_age_secs(&cold_json, 300);
+            assert!(read_json::<String>(&scope, "details", &["hot"])
+                .await
+                .is_some());
+        });
+        enforce_cache_limit_in(&cache_dir(), 1);
+        assert!(hot_json.exists() && !cold_json.exists());
+
+        assert_eq!(config_load_call_count(), loads_before);
+        assert!(!env.root.join("config/plenka/config.json").exists());
     }
 }

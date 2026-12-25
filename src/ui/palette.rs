@@ -26,34 +26,66 @@ impl CanvasPalette {
     }
 
     pub fn extract_from_texture(texture: &gdk::Texture) -> Option<Self> {
-        let width = texture.width();
-        let height = texture.height();
-        if width <= 0 || height <= 0 {
+        let width = usize::try_from(texture.width()).ok()?;
+        let height = usize::try_from(texture.height()).ok()?;
+        if width == 0 || height == 0 {
             return None;
         }
-        let stride = width as usize * 4;
-        let mut bytes = vec![0u8; stride * height as usize];
+        let stride = width.checked_mul(4)?;
+        let byte_len = stride.checked_mul(height)?;
+        let mut bytes = vec![0u8; byte_len];
         texture.download(&mut bytes, stride);
-        // `gdk::Texture::download` writes native-endian premultiplied ARGB32
-        // (`CAIRO_FORMAT_ARGB32`), so unpack to straight RGBA.
-        for chunk in bytes.as_chunks_mut::<4>().0 {
-            let px = u32::from_ne_bytes(*chunk);
+        Self::extract_from_argb32_premultiplied(&bytes, width, height, stride)
+    }
+
+    /// Extract the dominant palette directly from native-endian premultiplied
+    /// `CAIRO_FORMAT_ARGB32` pixels (as written by `gdk::Texture::download`),
+    /// unpacking only the ~640 sampled pixels instead of the entire image.
+    pub fn extract_from_argb32_premultiplied(
+        argb: &[u8],
+        width: usize,
+        height: usize,
+        stride: usize,
+    ) -> Option<Self> {
+        let row_bytes = width.checked_mul(4)?;
+        if width == 0 || height == 0 || stride < row_bytes {
+            return None;
+        }
+        let required = (height - 1).checked_mul(stride)?.checked_add(row_bytes)?;
+        if argb.len() < required {
+            return None;
+        }
+        Self::extract_from_sampler(width, height, |x, y| {
+            let idx = y * stride + x * 4;
+            let px = u32::from_ne_bytes([argb[idx], argb[idx + 1], argb[idx + 2], argb[idx + 3]]);
             let a = ((px >> 24) & 0xff) as u8;
+            if a < 128 {
+                return None;
+            }
             let mut r = ((px >> 16) & 0xff) as u8;
             let mut g = ((px >> 8) & 0xff) as u8;
             let mut b = (px & 0xff) as u8;
-            if a > 0 && a < 255 {
+            if a < 255 {
                 let af = a as f32 / 255.0;
                 r = ((r as f32 / af).round()).clamp(0.0, 255.0) as u8;
                 g = ((g as f32 / af).round()).clamp(0.0, 255.0) as u8;
                 b = ((b as f32 / af).round()).clamp(0.0, 255.0) as u8;
             }
-            chunk[0] = r;
-            chunk[1] = g;
-            chunk[2] = b;
-            chunk[3] = a;
+            Some((r, g, b))
+        })
+    }
+
+    /// Extract the dominant color from tightly packed opaque RGB pixels
+    /// (`width * height * 3` bytes) without converting to RGBA.
+    pub fn extract_from_rgb(rgb: &[u8], width: usize, height: usize) -> Option<Self> {
+        let required = width.checked_mul(height)?.checked_mul(3)?;
+        if width == 0 || height == 0 || rgb.len() < required {
+            return None;
         }
-        Self::extract_from_rgba(&bytes, width as usize, height as usize)
+        Self::extract_from_sampler(width, height, |x, y| {
+            let idx = (y * width + x) * 3;
+            Some((rgb[idx], rgb[idx + 1], rgb[idx + 2]))
+        })
     }
 
     /// Extract the dominant color from the backdrop's actual dissolve edges
@@ -63,7 +95,21 @@ impl CanvasPalette {
     /// matches the pixels fading into it (eliminating color clashes), while
     /// keeping dark canvases deep and atmospheric rather than washed-out.
     pub fn extract_from_rgba(rgba: &[u8], width: usize, height: usize) -> Option<Self> {
-        if width == 0 || height == 0 || rgba.len() < width * height * 4 {
+        let required = width.checked_mul(height)?.checked_mul(4)?;
+        if width == 0 || height == 0 || rgba.len() < required {
+            return None;
+        }
+        Self::extract_from_sampler(width, height, |x, y| {
+            let idx = (y * width + x) * 4;
+            (rgba[idx + 3] >= 128).then_some((rgba[idx], rgba[idx + 1], rgba[idx + 2]))
+        })
+    }
+
+    fn extract_from_sampler<F>(width: usize, height: usize, mut sample_pixel: F) -> Option<Self>
+    where
+        F: FnMut(usize, usize) -> Option<(u8, u8, u8)>,
+    {
+        if width == 0 || height == 0 {
             return None;
         }
 
@@ -81,11 +127,10 @@ impl CanvasPalette {
             let on_bottom = y_norm >= 0.68;
             let mut x = 0;
             while x < width {
-                let idx = (y * width + x) * 4;
-                if rgba[idx + 3] >= 128 {
-                    let r = rgba[idx] as f64 / 255.0;
-                    let g = rgba[idx + 1] as f64 / 255.0;
-                    let b = rgba[idx + 2] as f64 / 255.0;
+                if let Some((r, g, b)) = sample_pixel(x, y) {
+                    let r = r as f64 / 255.0;
+                    let g = g as f64 / 255.0;
+                    let b = b as f64 / 255.0;
                     let lab = srgb_to_oklab(r, g, b);
                     let chroma = (lab[1] * lab[1] + lab[2] * lab[2]).sqrt();
                     lum_sum += relative_luminance(r, g, b);
@@ -403,5 +448,49 @@ mod tests {
         let light = CanvasPalette::extract_from_rgba(&solid_rgba(255, 255, 255), 64, 36).unwrap();
         assert!(light.is_light);
         assert!(light.r.is_finite() && light.g.is_finite() && light.b.is_finite());
+    }
+
+    #[test]
+    fn rgb_and_argb32_samplers_match_rgba_including_premultiplied_alpha() {
+        let (w, h) = (96, 60);
+        let (mut rgba, mut rgb, mut argb, mut argb_semi, mut rgba_semi) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for y in 0..h {
+            for x in 0..w {
+                let (r, g, b) = (
+                    ((x * 2 + 20) & 255) as u8,
+                    ((y * 3 + 40) & 255) as u8,
+                    (((x + y) * 2 + 80) & 255) as u8,
+                );
+                rgba.extend_from_slice(&[r, g, b, 255]);
+                rgb.extend_from_slice(&[r, g, b]);
+                argb.extend_from_slice(
+                    &((255u32 << 24) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32)
+                        .to_ne_bytes(),
+                );
+
+                let a = if (x + y) % 5 == 0 { 64u8 } else { 200u8 };
+                let af = a as f32 / 255.0;
+                let [pr, pg, pb] =
+                    [r, g, b].map(|c| (c as f32 * af).round().clamp(0.0, 255.0) as u8);
+                argb_semi.extend_from_slice(
+                    &(((a as u32) << 24) | ((pr as u32) << 16) | ((pg as u32) << 8) | pb as u32)
+                        .to_ne_bytes(),
+                );
+                let [ur, ug, ub] =
+                    [pr, pg, pb].map(|c| (c as f32 / af).round().clamp(0.0, 255.0) as u8);
+                rgba_semi.extend_from_slice(&[ur, ug, ub, a]);
+            }
+        }
+        let from_rgba = CanvasPalette::extract_from_rgba(&rgba, w, h);
+        assert_eq!(CanvasPalette::extract_from_rgb(&rgb, w, h), from_rgba);
+        assert_eq!(
+            CanvasPalette::extract_from_argb32_premultiplied(&argb, w, h, w * 4),
+            from_rgba
+        );
+        assert_eq!(
+            CanvasPalette::extract_from_argb32_premultiplied(&argb_semi, w, h, w * 4),
+            CanvasPalette::extract_from_rgba(&rgba_semi, w, h)
+        );
     }
 }

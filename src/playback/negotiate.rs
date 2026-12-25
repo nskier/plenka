@@ -745,7 +745,7 @@ mod tests {
         let mut trickplay = HashMap::new();
         trickplay.insert("source-1".to_string(), by_width);
         let mut dto = item();
-        dto.trickplay = Some(trickplay);
+        dto.trickplay = Some(Box::new(trickplay));
 
         let selected = select_trickplay(&dto, Some("source-1")).unwrap();
         assert_eq!(selected.width, Some(320));
