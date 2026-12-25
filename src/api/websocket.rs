@@ -6,6 +6,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
+use super::models::{jellyfin_ids_equal, LibraryChangeDelta, UserDataChangeItem};
 use super::{Api, Session};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -24,7 +25,13 @@ enum WsOutcome {
     Disconnected(DisconnectKind),
 }
 
+#[derive(Debug, PartialEq)]
 enum ParsedWsMessage {
+    UserDataChanged {
+        user_id: Option<String>,
+        items: Vec<UserDataChangeItem>,
+    },
+    LibraryChanged(LibraryChangeDelta),
     ContentChanged,
     ForceKeepAlive(Duration),
     KeepAlive,
@@ -179,6 +186,23 @@ impl Api {
                 message = socket.next() => match message {
                     Some(Ok(Message::Text(text))) => {
                         match parse_websocket_message(&text) {
+                            ParsedWsMessage::UserDataChanged { user_id, items } => {
+                                let for_active_user = match (
+                                    user_id.as_deref().filter(|id| !id.is_empty()),
+                                    session.user_id.as_deref().filter(|id| !id.is_empty()),
+                                ) {
+                                    (Some(ws_uid), Some(sess_uid)) => {
+                                        jellyfin_ids_equal(ws_uid, sess_uid)
+                                    }
+                                    _ => true,
+                                };
+                                if for_active_user && !items.is_empty() {
+                                    self.emit_user_data_changed_if_current(generation, items);
+                                }
+                            }
+                            ParsedWsMessage::LibraryChanged(delta) => {
+                                self.emit_library_changed_if_current(generation, delta);
+                            }
                             ParsedWsMessage::ContentChanged => {
                                 self.emit_content_changed_if_current(generation);
                             }
@@ -261,9 +285,11 @@ fn parse_websocket_message(message: &str) -> ParsedWsMessage {
         return ParsedWsMessage::Other;
     };
     match value.get("MessageType").and_then(|kind| kind.as_str()) {
-        Some(
-            "UserDataChanged" | "LibraryChanged" | "ItemAdded" | "ItemRemoved" | "ItemUpdated",
-        ) => ParsedWsMessage::ContentChanged,
+        Some("UserDataChanged") => parse_user_data_changed(value.get("Data")),
+        Some("LibraryChanged") => parse_library_changed(value.get("Data")),
+        Some("ItemAdded" | "ItemRemoved" | "ItemUpdated") => {
+            parse_single_item_change(value.get("Data"))
+        }
         Some("ForceKeepAlive") => {
             let secs = value
                 .get("Data")
@@ -275,6 +301,73 @@ fn parse_websocket_message(message: &str) -> ParsedWsMessage {
         Some("KeepAlive") => ParsedWsMessage::KeepAlive,
         _ => ParsedWsMessage::Other,
     }
+}
+
+fn parse_user_data_changed(data: Option<&serde_json::Value>) -> ParsedWsMessage {
+    let Some(data) = data.and_then(|v| v.as_object()) else {
+        return ParsedWsMessage::ContentChanged;
+    };
+    let user_id = data
+        .get("UserId")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let Some(list) = data.get("UserDataList") else {
+        // Servers/fixtures sending an empty Data object without UserDataList
+        // fall back to a general content-changed signal.
+        return ParsedWsMessage::ContentChanged;
+    };
+    let Ok(items) = serde_json::from_value::<Vec<UserDataChangeItem>>(list.clone()) else {
+        return ParsedWsMessage::ContentChanged;
+    };
+    let items: Vec<UserDataChangeItem> = items
+        .into_iter()
+        .filter(|entry| !entry.item_id.is_empty())
+        .collect();
+    if items.is_empty() {
+        return ParsedWsMessage::Other;
+    }
+    ParsedWsMessage::UserDataChanged { user_id, items }
+}
+
+fn parse_library_changed(data: Option<&serde_json::Value>) -> ParsedWsMessage {
+    let Some(obj) = data.and_then(|v| v.as_object()) else {
+        return ParsedWsMessage::ContentChanged;
+    };
+    let collect = |keys: &[&str]| -> Vec<String> {
+        keys.iter()
+            .filter_map(|k| obj.get(*k)?.as_array())
+            .flatten()
+            .filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string))
+            .collect()
+    };
+    let mut delta = LibraryChangeDelta::default();
+    delta.merge(LibraryChangeDelta {
+        item_ids: collect(&["ItemsAdded", "ItemsRemoved", "ItemsUpdated"]),
+        folder_ids: collect(&["CollectionFolders", "FoldersAddedTo", "FoldersRemovedFrom"]),
+    });
+    if delta.is_empty() {
+        ParsedWsMessage::ContentChanged
+    } else {
+        ParsedWsMessage::LibraryChanged(delta)
+    }
+}
+
+fn parse_single_item_change(data: Option<&serde_json::Value>) -> ParsedWsMessage {
+    let Some(id) = data
+        .and_then(|d| {
+            d.get("Id")
+                .or_else(|| d.get("ItemId"))
+                .and_then(|v| v.as_str())
+                .or_else(|| d.as_str())
+        })
+        .filter(|id| !id.is_empty())
+    else {
+        return ParsedWsMessage::ContentChanged;
+    };
+    ParsedWsMessage::LibraryChanged(LibraryChangeDelta {
+        item_ids: vec![id.to_string()],
+        folder_ids: Vec::new(),
+    })
 }
 
 fn jittered_backoff(base: Duration) -> Duration {
@@ -328,6 +421,70 @@ mod websocket_contract_tests {
             r#"{"MessageType":"KeepAlive"}"#
         ));
         assert!(!websocket_message_changes_content("not JSON"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::result_large_err)]
+    async fn websocket_parses_deltas_and_filters_other_users() {
+        assert_eq!(
+            parse_websocket_message(
+                r#"{"MessageType":"UserDataChanged","Data":{"UserId":"u1","UserDataList":[]}}"#
+            ),
+            ParsedWsMessage::Other
+        );
+        assert!(matches!(
+            parse_websocket_message(r#"{"MessageType":"ItemUpdated","Data":{"ItemId":"m7"}}"#),
+            ParsedWsMessage::LibraryChanged(d) if d.item_ids == vec!["m7"]
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_hdr_async(stream, |_: &Request, r: Response| Ok(r))
+                .await
+                .unwrap();
+            for msg in [
+                r#"{"MessageType":"UserDataChanged","Data":{"UserId":"other-user","UserDataList":[{"ItemId":"m-other","Played":true}]}}"#,
+                r#"{"MessageType":"UserDataChanged","Data":{"UserId":"AABBCCDD-1122-3344-5566-77889900AABB","UserDataList":[{"ItemId":"ep-1","Played":true,"PlaybackPositionTicks":0,"PlayCount":3}]}}"#,
+                r#"{"MessageType":"LibraryChanged","Data":{"ItemsAdded":["m9"],"ItemsRemoved":["m2"],"CollectionFolders":["lib-1"]}}"#,
+            ] {
+                socket.send(Message::Text(msg.into())).await.unwrap();
+            }
+            socket.close(None).await.unwrap();
+        });
+
+        let (api, mut events) = Api::new(Client::new(&base, "device".into()));
+        let mut session = api.snapshot();
+        session.user_id = Some("aabbccdd11223344556677889900aabb".into());
+        session.token = Some("fixture-token".into());
+        api.set_session(session.clone());
+        let gen = api.generation();
+
+        tokio::time::timeout(Duration::from_secs(5), api.websocket_once(session, gen))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(matches!(
+            events.recv().await,
+            Some(ApiEvent::WebSocketConnected)
+        ));
+        assert!(matches!(
+            events.recv().await,
+            Some(ApiEvent::UserDataChanged { generation, items })
+                if generation == gen && items.len() == 1 && items[0].item_id == "ep-1"
+                    && items[0].user_data.played == Some(true)
+                    && items[0].user_data.play_count == Some(3)
+        ));
+        assert!(matches!(
+            events.recv().await,
+            Some(ApiEvent::LibraryChanged { generation, delta })
+                if generation == gen && delta.touches_item("m9") && delta.touches_item("m2")
+                    && delta.touches_folder("lib-1")
+        ));
+        assert!(events.try_recv().is_err());
+        server.await.unwrap();
     }
 
     #[tokio::test]

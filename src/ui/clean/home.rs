@@ -1,13 +1,14 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use adw::gtk;
 use adw::gtk::prelude::*;
 
 use crate::api::models::BaseItemDto;
-use crate::api::Api;
+use crate::api::{Api, Session};
 use crate::ui::card::{self, CardAspect, CardImageSource, CardOptions};
+use crate::ui::home::{HomeCache, ShelfAction};
 use crate::ui::task::{TaskGroup, TaskGroupWeak, TaskSlot};
 use crate::ui::{Navigate, Play};
 
@@ -24,7 +25,6 @@ pub struct HomeView {
     next_shelf: Shelf,
     continue_slot: TaskSlot,
     next_slot: TaskSlot,
-    libraries_slot: TaskSlot,
     shelf_tasks: TaskGroup,
 }
 
@@ -34,6 +34,8 @@ struct HomeLayoutState {
     order: Rc<RefCell<Vec<String>>>,
     hidden: Rc<RefCell<Vec<String>>>,
     has_cards: Rc<RefCell<HashMap<String, bool>>>,
+    latest_shelves: Rc<RefCell<HashMap<String, Shelf>>>,
+    cache: Rc<RefCell<HomeCache>>,
     navigate: Rc<RefCell<Option<Navigate>>>,
     play: Rc<RefCell<Option<Play>>>,
     use_episode_images: Rc<Cell<bool>>,
@@ -64,15 +66,33 @@ impl HomeLayoutState {
             .insert(key.to_string(), populated);
     }
 
-    fn remove_latest(&self) {
+    fn ensure_latest_shelf(&self, library_id: &str, shelf_title: &str) -> ShelfHandles {
+        let mut shelves = self.latest_shelves.borrow_mut();
+        shelves
+            .entry(library_id.to_string())
+            .or_insert_with(|| {
+                make_shelf(
+                    &self.sections,
+                    &format!("latest:{library_id}"),
+                    shelf_title,
+                    true,
+                    310,
+                )
+            })
+            .handles(self)
+    }
+
+    fn retain_latest(&self, keep: &HashSet<String>) {
+        let mut shelves = self.latest_shelves.borrow_mut();
         let mut has_cards = self.has_cards.borrow_mut();
-        for child in crate::ui::children(&self.sections) {
-            let name = child.widget_name();
-            if name.starts_with("latest:") {
-                has_cards.remove(name.as_str());
-                self.sections.remove(&child);
+        shelves.retain(|id, shelf| {
+            let kept = keep.contains(id);
+            if !kept {
+                has_cards.remove(&shelf.key);
+                self.sections.remove(&shelf.section);
             }
-        }
+            kept
+        });
     }
 }
 
@@ -108,6 +128,23 @@ impl ShelfHandles {
     fn start_loading(&self) {
         self.spinner.start();
         self.spinner.set_visible(true);
+    }
+
+    fn finish(&self, action: ShelfAction, render: impl FnOnce(&[BaseItemDto])) {
+        match action {
+            ShelfAction::Keep => {
+                self.spinner.stop();
+                self.spinner.set_visible(false);
+            }
+            ShelfAction::Empty => {
+                self.finish_empty();
+                self.layout.apply();
+            }
+            ShelfAction::Render(items) => {
+                render(&items);
+                self.layout.apply();
+            }
+        }
     }
 
     fn fill(&self, cards: impl Iterator<Item = gtk::Box>) {
@@ -164,6 +201,8 @@ impl HomeView {
             order: Rc::new(RefCell::new(Vec::new())),
             hidden: Rc::new(RefCell::new(Vec::new())),
             has_cards: Rc::new(RefCell::new(HashMap::new())),
+            latest_shelves: Rc::new(RefCell::new(HashMap::new())),
+            cache: Rc::new(RefCell::new(HomeCache::default())),
             navigate: Rc::new(RefCell::new(None)),
             play: Rc::new(RefCell::new(None)),
             use_episode_images: Rc::new(Cell::new(false)),
@@ -177,7 +216,6 @@ impl HomeView {
             next_shelf,
             continue_slot: TaskSlot::new(),
             next_slot: TaskSlot::new(),
-            libraries_slot: TaskSlot::new(),
             shelf_tasks: TaskGroup::new(),
         }
     }
@@ -198,84 +236,121 @@ impl HomeView {
 
     pub fn set_use_episode_images(&self, enabled: bool) {
         self.layout.use_episode_images.set(enabled);
+        let mut cache = self.layout.cache.borrow_mut();
+        cache.continue_watching.clear();
+        cache.next_up.clear();
     }
 
     pub fn clear(&self) {
         self.continue_slot.cancel();
         self.next_slot.cancel();
-        self.libraries_slot.cancel();
         self.shelf_tasks.clear();
+        *self.layout.cache.borrow_mut() = HomeCache::default();
         for shelf in [&self.continue_shelf, &self.next_shelf] {
             shelf.handles(&self.layout).finish_empty();
         }
-        self.layout.remove_latest();
+        self.layout.retain_latest(&HashSet::new());
     }
 
-    pub fn refresh(&self) {
-        self.shelf_tasks.clear();
-        self.layout.remove_latest();
+    pub(crate) fn hydrate_from_cache(&self, cached: HomeCache) {
+        render_landscape(
+            &self.continue_shelf.handles(&self.layout),
+            &self.api,
+            &self.layout,
+            &cached.continue_watching,
+            true,
+        );
+        render_landscape(
+            &self.next_shelf.handles(&self.layout),
+            &self.api,
+            &self.layout,
+            &cached.next_up,
+            false,
+        );
+        let keep: HashSet<String> = cached.latest.iter().map(|s| s.library_id.clone()).collect();
+        self.layout.retain_latest(&keep);
+        for entry in &cached.latest {
+            let handles = self
+                .layout
+                .ensure_latest_shelf(&entry.library_id, &entry.title);
+            render_latest(&handles, &self.api, &self.layout, &entry.items);
+        }
+        *self.layout.cache.borrow_mut() = cached;
+        self.layout.apply();
+    }
+
+    pub fn refresh_with_views(&self, views: Option<Vec<BaseItemDto>>) {
+        self.refresh_user_data_shelves();
+        if let Some(views) = views {
+            self.refresh_latest_shelves(views);
+        }
+    }
+
+    pub fn refresh_user_data_shelves(&self) {
         self.refresh_continue_watching();
         self.refresh_next_up();
-        self.refresh_libraries();
+    }
+
+    pub fn refresh_latest_shelves(&self, views: Vec<BaseItemDto>) {
+        self.shelf_tasks.clear();
+        let (keep, specs) = self.layout.cache.borrow_mut().prepare_latest_views(views);
+        self.layout.retain_latest(&keep);
+        let shelf_tasks = self.shelf_tasks.downgrade();
+        for (id, name, col_type) in specs {
+            library_shelf(
+                &self.api,
+                &self.layout,
+                &shelf_tasks,
+                &id,
+                &format!("Latest {name}"),
+                col_type.as_deref(),
+            );
+        }
+        self.layout.apply();
     }
 
     fn refresh_continue_watching(&self) {
         let handles = self.continue_shelf.handles(&self.layout);
-        handles.start_loading();
+        if !self.layout.cache.borrow().has_landscape(true) {
+            handles.start_loading();
+        }
         let api_card = self.api.clone();
         let layout = self.layout.clone();
         self.continue_slot.spawn_with(
             &self.api,
             |api, _, _| async move { api.continue_watching(15).await },
-            move |_, result| {
-                populate_landscape_shelf(&handles, &api_card, &layout, result, true);
+            move |guard, result| {
+                populate_landscape_shelf(
+                    &handles,
+                    &api_card,
+                    &layout,
+                    guard.session(),
+                    result,
+                    true,
+                );
             },
         );
     }
 
     fn refresh_next_up(&self) {
         let handles = self.next_shelf.handles(&self.layout);
-        handles.start_loading();
+        if !self.layout.cache.borrow().has_landscape(false) {
+            handles.start_loading();
+        }
         let api_card = self.api.clone();
         let layout = self.layout.clone();
         self.next_slot.spawn_with(
             &self.api,
             |api, _, _| async move { api.next_up(15).await },
-            move |_, result| {
-                populate_landscape_shelf(&handles, &api_card, &layout, result, false);
-            },
-        );
-    }
-
-    fn refresh_libraries(&self) {
-        let api_card = self.api.clone();
-        let layout = self.layout.clone();
-        let shelf_tasks = self.shelf_tasks.downgrade();
-        self.libraries_slot.spawn_with(
-            &self.api,
-            |api, _, _| async move { api.views().await },
-            move |_, result| {
-                let Ok(views) = result else {
-                    return;
-                };
-                for view in views {
-                    if !is_movie_or_show_library(&view) {
-                        continue;
-                    }
-                    let name = view.name.clone().unwrap_or_default();
-                    let view_id = view.id.clone().unwrap_or_default();
-                    if view_id.is_empty() {
-                        continue;
-                    }
-                    library_shelf(
-                        &api_card,
-                        &layout,
-                        &shelf_tasks,
-                        &view_id,
-                        &format!("Latest {name}"),
-                        view.collection_type.as_deref(),
-                    );
-                }
+            move |guard, result| {
+                populate_landscape_shelf(
+                    &handles,
+                    &api_card,
+                    &layout,
+                    guard.session(),
+                    result,
+                    false,
+                );
             },
         );
     }
@@ -285,17 +360,28 @@ fn populate_landscape_shelf(
     handles: &ShelfHandles,
     api: &Api,
     layout: &HomeLayoutState,
+    session: &Session,
     result: anyhow::Result<Vec<BaseItemDto>>,
     is_continue: bool,
 ) {
-    let Ok(items) = result else {
-        handles.finish_empty();
-        layout.apply();
-        return;
-    };
+    let action = layout
+        .cache
+        .borrow_mut()
+        .handle_landscape(is_continue, result, session);
+    handles.finish(action, |items| {
+        render_landscape(handles, api, layout, items, is_continue)
+    });
+}
+
+fn render_landscape(
+    handles: &ShelfHandles,
+    api: &Api,
+    layout: &HomeLayoutState,
+    items: &[BaseItemDto],
+    is_continue: bool,
+) {
     if items.is_empty() {
         handles.finish_empty();
-        layout.apply();
         return;
     }
     let navigate = layout.navigate.borrow().clone();
@@ -321,7 +407,30 @@ fn populate_landscape_shelf(
         })
         .widget
     }));
-    layout.apply();
+}
+
+fn render_latest(
+    handles: &ShelfHandles,
+    api: &Api,
+    layout: &HomeLayoutState,
+    items: &[BaseItemDto],
+) {
+    if items.is_empty() {
+        handles.finish_empty();
+        return;
+    }
+    let navigate = layout.navigate.borrow().clone();
+    let play = layout.play.borrow().clone();
+    handles.fill(items.iter().map(|item| {
+        card::build(
+            api,
+            item,
+            POSTER_WIDTH,
+            false,
+            navigate.clone(),
+            play.clone(),
+        )
+    }));
 }
 
 fn library_shelf(
@@ -332,20 +441,22 @@ fn library_shelf(
     shelf_title: &str,
     collection_type: Option<&str>,
 ) {
-    let key = format!("latest:{library_id}");
-    let shelf = make_shelf(&layout.sections, &key, shelf_title, true, 310);
-    let handles = shelf.handles(layout);
-    handles.start_loading();
+    let handles = layout.ensure_latest_shelf(library_id, shelf_title);
+    if !layout.cache.borrow().has_latest(library_id) {
+        handles.start_loading();
+    }
 
     let api_card = api.clone();
     let layout = layout.clone();
-    let library_id = library_id.to_string();
+    let lib_id = library_id.to_string();
+    let fetch_id = lib_id.clone();
+    let title = shelf_title.to_string();
     let item_types = library_item_types(collection_type);
     shelf_tasks.spawn_with(
         api,
         move |api, _, _| async move {
             api.items(
-                Some(&library_id),
+                Some(&fetch_id),
                 item_types,
                 true,
                 Some("DateCreated"),
@@ -356,30 +467,15 @@ fn library_shelf(
             )
             .await
         },
-        move |_, result| {
-            let Ok(items) = result else {
-                handles.finish_empty();
-                layout.apply();
-                return;
-            };
-            if items.is_empty() {
-                handles.finish_empty();
-                layout.apply();
-                return;
-            }
-            let navigate = layout.navigate.borrow().clone();
-            let play = layout.play.borrow().clone();
-            handles.fill(items.iter().map(|item| {
-                card::build(
-                    &api_card,
-                    item,
-                    POSTER_WIDTH,
-                    false,
-                    navigate.clone(),
-                    play.clone(),
-                )
-            }));
-            layout.apply();
+        move |guard, result| {
+            let action =
+                layout
+                    .cache
+                    .borrow_mut()
+                    .handle_latest(&lib_id, title, result, guard.session());
+            handles.finish(action, |items| {
+                render_latest(&handles, &api_card, &layout, items)
+            });
         },
     );
 }
@@ -487,19 +583,6 @@ fn year_text(item: &BaseItemDto) -> String {
     item.production_year
         .map(|year| year.to_string())
         .unwrap_or_default()
-}
-
-/// Latest shelves cover only movies and shows; collections and other video
-/// libraries are reachable through the topbar instead.
-fn is_movie_or_show_library(view: &BaseItemDto) -> bool {
-    matches!(
-        view.collection_type
-            .as_deref()
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .as_str(),
-        "movies" | "tvshows"
-    )
 }
 
 fn library_item_types(collection_type: Option<&str>) -> &'static [&'static str] {

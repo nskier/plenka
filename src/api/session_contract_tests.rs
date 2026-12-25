@@ -780,3 +780,70 @@ async fn session_pinned_methods_use_snapshot_and_mark_unwatched_reports_correct_
     assert!(format!("{err:#}").contains("marking unwatched"));
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn mark_watched_returns_user_data_dto_without_content_changed_storm() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        for body in [
+            Some(r#"{"Played":true,"PlaybackPositionTicks":0,"PlayCount":2}"#),
+            Some(r#"{"Played":false,"PlaybackPositionTicks":0,"PlayCount":1}"#),
+            None,
+        ] {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req = read_request(&mut s).await;
+            seen.push((req.method, req.target));
+            match body {
+                Some(json) => respond(&mut s, json).await,
+                None => s
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap(),
+            }
+        }
+        seen
+    });
+
+    let (api, mut events) = Api::new(Client::new(&base, "device".into()));
+    let mut session = api.snapshot();
+    session.user_id = Some("user-a".into());
+    session.token = Some("fixture-token".into());
+    api.set_session(session);
+    let expected_gen = api.generation();
+
+    let watched = api.mark_watched("movie-1", true).await.unwrap();
+    assert_eq!((watched.played, watched.play_count), (Some(true), Some(2)));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(ApiEvent::LocalUserDataChanged { generation, item_id, user_data })
+            if generation == expected_gen && item_id == "movie-1" && user_data == watched
+    ));
+    assert!(events.try_recv().is_err());
+
+    let unwatched = api.mark_watched("movie-1", false).await.unwrap();
+    assert_eq!(unwatched.played, Some(false));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(ApiEvent::LocalUserDataChanged { .. })
+    ));
+    assert!(events.try_recv().is_err());
+
+    let fallback = api.mark_watched("movie-2", true).await.unwrap();
+    assert_eq!(fallback.played, Some(true));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(ApiEvent::LocalUserDataChanged { .. })
+    ));
+    assert!(events.try_recv().is_err());
+
+    assert_eq!(
+        server.await.unwrap(),
+        vec![
+            ("POST".into(), "/Users/user-a/PlayedItems/movie-1".into()),
+            ("DELETE".into(), "/Users/user-a/PlayedItems/movie-1".into()),
+            ("POST".into(), "/Users/user-a/PlayedItems/movie-2".into()),
+        ]
+    );
+}

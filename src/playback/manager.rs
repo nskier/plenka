@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ use super::process::{
     mpv_arguments, prepare_runtime_artifacts_with_trickplay, spawn_mpv, wait_for_socket,
     PlaybackResources,
 };
-use super::report::{report_loop, ReportContext};
+use super::report::{report_loop, ActiveSessionGuard, ReportContext};
 use super::trickplay::TrickplayBuffers;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -63,6 +64,7 @@ pub(crate) struct LaunchedMpv {
 pub struct PlaybackManager {
     inner: Arc<Mutex<ManagerState>>,
     startup: Arc<std::sync::Mutex<StartupState>>,
+    active_sessions: Arc<AtomicUsize>,
 }
 
 impl Default for PlaybackManager {
@@ -76,7 +78,15 @@ impl PlaybackManager {
         Self {
             inner: Arc::new(Mutex::new(ManagerState::default())),
             startup: Arc::new(std::sync::Mutex::new(StartupState::default())),
+            active_sessions: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Non-blocking check for whether an `mpv` playback session is currently
+    /// running (used on the GTK main thread to suppress background refresh
+    /// storms during active playback).
+    pub fn is_active_sync(&self) -> bool {
+        self.active_sessions.load(Ordering::Acquire) > 0
     }
 
     /// Spawn mpv for a single item, replacing any active playback.
@@ -308,6 +318,7 @@ impl PlaybackManager {
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let (finished_tx, finished_rx) = watch::channel(false);
+        let active_guard = ActiveSessionGuard::enter(self.active_sessions.clone());
 
         tokio::spawn(report_loop(ReportContext {
             api: api.clone(),
@@ -322,6 +333,7 @@ impl PlaybackManager {
             trickplay_buffers,
             shutdown_rx,
             finished_tx: Some(finished_tx),
+            active_session: Some(active_guard),
         }));
 
         guard.active = Some(ActivePlayback {
@@ -601,6 +613,7 @@ mod tests {
             .await
             .unwrap();
         assert!(manager.is_active().await);
+        assert!(manager.is_active_sync());
         assert!(dir1.exists());
 
         // Starting playback 2 must stop playback 1, report Stopped, and clean dir1.
@@ -622,6 +635,7 @@ mod tests {
             .await
             .unwrap();
         assert!(manager.is_active().await);
+        assert!(manager.is_active_sync());
         assert!(
             !dir1.exists(),
             "first playback resources must be cleaned up"
@@ -630,6 +644,7 @@ mod tests {
 
         manager.stop().await;
         assert!(!manager.is_active().await);
+        assert!(!manager.is_active_sync());
         assert!(
             !dir2.exists(),
             "second playback resources must be cleaned up on stop"

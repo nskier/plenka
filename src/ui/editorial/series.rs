@@ -13,10 +13,13 @@ use super::media_page::{
     HeroTitle, MediaPage,
 };
 use super::season::{CompactThumbnails, EpisodeRowMedia};
-use crate::api::models::BaseItemDto;
-use crate::api::{Api, Session};
-use crate::ui::cache::{self, CacheScope};
+use crate::api::models::{BaseItemDto, UserDataChangeItem};
+use crate::api::Api;
 use crate::ui::media::{fully_watched, season_fully_watched, WatchedIndicator};
+use crate::ui::series::{
+    compute_next_up_episode, derive_series_watch_state, spawn_series_load, SeriesCache,
+    SeriesCacheState, SeriesDelta,
+};
 use crate::ui::{card, runtime, set_play_button_content, Navigate, Play};
 
 pub struct SeriesView {
@@ -54,6 +57,7 @@ struct SeriesInner {
     episode_indicators: RefCell<HashMap<String, WatchedIndicator>>,
     seasons_state: RefCell<Vec<BaseItemDto>>,
     episode_state: RefCell<Vec<BaseItemDto>>,
+    cache_state: RefCell<SeriesCacheState>,
     active_season_episodes: RefCell<Vec<String>>,
 }
 
@@ -66,14 +70,6 @@ impl Drop for SeriesInner {
             handle.abort();
         }
     }
-}
-
-#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
-struct SeriesCache {
-    series: BaseItemDto,
-    seasons: Vec<BaseItemDto>,
-    next_up: Vec<BaseItemDto>,
-    episodes: HashMap<String, Vec<BaseItemDto>>,
 }
 
 pub(super) fn set_watched_icon(button: &gtk::Button, watched: bool) {
@@ -119,7 +115,6 @@ pub(super) fn configure_watched_button_with_change(
         if let Some(on_change) = &on_change {
             on_change(next);
         }
-        api.emit_local_content_changed();
         button.set_sensitive(false);
 
         let (tx, rx) = bounded(1);
@@ -325,6 +320,7 @@ impl SeriesView {
             episode_indicators: RefCell::new(HashMap::new()),
             seasons_state: RefCell::new(Vec::new()),
             episode_state: RefCell::new(Vec::new()),
+            cache_state: RefCell::new(SeriesCacheState::default()),
             active_season_episodes: RefCell::new(Vec::new()),
         });
 
@@ -368,18 +364,33 @@ impl SeriesView {
         self.load_internal(series_id, name, true);
     }
 
+    pub(crate) fn episode_seed(&self, episode_id: &str) -> Option<crate::ui::detail::DetailSeed> {
+        self.inner
+            .cache_state
+            .borrow()
+            .episode_seed(&self.inner.seasons_state.borrow(), episode_id)
+    }
+
+    pub fn apply_user_data_updates(&self, updates: &[UserDataChangeItem]) -> bool {
+        self.inner.apply_user_data_updates(updates)
+    }
+
     fn load_internal(&self, series_id: &str, name: &str, preserve_episode_content: bool) {
         let load = self.inner.page.begin(&self.inner.api, series_id);
         if let Some(handle) = self.inner.series_abort.borrow_mut().take() {
             handle.abort();
         }
         if !preserve_episode_content {
+            self.inner
+                .season_request
+                .set(self.inner.season_request.get().wrapping_add(1));
             if let Some(handle) = self.inner.season_abort.borrow_mut().take() {
                 handle.abort();
             }
             self.inner.hero_title.clear_logo();
             self.inner.season_indicators.borrow_mut().clear();
             self.inner.episode_indicators.borrow_mut().clear();
+            self.inner.cache_state.borrow_mut().clear();
             self.inner.active_season_episodes.borrow_mut().clear();
             self.inner.episodes_summary.set_text("");
             self.inner.episodes_summary.set_visible(false);
@@ -397,78 +408,57 @@ impl SeriesView {
 
         let api = self.inner.api.clone();
         let session = api.snapshot();
-        let id = series_id.to_string();
-        let (tx, rx) = bounded(1);
-        let join = runtime().spawn(async move {
-            let result = fetch_series_data(&api, &session, &id, !preserve_episode_content).await;
-            let _ = tx.send(result).await;
-        });
-        *self.inner.series_abort.borrow_mut() = Some(join.abort_handle());
+        let (abort, rx) = spawn_series_load(
+            api,
+            session,
+            series_id.to_string(),
+            !preserve_episode_content,
+        );
+        *self.inner.series_abort.borrow_mut() = Some(abort);
 
         let inner_weak = Rc::downgrade(&self.inner);
         let id = series_id.to_string();
         glib::spawn_future_local(async move {
-            let Ok(result) = rx.recv().await else {
-                return;
-            };
-            let Some(inner) = inner_weak.upgrade() else {
-                return;
-            };
-            if !load.is_current(&inner.api) {
-                return;
-            }
-            inner.loaded_once.set(true);
-            let cache = match result {
-                Ok(value) => value,
-                Err(_) => {
-                    inner.autoplay.set(false);
-                    inner
-                        .status
-                        .set_text("Could not load this series. Reopen the page to retry.");
+            let mut rendered_cache: Option<SeriesCache> = None;
+            while let Ok(result) = rx.recv().await {
+                let Some(inner) = inner_weak.upgrade() else {
+                    return;
+                };
+                if !load.is_current(&inner.api) {
                     return;
                 }
-            };
-            inner.apply_loaded_series(&id, cache, preserve_episode_content, &load, &inner_weak);
+                match result {
+                    Ok((cache, true)) => {
+                        inner.loaded_once.set(true);
+                        rendered_cache = Some(cache.clone());
+                        inner.apply_loaded_series(
+                            &id,
+                            cache,
+                            preserve_episode_content,
+                            &inner_weak,
+                        );
+                    }
+                    Ok((fresh, false)) => {
+                        inner.loaded_once.set(true);
+                        if rendered_cache.as_ref() == Some(&fresh) {
+                            continue;
+                        }
+                        let keep_episodes = (preserve_episode_content || rendered_cache.is_some())
+                            && *inner.seasons_state.borrow() == fresh.seasons
+                            && inner.cache_state.borrow().episodes_by_season == fresh.episodes;
+                        inner.apply_loaded_series(&id, fresh, keep_episodes, &inner_weak);
+                    }
+                    Err(_) if rendered_cache.is_none() => {
+                        inner.autoplay.set(false);
+                        inner
+                            .status
+                            .set_text("Could not load this series. Reopen the page to retry.");
+                    }
+                    Err(_) => {}
+                }
+            }
         });
     }
-}
-
-async fn fetch_series_data(
-    api: &Api,
-    session: &Session,
-    id: &str,
-    use_cache: bool,
-) -> anyhow::Result<SeriesCache> {
-    let scope = CacheScope::from_session(session);
-    if use_cache {
-        if let Some(scope) = scope.as_ref() {
-            if let Some(mut cache) = cache::read_json::<SeriesCache>(scope, "series", &[id]).await {
-                if cache.episodes.len() < cache.seasons.len() || cache.episodes.is_empty() {
-                    let episodes = api.episodes(id, None).await?;
-                    cache.episodes = episodes_by_season(episodes);
-                    cache::write_json(scope, "series", &[id], cache.clone()).await;
-                }
-                return Ok(cache);
-            }
-        }
-    }
-
-    let (series, seasons, next_up, episodes) = tokio::try_join!(
-        api.item(id, crate::api::FIELD_DETAIL),
-        api.seasons(id),
-        api.next_up(100),
-        api.episodes(id, None),
-    )?;
-    let cache = SeriesCache {
-        series,
-        seasons,
-        next_up,
-        episodes: episodes_by_season(episodes),
-    };
-    if let Some(scope) = scope.as_ref() {
-        cache::write_json(scope, "series", &[id], cache.clone()).await;
-    }
-    Ok(cache)
 }
 
 impl SeriesInner {
@@ -477,7 +467,6 @@ impl SeriesInner {
         series_id: &str,
         cache: SeriesCache,
         preserve_episode_content: bool,
-        load: &super::media_page::PageLoad,
         self_weak: &Weak<SeriesInner>,
     ) {
         let SeriesCache {
@@ -485,7 +474,7 @@ impl SeriesInner {
             seasons,
             next_up,
             episodes: cached_episodes,
-            ..
+            episodes_fetched,
         } = cache;
 
         self.page.set_item(&self.api, &series);
@@ -510,19 +499,25 @@ impl SeriesInner {
 
         *self.seasons_state.borrow_mut() = seasons.clone();
         *self.episode_state.borrow_mut() = flat_episodes;
+        {
+            let mut cs = self.cache_state.borrow_mut();
+            cs.series = Some(series.clone());
+            cs.episodes_by_season = cached_episodes;
+            cs.all_episodes_loaded = episodes_fetched;
+        }
 
         self.sync_watched_indicators();
 
-        let next = next_up
-            .iter()
-            .find(|episode| episode.series_id.as_deref() == Some(series_id));
+        let next = next_up.or_else(|| compute_next_up_episode(&self.episode_state.borrow()));
         let fallback = if next.is_none() {
             let episodes = self.episode_state.borrow().clone();
             pick_fallback_episode(episodes)
         } else {
             None
         };
-        let selected = next.or(fallback.as_ref().map(|(episode, _)| episode));
+        let selected = next
+            .as_ref()
+            .or(fallback.as_ref().map(|(episode, _)| episode));
         self.configure_series_actions(
             &series,
             selected,
@@ -532,14 +527,13 @@ impl SeriesInner {
         if preserve_episode_content {
             return;
         }
-        let next_season_id = next.and_then(|ep| ep.parent_id.clone());
-        self.populate_season_buttons(
-            series_id,
-            seasons,
-            next_season_id.as_deref(),
-            load,
-            self_weak,
-        );
+        let next_season_id = next.as_ref().and_then(|ep| {
+            ep.season_id
+                .clone()
+                .filter(|id| !id.is_empty())
+                .or_else(|| ep.parent_id.clone().filter(|id| !id.is_empty()))
+        });
+        self.populate_season_buttons(series_id, seasons, next_season_id.as_deref(), self_weak);
     }
 
     fn populate_specs(&self, series: &BaseItemDto, season_count: usize, episodes: &[BaseItemDto]) {
@@ -692,9 +686,12 @@ impl SeriesInner {
         series_id: &str,
         seasons: Vec<BaseItemDto>,
         next_season_id: Option<&str>,
-        load: &super::media_page::PageLoad,
         self_weak: &Weak<SeriesInner>,
     ) {
+        self.season_indicators.borrow_mut().clear();
+        for child in crate::ui::children(&self.seasons) {
+            self.seasons.remove(&child);
+        }
         let mut first: Option<gtk::ToggleButton> = None;
         let mut selected: Option<gtk::ToggleButton> = None;
         let episode_snapshot = self.episode_state.borrow().clone();
@@ -734,13 +731,12 @@ impl SeriesInner {
 
             let weak = self_weak.clone();
             let id = series_id.to_string();
-            let load = load.clone();
             button.connect_toggled(move |button| {
                 if !button.is_active() {
                     return;
                 }
                 if let Some(inner) = weak.upgrade() {
-                    inner.load_season_episodes(&id, &season_id, &load, &weak);
+                    inner.load_season_episodes(&id, &season_id, &weak);
                 }
             });
             self.seasons.append(&frame);
@@ -759,12 +755,9 @@ impl SeriesInner {
         &self,
         series_id: &str,
         season_id: &str,
-        load: &super::media_page::PageLoad,
         self_weak: &Weak<SeriesInner>,
     ) {
-        if !load.is_current(&self.api) {
-            return;
-        }
+        let generation = self.api.generation();
         let serial = self.season_request.get().wrapping_add(1);
         self.season_request.set(serial);
         if let Some(handle) = self.season_abort.borrow_mut().take() {
@@ -775,43 +768,25 @@ impl SeriesInner {
         for child in crate::ui::children(&self.episodes) {
             self.episodes.remove(&child);
         }
+        if let Some(items) = self.cache_state.borrow().season_episodes(season_id) {
+            self.render_episodes(items, self_weak);
+            return;
+        }
         self.status.set_text("Loading episodes…");
         self.status.set_visible(true);
 
         let api_task = self.api.clone();
-        let session = api_task.snapshot();
         let id = series_id.to_string();
-        let season_id = season_id.to_string();
+        let season_id_owned = season_id.to_string();
         let (tx, rx) = bounded(1);
         let join = runtime().spawn(async move {
-            let scope = CacheScope::from_session(&session);
-            let cached = if let Some(scope) = scope.as_ref() {
-                cache::read_json::<SeriesCache>(scope, "series", &[&id])
-                    .await
-                    .and_then(|cached| cached.episodes.get(&season_id).cloned())
-            } else {
-                None
-            };
-            let result = if let Some(items) = cached {
-                Ok(items)
-            } else {
-                let res = api_task.episodes(&id, Some(&season_id)).await;
-                if let (Ok(items), Some(scope)) = (&res, scope.as_ref()) {
-                    if let Some(mut cached) =
-                        cache::read_json::<SeriesCache>(scope, "series", &[&id]).await
-                    {
-                        cached.episodes.insert(season_id.clone(), items.clone());
-                        cache::write_json(scope, "series", &[&id], cached).await;
-                    }
-                }
-                res
-            };
+            let result = api_task.episodes(&id, Some(&season_id_owned)).await;
             let _ = tx.send(result).await;
         });
         *self.season_abort.borrow_mut() = Some(join.abort_handle());
 
         let weak = self_weak.clone();
-        let load = load.clone();
+        let season_id_store = season_id.to_string();
         glib::spawn_future_local(async move {
             let Ok(result) = rx.recv().await else {
                 return;
@@ -819,11 +794,23 @@ impl SeriesInner {
             let Some(inner) = weak.upgrade() else {
                 return;
             };
-            if !load.is_current(&inner.api) || inner.season_request.get() != serial {
+            if inner.api.generation() != generation || inner.season_request.get() != serial {
                 return;
             }
             match result {
-                Ok(items) => inner.render_episodes(items, &weak),
+                Ok(items) => {
+                    inner
+                        .cache_state
+                        .borrow_mut()
+                        .episodes_by_season
+                        .insert(season_id_store, items.clone());
+                    inner.cache_state.borrow().persist(
+                        &inner.api,
+                        &inner.seasons_state.borrow(),
+                        &inner.episode_state.borrow(),
+                    );
+                    inner.render_episodes(items, &weak);
+                }
                 Err(_) => inner
                     .status
                     .set_text("Could not load episodes. Select another season and try again."),
@@ -893,62 +880,50 @@ impl SeriesInner {
         self.episodes_summary.set_visible(true);
     }
 
+    fn apply_user_data_updates(&self, updates: &[UserDataChangeItem]) -> bool {
+        let res = self
+            .cache_state
+            .borrow_mut()
+            .apply_user_data_updates(updates, &mut self.episode_state.borrow_mut());
+        if res == SeriesDelta::EpisodesUpdated {
+            self.sync_after_episode_change();
+        }
+        res == SeriesDelta::SeriesRootChanged
+    }
+
     fn handle_episode_watch_change(&self, episode_id: &str, watched: bool) {
-        let (season_updates, all_watched, next_target, active_summary) = {
-            let mut episodes = self.episode_state.borrow_mut();
-            if let Some(episode) = episodes
-                .iter_mut()
-                .find(|episode| episode.id.as_deref() == Some(episode_id))
-            {
-                episode.user_data.get_or_insert_default().played = Some(watched);
+        self.cache_state
+            .borrow_mut()
+            .set_watched(Some(episode_id), watched);
+        if let Some(ep) = self
+            .episode_state
+            .borrow_mut()
+            .iter_mut()
+            .find(|ep| ep.id.as_deref() == Some(episode_id))
+        {
+            let ud = ep.user_data.get_or_insert_default();
+            ud.played = Some(watched);
+            if watched {
+                ud.playback_position_ticks = Some(0);
             }
-            episodes.sort_by_key(|episode| {
-                (
-                    episode.parent_index_number.unwrap_or(0),
-                    episode.index_number.unwrap_or(0),
-                )
-            });
+        }
+        self.sync_after_episode_change();
+    }
 
-            let seasons = self.seasons_state.borrow();
-            let season_updates = seasons
-                .iter()
-                .filter_map(|season| {
-                    let id = season.id.clone()?;
-                    Some((id, season_fully_watched(season, &episodes)))
-                })
-                .collect::<Vec<_>>();
-
-            let all_watched = !episodes.is_empty() && episodes.iter().all(fully_watched);
-            let selected = episodes
-                .iter()
-                .find(|episode| !fully_watched(episode))
-                .or_else(|| episodes.first())
-                .map(|episode| {
-                    (
-                        episode.id.clone().unwrap_or_default(),
-                        episode.name.clone().unwrap_or_default(),
-                        card::episode_label(episode),
-                    )
-                });
-            let active_ids = self.active_season_episodes.borrow();
-            let active_summary = if active_ids.is_empty() {
-                None
-            } else {
-                let total = active_ids.len();
-                let watched_count = episodes
-                    .iter()
-                    .filter(|ep| {
-                        ep.id
-                            .as_deref()
-                            .is_some_and(|id| active_ids.iter().any(|a| a == id))
-                            && fully_watched(ep)
-                    })
-                    .count();
-                Some((total, watched_count))
-            };
-            (season_updates, all_watched, selected, active_summary)
-        };
-
+    fn sync_after_episode_change(&self) {
+        self.sync_watched_indicators();
+        let (all_watched, next_target, active_summary) = derive_series_watch_state(
+            &self.episode_state.borrow(),
+            &self.active_season_episodes.borrow(),
+        );
+        let (series_snap, season_count, episodes_snap) = (
+            self.cache_state.borrow().series.clone(),
+            self.seasons_state.borrow().len(),
+            self.episode_state.borrow().clone(),
+        );
+        if let Some(series) = series_snap.as_ref() {
+            self.populate_specs(series, season_count, &episodes_snap);
+        }
         if let Some((total, watched_count)) = active_summary {
             self.episodes_summary.set_text(&format!(
                 "{total} {}  ·  {watched_count} watched",
@@ -956,25 +931,20 @@ impl SeriesInner {
             ));
             self.episodes_summary.set_visible(true);
         }
-
-        let season_markers = self.season_indicators.borrow().clone();
-        for (season_id, season_watched) in season_updates {
-            if let Some(marker) = season_markers.get(&season_id) {
-                marker.set_watched(season_watched);
-            }
-        }
-
         set_watched_icon(&self.watched, all_watched);
-        if let Some((id, name, ep_label)) = next_target {
-            let label = if all_watched {
-                "Rewatch".to_string()
-            } else {
-                format!("Next up: {ep_label}")
-            };
+        if let Some((id, name, label)) = next_target {
             set_play_button_content(&self.action, &label);
             *self.action_target.borrow_mut() = Some((id, name));
             self.action.set_visible(true);
+        } else {
+            self.action.set_visible(false);
+            *self.action_target.borrow_mut() = None;
         }
+        self.cache_state.borrow().persist(
+            &self.api,
+            &self.seasons_state.borrow(),
+            &self.episode_state.borrow(),
+        );
     }
 }
 
@@ -1031,67 +1001,6 @@ fn pick_fallback_episode(mut episodes: Vec<BaseItemDto>) -> Option<(BaseItemDto,
         .cloned()
         .map(|episode| (episode, false))
         .or_else(|| episodes.into_iter().next().map(|episode| (episode, true)))
-}
-
-pub async fn refresh_cached_series(api: &Api) {
-    let (session, generation) = api.snapshot_with_generation();
-    let Some(scope) = CacheScope::from_session(&session) else {
-        return;
-    };
-    let cached_ids: Vec<String> = cache::list_json::<SeriesCache>(&scope, "series")
-        .await
-        .into_iter()
-        .filter_map(|cache| cache.series.id)
-        .filter(|id| !id.is_empty())
-        .collect();
-
-    if cached_ids.is_empty() || api.generation() != generation {
-        return;
-    }
-    let Ok(next_up) = api.next_up(100).await else {
-        return;
-    };
-    for id in cached_ids {
-        if api.generation() != generation {
-            break;
-        }
-        let result = tokio::try_join!(
-            api.item(&id, crate::api::FIELD_DETAIL),
-            api.seasons(&id),
-            api.episodes(&id, None),
-        );
-        let Ok((series, seasons, episodes)) = result else {
-            continue;
-        };
-        if api.generation() != generation {
-            break;
-        }
-        let next_up = next_up
-            .iter()
-            .filter(|episode| episode.series_id.as_deref() == Some(&id))
-            .cloned()
-            .collect();
-        let cache = SeriesCache {
-            series,
-            seasons,
-            next_up,
-            episodes: episodes_by_season(episodes),
-        };
-        cache::write_json(&scope, "series", &[&id], cache).await;
-    }
-}
-
-fn episodes_by_season(episodes: Vec<BaseItemDto>) -> HashMap<String, Vec<BaseItemDto>> {
-    let mut grouped = HashMap::new();
-    for episode in episodes {
-        if let Some(season_id) = episode.parent_id.clone().filter(|id| !id.is_empty()) {
-            grouped
-                .entry(season_id)
-                .or_insert_with(Vec::new)
-                .push(episode);
-        }
-    }
-    grouped
 }
 
 #[cfg(test)]

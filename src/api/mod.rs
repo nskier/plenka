@@ -141,7 +141,19 @@ pub struct Api {
 pub enum ApiEvent {
     AuthFailed(u64),
     ContentChanged,
-    LocalContentChanged,
+    UserDataChanged {
+        generation: u64,
+        items: Vec<UserDataChangeItem>,
+    },
+    LibraryChanged {
+        generation: u64,
+        delta: LibraryChangeDelta,
+    },
+    LocalUserDataChanged {
+        generation: u64,
+        item_id: String,
+        user_data: UserDataDto,
+    },
     WebSocketConnected,
 }
 
@@ -185,8 +197,39 @@ impl Api {
         }
     }
 
-    pub fn emit_local_content_changed(&self) {
-        let _ = self.events.send(ApiEvent::LocalContentChanged);
+    pub fn emit_user_data_changed_if_current(
+        &self,
+        generation: u64,
+        items: Vec<UserDataChangeItem>,
+    ) {
+        if self.snapshot_with_generation().1 == generation && !items.is_empty() {
+            let _ = self
+                .events
+                .send(ApiEvent::UserDataChanged { generation, items });
+        }
+    }
+
+    pub fn emit_library_changed_if_current(&self, generation: u64, delta: LibraryChangeDelta) {
+        if self.snapshot_with_generation().1 == generation {
+            let _ = self
+                .events
+                .send(ApiEvent::LibraryChanged { generation, delta });
+        }
+    }
+
+    pub fn emit_local_user_data_changed_if_current(
+        &self,
+        generation: u64,
+        item_id: String,
+        user_data: UserDataDto,
+    ) {
+        if self.snapshot_with_generation().1 == generation {
+            let _ = self.events.send(ApiEvent::LocalUserDataChanged {
+                generation,
+                item_id,
+                user_data,
+            });
+        }
     }
 
     pub fn is_authenticated(&self) -> bool {
@@ -980,9 +1023,10 @@ impl Api {
         Ok(())
     }
 
-    pub async fn mark_watched(&self, item_id: &str, watched: bool) -> Result<()> {
+    pub async fn mark_watched(&self, item_id: &str, watched: bool) -> Result<UserDataDto> {
         let (session, generation) = self.snapshot_with_generation();
         let user_id = encode_path_segment(require_user_id(&session)?);
+        let raw_item_id = item_id.to_string();
         let item_id = encode_path_segment(item_id);
         let path = format!("/Users/{user_id}/PlayedItems/{item_id}");
         let (method, context_msg) = if watched {
@@ -990,17 +1034,30 @@ impl Api {
         } else {
             (Method::DELETE, "marking unwatched")
         };
-        self.send_authed(
-            &session,
-            Some(generation),
-            method,
-            &path,
-            |req| req,
-            context_msg,
-        )
-        .await?;
-        self.emit_content_changed_if_current(generation);
-        Ok(())
+        let bytes = self
+            .send_authed(
+                &session,
+                Some(generation),
+                method,
+                &path,
+                |req| req,
+                context_msg,
+            )
+            .await?
+            .bytes()
+            .await
+            .context("reading watched state response")?;
+        let mut user_data =
+            serde_json::from_slice::<UserDataDto>(&bytes).unwrap_or_else(|_| UserDataDto {
+                played: Some(watched),
+                playback_position_ticks: watched.then_some(0),
+                ..Default::default()
+            });
+        if user_data.played.is_none() {
+            user_data.played = Some(watched);
+        }
+        self.emit_local_user_data_changed_if_current(generation, raw_item_id, user_data.clone());
+        Ok(user_data)
     }
 
     // -- Images & raw bytes ---------------------------------------------

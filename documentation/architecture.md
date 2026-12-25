@@ -23,7 +23,7 @@ Agent reference describing the current codebase structure and invariants.
 - Servers/Accounts flow: Servers page selects a saved instance (Add Server validates `/System/Info/Public` and runs UDP LAN discovery); Accounts page lists saved accounts for that server.
 - Add Account authenticates against an immutable candidate `Session` via password or Quick Connect (check enabled, display code, poll up to 5 minutes, exchange secret for token). Closing the dialog cancels in-flight work; page/session generations drop stale results.
 - `App::install_authenticated_session()` stops playback, resets authenticated views, updates saved server/account metadata, persists the token, saves config atomically (`StoredConfig::save()`), and installs the session.
-- Auto-login restores the last account and validates its token with `views_with(candidate)`. Temporary network errors preserve saved credentials; explicit server/account navigation supersedes pending auto-login.
+- Auto-login restores the last account, supports optimistic 0-RTT startup into `"main"` from account-scoped cached `views` and `home` shelves while validating with a single `views_with` call in parallel (falling back to login only on 401/403), and passes fetched `views` once into both topbar libraries and Home. Temporary network errors preserve saved credentials; explicit server/account navigation supersedes pending auto-login.
 - Root Back navigates to Accounts, then Servers, clearing the in-memory session without deleting stored tokens. Sign Out deletes only the current account's token.
 - `StoredConfig` (`src/config.rs`) stores non-secret preferences (`cache_size_mb`, `theme`, `immersive_ui`, `use_episode_images`, `play_whole_series`, library/home ordering, `device_id`, server/account metadata). Tokens live in the OS keyring plus a server/account-bound `0600` file under `0o700` `tokens/` because Linux `linux-native` keyutils does not survive reboot. Quick Connect query secrets are stripped from displayed/logged errors.
 
@@ -31,8 +31,8 @@ Agent reference describing the current codebase structure and invariants.
 
 - Authenticated HTTP calls go through centralized `send_authed` / `send_authed_url` helpers using the `MediaBrowser` authorization header, validating required `user_id`s and percent-encoding path segments.
 - Server-supplied playback and subtitle URLs pass through `Api::sanitize_server_url()` / `Api::sanitize_server_url_for()` (only `http`/`https`, same origin, within configured base path, fragments and credential query keys stripped).
-- `src/api/websocket.rs` runs a single WebSocket sync loop watching session generation (15s connect timeout, jittered exponential backoff, immediate reconnect on session switch, `KeepAlive`/`ForceKeepAlive` handling). Content-change messages and reconnects after drops emit `ApiEvent::ContentChanged`.
-- `spawn_event_loop()` delivers `ApiEvent`s on the main loop. Local playback/watched changes set `local_content_change_until` briefly so echo events do not clobber just-updated local state.
+- `src/api/websocket.rs` runs a single WebSocket sync loop watching session generation (15s connect timeout, jittered exponential backoff, immediate reconnect on session switch, `KeepAlive`/`ForceKeepAlive` handling). `UserDataChanged` (filtered to the active user) and `LibraryChanged` / `Item*` payloads parse into typed delta events (`ApiEvent::UserDataChanged`, `ApiEvent::LibraryChanged`); empty payloads and reconnects after drops emit `ApiEvent::ContentChanged`.
+- `spawn_event_loop()` delivers `ApiEvent`s on the main loop through `ui::sync::SyncCoalescer` (600ms burst debounce, 3s local watch-toggle echo suppression, active-`mpv` refresh deferral, targeted in-place `UserDataDto` updates across open views, and deferred off-screen Home refreshes until Home becomes visible). `Api::mark_watched()` returns the server's `UserDataDto` directly and emits a single `ApiEvent::LocalUserDataChanged`.
 
 ## UI & Caches
 
@@ -55,6 +55,6 @@ Agent reference describing the current codebase structure and invariants.
 
 ## Testing
 
-- Offline unit/contract tests (`116` tests) live next to code across `api`, `config`, `playback`, `ipc`, `trickplay`, `ui::async_image`, `ui::cache`, `ui::task`, `ui::card`, `ui::media`, and `ui::palette`.
-- `18` opt-in Broadway GTK tests (run individually under `gtk4-broadwayd` with `GDK_BACKEND=broadway`) cover CSS parsing, live Immersive layout toggling, server/account navigation and password/Quick Connect auth, card widths and flush progress bars, watched-indicator contrast/accent tracking, and layout contracts for both Clean Canvas and Immersive views.
+- Offline unit/contract tests (`122` tests) live next to code across `api`, `config`, `playback`, `ipc`, `trickplay`, `ui::async_image`, `ui::cache`, `ui::sync`, `ui::series`, `ui::detail`, `ui::task`, `ui::card`, `ui::media`, and `ui::palette`.
+- `19` opt-in Broadway GTK tests (run individually under `gtk4-broadwayd` with `GDK_BACKEND=broadway`) cover CSS parsing, live Immersive layout toggling, server/account navigation and password/Quick Connect auth, single-`/Views` login, optimistic 0-RTT startup, Series→Detail seed handoff, card widths and flush progress bars, watched-indicator contrast/accent tracking, and layout contracts for both Clean Canvas and Immersive views.
 - Real desktop keyring persistence across reboot, real-server discovery/Quick Connect, and live `mpv`/`uosc`/trickplay playback still require manual verification.

@@ -9,6 +9,8 @@ use crate::ui::library::LazyCardGrid;
 use crate::ui::task::TaskSlot;
 use crate::ui::{Navigate, Play};
 
+pub(crate) const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
+
 pub struct SearchView {
     pub widget: gtk::Box,
     entry: gtk::SearchEntry,
@@ -127,15 +129,16 @@ impl SearchView {
                 };
 
                 let query = entry.text().trim().to_string();
-                slot.cancel();
-                grid.clear();
-                spinner.stop();
-                count.set_text("");
                 if query.is_empty() {
+                    slot.cancel();
+                    grid.clear();
+                    spinner.stop();
+                    count.set_text("");
                     content.set_visible_child_name("empty");
                     return;
                 }
 
+                slot.cancel();
                 title.set_text(&format!("Results for \"{query}\""));
                 content.set_visible_child_name("results");
                 spinner.start();
@@ -146,7 +149,7 @@ impl SearchView {
                 slot.spawn_with(
                     &api,
                     move |api, _, _| async move {
-                        tokio::time::sleep(Duration::from_millis(75)).await;
+                        tokio::time::sleep(SEARCH_DEBOUNCE).await;
                         api.search_items(&query, 200).await
                     },
                     move |guard, result| {
@@ -163,7 +166,9 @@ impl SearchView {
                             count.set_text(&format!("{total} items"));
                         }
                         if let Some(grid) = grid_done.upgrade() {
-                            grid.set_items(items);
+                            if !grid.items_match(&items) {
+                                grid.set_items(items);
+                            }
                         }
                     },
                 );

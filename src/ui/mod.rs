@@ -15,6 +15,7 @@ pub mod search;
 pub mod season;
 pub mod series;
 pub mod style;
+pub mod sync;
 pub mod task;
 
 use std::rc::Rc;

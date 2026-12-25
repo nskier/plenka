@@ -250,11 +250,11 @@ fn spawn_eviction_worker(coord: &'static EvictionCoordinator) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn scoped_cache_isolates_accounts_and_servers() {

@@ -101,6 +101,10 @@ impl LazyCardGrid {
         self.shown_items.set(0);
     }
 
+    pub fn items_match(&self, incoming: &[BaseItemDto]) -> bool {
+        self.all_items.borrow().as_slice() == incoming
+    }
+
     pub fn set_items(&self, items: Vec<BaseItemDto>) {
         self.clear();
         *self.all_items.borrow_mut() = items;
@@ -377,18 +381,31 @@ impl LibraryView {
                     cache_slot.cancel();
                 }
                 if let Some(count) = count_weak.upgrade() {
-                    count.set_text(&format!("{total} items"));
+                    let next_count = format!("{total} items");
+                    if count.text().as_str() != next_count {
+                        count.set_text(&next_count);
+                    }
                 }
-                if let Some(scope) = CacheScope::from_session(guard.session()) {
-                    let cached_items = items.clone();
-                    let cache_parent_id = parent_id.clone();
-                    runtime().spawn(async move {
-                        cache::write_json(&scope, "libraries", &[&cache_parent_id], cached_items)
+                let unchanged = grid_weak
+                    .upgrade()
+                    .is_some_and(|grid| grid.items_match(&items));
+                if !unchanged {
+                    if let Some(scope) = CacheScope::from_session(guard.session()) {
+                        let cached_items = items.clone();
+                        let cache_parent_id = parent_id.clone();
+                        runtime().spawn(async move {
+                            cache::write_json(
+                                &scope,
+                                "libraries",
+                                &[&cache_parent_id],
+                                cached_items,
+                            )
                             .await;
-                    });
-                }
-                if let Some(grid) = grid_weak.upgrade() {
-                    grid.set_items(items);
+                        });
+                    }
+                    if let Some(grid) = grid_weak.upgrade() {
+                        grid.set_items(items);
+                    }
                 }
                 if let Some(loaded) = loaded_target_weak.upgrade() {
                     *loaded.borrow_mut() = Some((guard.session_generation(), parent_id));

@@ -255,3 +255,199 @@ fn server_account_navigation_password_and_quick_connect() {
     fixture.abort();
     window.close();
 }
+
+#[test]
+#[ignore = "requires a GTK display; run with the Broadway backend or a desktop session"]
+fn login_perf_zero_rtt_startup_and_series_to_detail_handoff() {
+    use std::sync::{atomic::AtomicBool, Mutex};
+    use tokio::io::AsyncWriteExt;
+
+    if std::env::var_os("JELLYFIN_LOGIN_PERF_CHILD").is_none() {
+        let root = std::env::temp_dir().join(format!("plenka-login-perf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "ui::app::connection_contract_tests::login_perf_zero_rtt_startup_and_series_to_detail_handoff", "--ignored", "--nocapture"])
+            .env("JELLYFIN_LOGIN_PERF_CHILD", "1")
+            .env("XDG_CONFIG_HOME", &root)
+            .env("XDG_CACHE_HOME", &root)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(root);
+        assert!(
+            out.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+
+    adw::init().unwrap();
+    keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+    let listener = runtime()
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let hold = Arc::new(AtomicBool::new(false));
+    let reject = Arc::new(AtomicBool::new(false));
+    let (t_s, g_s, h_s, r_s) = (seen.clone(), gate.clone(), hold.clone(), reject.clone());
+    let fixture = runtime().spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (t, g, h, r) = (t_s.clone(), g_s.clone(), h_s.clone(), r_s.clone());
+            runtime().spawn(async move {
+                let req = read_request(&mut sock).await;
+                t.lock().unwrap().push(req.target.clone());
+                let body = match req.target.as_str() {
+                    p if p.ends_with("/Users/alice-a/Views") => {
+                        if h.load(Ordering::Acquire) {
+                            g.notified().await;
+                        }
+                        if r.load(Ordering::Acquire) {
+                            let _ = sock.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                            return;
+                        }
+                        r#"{"Items":[{"Id":"lib-movies","Name":"Movies","Type":"CollectionFolder","CollectionType":"movies"},{"Id":"lib-shows","Name":"Shows","Type":"CollectionFolder","CollectionType":"tvshows"}]}"#
+                    }
+                    p if p.starts_with("/Users/alice-a/Items/show-1") => r#"{"Id":"show-1","Name":"Severance","Type":"Series"}"#,
+                    p if p.starts_with("/Shows/show-1/Seasons") => r#"{"Items":[{"Id":"season-1","Name":"Season 1","IndexNumber":1,"SeriesId":"show-1"}]}"#,
+                    p if p.starts_with("/Shows/show-1/Episodes") => r#"{"Items":[{"Id":"ep-1","Name":"Pilot","Type":"Episode","SeriesId":"show-1","SeriesName":"Severance","SeasonId":"season-1","SeasonName":"Season 1","ParentId":"season-1","ParentIndexNumber":1,"IndexNumber":1}]}"#,
+                    p if p.starts_with("/Users/alice-a/Items/ep-1") => r#"{"Id":"ep-1","Name":"Pilot","Type":"Episode","SeriesId":"show-1","SeriesName":"Severance","SeasonId":"season-1","SeasonName":"Season 1","ParentId":"season-1","ParentIndexNumber":1,"IndexNumber":1}"#,
+                    p if p.starts_with("/Users/alice-a/Items?") => r#"{"Items":[{"Id":"movie-1","Name":"Arrival","Type":"Movie","ProductionYear":2016}],"TotalRecordCount":1}"#,
+                    _ => r#"{"Items":[]}"#,
+                };
+                respond(&mut sock, body).await;
+            });
+        }
+    });
+
+    let alice = SavedAccount {
+        username: "Alice".into(),
+        user_id: "alice-a".into(),
+    };
+    let server = SavedServer {
+        name: "Server A".into(),
+        url: base.clone(),
+        id: Some("server-a".into()),
+        accounts: vec![alice.clone()],
+    };
+    let config = StoredConfig {
+        server_url: Some(base.clone()),
+        server_name: Some("Server A".into()),
+        server_id: Some("server-a".into()),
+        username: Some("Alice".into()),
+        user_id: Some("alice-a".into()),
+        servers: vec![server.clone()],
+        ..Default::default()
+    };
+    config
+        .account_config(&server, &alice)
+        .store_token("alice-token", true)
+        .unwrap();
+    config.save().unwrap();
+
+    // Seed cached series & detail to prove login makes 0 refresh_cached_* storm calls.
+    let scope = CacheScope::new(&base, "alice-a").unwrap();
+    runtime().block_on(async {
+        let sc = crate::ui::series::SeriesCache {
+            series: BaseItemDto {
+                id: Some("cached-series-0".into()),
+                type_field: Some("Series".into()),
+                ..Default::default()
+            },
+            episodes_fetched: true,
+            ..Default::default()
+        };
+        cache::write_json(&scope, "series", &["cached-series-0"], sc).await;
+        let mv = BaseItemDto {
+            id: Some("cached-detail-0".into()),
+            type_field: Some("Movie".into()),
+            ..Default::default()
+        };
+        cache::write_json(&scope, "details", &["cached-detail-0"], mv).await;
+    });
+    let launch = |id: &str| {
+        let app = adw::Application::builder()
+            .application_id(id)
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ctrl = build_views(&app);
+        (app, ctrl)
+    };
+    let count = |needle: &str| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|t| t.contains(needle))
+            .count()
+    };
+    let pause = |ms| {
+        let t = Instant::now() + Duration::from_millis(ms);
+        wait_until(|| Instant::now() >= t);
+    };
+
+    // 1. Cold login: 1 /Views, 0 refresh_cached_* storm calls; Series -> Detail makes 0 /Episodes calls.
+    let (app1, ctrl1) = launch("com.nskier.plenka.login-perf-1");
+    wait_until(|| ctrl1.borrow().stack.visible_child_name().as_deref() == Some("main"));
+    wait_until(|| {
+        runtime()
+            .block_on(cache::read_json::<HomeCache>(
+                &scope,
+                HOME_CACHE_NAMESPACE,
+                HOME_SHELVES_KEY,
+            ))
+            .is_some()
+    });
+    pause(200);
+    assert_eq!(count("/Users/alice-a/Views"), 1);
+    assert_eq!(count("cached-series-") + count("cached-detail-"), 0);
+
+    ctrl1
+        .borrow_mut()
+        .open_item("show-1", "Severance", "Series");
+    wait_until(|| {
+        ctrl1.borrow().nav_entries.iter().any(
+            |e| matches!(e, NavEntry::Series { view, .. } if view.episode_seed("ep-1").is_some()),
+        )
+    });
+    seen.lock().unwrap().clear();
+    ctrl1.borrow_mut().open_item("ep-1", "Pilot", "Episode");
+    wait_until(|| count("/Users/alice-a/Items/ep-1") > 0);
+    pause(150);
+    assert_eq!(count("/Episodes"), 0);
+    if let Some(w) = app1.active_window() {
+        w.close();
+    }
+
+    // 2. Warm 0-RTT startup enters "main" with cached libraries BEFORE /Views returns, then makes 1 /Views.
+    seen.lock().unwrap().clear();
+    hold.store(true, Ordering::Release);
+    let (app2, ctrl2) = launch("com.nskier.plenka.login-perf-2");
+    wait_until(|| ctrl2.borrow().stack.visible_child_name().as_deref() == Some("main"));
+    assert_eq!(ctrl2.borrow().libraries.len(), 2);
+    hold.store(false, Ordering::Release);
+    gate.notify_waiters();
+    pause(200);
+    assert_eq!(count("/Users/alice-a/Views"), 1);
+    if let Some(w) = app2.active_window() {
+        w.close();
+    }
+
+    // 3. 401 on optimistic /Views validation falls back to login cleanly.
+    reject.store(true, Ordering::Release);
+    let (app3, ctrl3) = launch("com.nskier.plenka.login-perf-3");
+    wait_until(|| {
+        ctrl3.borrow().stack.visible_child_name().as_deref() == Some("login")
+            && !ctrl3.borrow().api.is_authenticated()
+    });
+    if let Some(w) = app3.active_window() {
+        w.close();
+    }
+    fixture.abort();
+}
