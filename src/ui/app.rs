@@ -648,8 +648,12 @@ impl App {
     }
 
     fn remove_nav_entry(&mut self, page: &adw::NavigationPage) {
+        let before = self.nav_entries.len();
         self.nav_entries.retain(|entry| entry.page() != page);
         self.sync_chrome_palette();
+        if self.nav_entries.len() < before {
+            crate::ui::schedule_heap_trim();
+        }
     }
 
     fn sync_chrome_palette(&self) {
@@ -817,6 +821,7 @@ impl App {
         self.nav_to_root();
         self.reset_topbar_libraries();
         self.root_page.set_title("Home");
+        crate::ui::schedule_heap_trim();
     }
 
     fn install_authenticated_session(&mut self, session: Session, username: String) {
@@ -867,8 +872,15 @@ impl App {
     }
 
     fn nav_to_root(&mut self) {
+        let had_entries = !self.nav_entries.is_empty();
         self.nav_entries.clear();
-        while self.nav.pop() {}
+        let mut popped = false;
+        while self.nav.pop() {
+            popped = true;
+        }
+        if had_entries || popped {
+            crate::ui::schedule_heap_trim();
+        }
     }
 
     fn select_home(&mut self) {
@@ -1108,6 +1120,7 @@ impl App {
             }
         }
         schedule_chrome_palette_sync(self_weak);
+        crate::ui::schedule_heap_trim();
     }
 
     fn select_library(&mut self, id: &str, name: &str) {

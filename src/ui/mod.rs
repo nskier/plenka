@@ -104,6 +104,55 @@ pub fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
+/// Ask glibc to return freed C-side arena pages (GTK4/Cairo/GLib) to the OS.
+/// Rate-limited and non-overlapping so bursty drops collapse into one trim.
+pub fn trim_c_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        const MIN_TRIM_INTERVAL: Duration = Duration::from_secs(2);
+        static LAST_TRIM: Mutex<Option<Instant>> = Mutex::new(None);
+
+        let Ok(mut last) = LAST_TRIM.try_lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if last.is_some_and(|prev| now.saturating_duration_since(prev) < MIN_TRIM_INTERVAL) {
+            return;
+        }
+        // SAFETY: `malloc_trim(0)` is a thread-safe glibc call that takes no
+        // pointers and returns unused heap pages to the OS.
+        unsafe {
+            libc::malloc_trim(0);
+        }
+        *last = Some(Instant::now());
+    }
+}
+
+/// Defer a coalesced, off-main-thread C-heap trim to a low-priority idle turn
+/// so dropped GTK widgets and textures finish releasing first.
+pub fn schedule_heap_trim() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static TRIM_QUEUED: AtomicBool = AtomicBool::new(false);
+        if TRIM_QUEUED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        adw::glib::idle_add_local_full(adw::glib::Priority::LOW, || {
+            TRIM_QUEUED.store(false, Ordering::Release);
+            runtime().spawn_blocking(trim_c_heap);
+            adw::glib::ControlFlow::Break
+        });
+    }
+}
+
 pub fn format_duration(ticks: Option<i64>) -> String {
     let Some(ticks) = ticks else {
         return String::new();
