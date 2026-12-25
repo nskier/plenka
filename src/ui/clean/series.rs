@@ -478,9 +478,14 @@ impl SeriesInner {
         } = cache;
 
         self.page.set_item(&self.api, &series);
-        if let Some(id) = series.id.as_deref().filter(|id| !id.is_empty()) {
+        if let (Some(id), Some(tag)) = (
+            series.id.as_deref().filter(|id| !id.is_empty()),
+            series.image_tag("Primary"),
+        ) {
             self.poster
-                .load_item_image(&self.api, id, "Primary", series.image_tag("Primary"), 480);
+                .load_item_image(&self.api, id, "Primary", Some(tag), 480);
+        } else {
+            self.poster.clear();
         }
         self.title
             .set_text(series.name.as_deref().unwrap_or_default());

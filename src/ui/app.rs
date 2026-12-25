@@ -9,6 +9,7 @@ use adw::gtk;
 use adw::gtk::prelude::*;
 use adw::prelude::*;
 use async_channel::bounded;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::api::{Api, ApiEvent, Client, Session};
 use crate::config::{SavedAccount, SavedServer, StoredConfig};
@@ -98,10 +99,91 @@ struct NavigationShell {
     main_widget: gtk::Widget,
 }
 
+enum ConfigSaveMsg {
+    Save(
+        Box<StoredConfig>,
+        Option<async_channel::Sender<anyhow::Error>>,
+    ),
+    Flush(oneshot::Sender<()>),
+}
+
+/// Serialized off-main-thread `StoredConfig::save()` worker that coalesces
+/// bursts to the latest snapshot so `fsync` never stalls the GLib main thread.
+#[derive(Clone)]
+struct ConfigSaver(mpsc::UnboundedSender<ConfigSaveMsg>);
+
+impl ConfigSaver {
+    fn new() -> Self {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        runtime().spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                match msg {
+                    ConfigSaveMsg::Save(mut config, mut on_error) => {
+                        let mut flushers = Vec::new();
+                        while let Ok(next) = rx.try_recv() {
+                            match next {
+                                ConfigSaveMsg::Save(newer, err_tx) => {
+                                    config = newer;
+                                    on_error = err_tx.or(on_error);
+                                }
+                                ConfigSaveMsg::Flush(done) => flushers.push(done),
+                            }
+                        }
+                        let res = tokio::task::spawn_blocking(move || config.save()).await;
+                        if let Some(tx) = on_error {
+                            match res {
+                                Ok(Ok(())) => {}
+                                Ok(Err(err)) => {
+                                    let _ = tx.send(err).await;
+                                }
+                                Err(err) => {
+                                    let _ =
+                                        tx.send(anyhow::anyhow!("config save failed: {err}")).await;
+                                }
+                            }
+                        }
+                        for done in flushers {
+                            let _ = done.send(());
+                        }
+                    }
+                    ConfigSaveMsg::Flush(done) => {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        });
+        Self(tx)
+    }
+
+    fn save(&self, config: StoredConfig, toast: Option<(&adw::ToastOverlay, &'static str)>) {
+        let on_error = toast.map(|(toast, prefix)| {
+            let (tx, rx) = bounded::<anyhow::Error>(1);
+            let toast_weak = toast.downgrade();
+            glib::spawn_future_local(async move {
+                if let Ok(err) = rx.recv().await {
+                    if let Some(toast) = toast_weak.upgrade() {
+                        toast.add_toast(adw::Toast::new(&format!("{prefix}: {err}")));
+                    }
+                }
+            });
+            tx
+        });
+        let _ = self.0.send(ConfigSaveMsg::Save(Box::new(config), on_error));
+    }
+
+    async fn flush(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.0.send(ConfigSaveMsg::Flush(tx)).is_ok() {
+            let _ = rx.await;
+        }
+    }
+}
+
 struct App {
     api: Api,
     playback: PlaybackManager,
     config: StoredConfig,
+    config_saver: ConfigSaver,
     toast: adw::ToastOverlay,
     stack: gtk::Stack,
     toolbar: adw::ToolbarView,
@@ -151,7 +233,7 @@ fn build_views(app: &adw::Application) -> AppRef {
     crate::ui::style::ensure_registered();
     gtk::Window::set_default_icon_name("com.nskier.plenka");
     crate::ui::card::set_editorial_mode(config.immersive_ui);
-    crate::ui::cache::schedule_cache_eviction(config.cache_size_mb);
+    crate::ui::cache::set_cache_size_mb(config.cache_size_mb);
     apply_theme(&config.theme);
 
     let window = adw::ApplicationWindow::builder()
@@ -192,12 +274,25 @@ fn build_views(app: &adw::Application) -> AppRef {
         search_page,
     );
 
-    let playback = app_ref.borrow().playback.clone();
+    let (playback, config_saver) = {
+        let app = app_ref.borrow();
+        (app.playback.clone(), app.config_saver.clone())
+    };
     // Keep the controller alive with the window without creating an Rc cycle.
     let window_keep = Rc::new(RefCell::new(Some(app_ref.clone())));
     window.connect_destroy(move |_| {
+        if let Some(rc) = window_keep.borrow().as_ref() {
+            let mut app = rc.borrow_mut();
+            if let Some(source) = app.cache_debounce.take() {
+                source.remove();
+                app.save_config_async(None);
+            }
+        }
         runtime().block_on(async {
-            let _ = tokio::time::timeout(Duration::from_secs(5), playback.stop()).await;
+            let _ = tokio::join!(
+                tokio::time::timeout(Duration::from_secs(5), playback.stop()),
+                tokio::time::timeout(Duration::from_secs(5), config_saver.flush()),
+            );
         });
         window_keep.borrow_mut().take();
     });
@@ -467,6 +562,7 @@ fn create_app(
         api,
         playback: PlaybackManager::new(),
         config,
+        config_saver: ConfigSaver::new(),
         toast,
         stack,
         toolbar: shell.toolbar.clone(),
@@ -670,6 +766,11 @@ fn update_back_tooltip(navigation: &adw::NavigationView, back_button: &gtk::Butt
 }
 
 impl App {
+    fn save_config_async(&self, error_prefix: Option<&'static str>) {
+        let toast = error_prefix.map(|prefix| (&self.toast, prefix));
+        self.config_saver.save(self.config.clone(), toast);
+    }
+
     fn navigate(&self) -> Navigate {
         self.navigate.clone()
     }
@@ -916,10 +1017,7 @@ impl App {
             }
         }
         if self.config != previous_config {
-            if let Err(e) = self.config.save() {
-                self.toast
-                    .add_toast(adw::Toast::new(&format!("Config save failed: {e}")));
-            }
+            self.save_config_async(Some("Config save failed"));
         }
         self.api.set_session(session);
     }
@@ -1004,27 +1102,20 @@ impl App {
     fn set_library_preferences(&mut self, order: Vec<String>, hidden: Vec<String>) {
         self.config.library_order = order;
         self.config.hidden_libraries = hidden;
-        if let Err(error) = self.config.save() {
-            self.toast.add_toast(adw::Toast::new(&format!(
-                "Preferences save failed: {error}"
-            )));
-        }
+        self.save_config_async(Some("Preferences save failed"));
         self.apply_library_preferences();
     }
 
     fn set_home_preferences(&mut self, order: Vec<String>, hidden: Vec<String>) {
         self.config.home_section_order = order.clone();
         self.config.hidden_home_sections = hidden.clone();
-        if let Err(error) = self.config.save() {
-            self.toast.add_toast(adw::Toast::new(&format!(
-                "Preferences save failed: {error}"
-            )));
-        }
+        self.save_config_async(Some("Preferences save failed"));
         self.home_view.set_section_preferences(order, hidden);
     }
 
     fn set_cache_size(&mut self, size_mb: u32, self_weak: &AppWeak) {
         self.config.cache_size_mb = size_mb;
+        crate::ui::cache::set_cache_size_mb(size_mb);
         crate::ui::cache::schedule_cache_eviction(size_mb);
         if let Some(source) = self.cache_debounce.take() {
             source.remove();
@@ -1034,34 +1125,32 @@ impl App {
             let Some(rc) = weak.upgrade() else {
                 return;
             };
-            let config = {
+            let (config, saver) = {
                 let mut app = rc.borrow_mut();
                 app.cache_debounce = None;
-                app.config.clone()
+                (app.config.clone(), app.config_saver.clone())
             };
-            runtime().spawn_blocking(move || {
-                let _ = config.save();
-            });
+            saver.save(config, None);
         });
         self.cache_debounce = Some(source);
     }
 
     fn set_theme(&mut self, theme: String) {
         self.config.theme = theme.clone();
-        let _ = self.config.save();
+        self.save_config_async(None);
         apply_theme(&theme);
     }
 
     fn set_use_episode_images(&mut self, enabled: bool) {
         self.config.use_episode_images = enabled;
-        let _ = self.config.save();
+        self.save_config_async(None);
         self.home_view.set_use_episode_images(enabled);
         self.home_view.refresh();
     }
 
     fn set_play_whole_series(&mut self, enabled: bool) {
         self.config.play_whole_series = enabled;
-        let _ = self.config.save();
+        self.save_config_async(None);
         for entry in &self.nav_entries {
             if let NavEntry::Detail { view, .. } = entry {
                 view.set_play_whole_series(enabled);
@@ -1074,11 +1163,7 @@ impl App {
             return;
         }
         self.config.immersive_ui = enabled;
-        if let Err(error) = self.config.save() {
-            self.toast.add_toast(adw::Toast::new(&format!(
-                "Preferences save failed: {error}"
-            )));
-        }
+        self.save_config_async(Some("Preferences save failed"));
         crate::ui::card::set_editorial_mode(enabled);
         apply_shell_chrome(&self.toolbar, &self.header, &self.switcher_bar, enabled);
 
@@ -1329,7 +1414,7 @@ impl App {
         });
         self.config.username = None;
         self.config.user_id = None;
-        let _ = self.config.save();
+        self.save_config_async(None);
         self.open_accounts();
     }
 
@@ -1795,10 +1880,7 @@ fn wire_app(app: &AppRef) {
                 LoginAction::ServerAdded(server) => {
                     let url = server.url.clone();
                     a.config.remember_server(server);
-                    if let Err(error) = a.config.save() {
-                        a.toast
-                            .add_toast(adw::Toast::new(&format!("Server save failed: {error}")));
-                    }
+                    a.save_config_async(Some("Server save failed"));
                     a.selected_server = Some(url);
                     a.open_accounts();
                 }
@@ -1810,6 +1892,33 @@ fn wire_app(app: &AppRef) {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod config_saver_tests {
+    use super::*;
+
+    #[test]
+    fn config_saver_persists_latest_snapshot_off_calling_thread_in_order() {
+        let _env = crate::ui::cache::test_support::TestCacheEnv::new("config-saver");
+        let saver = ConfigSaver::new();
+        for i in 1..=20u32 {
+            let cfg = StoredConfig {
+                cache_size_mb: i * 16,
+                theme: if i == 20 { "dark" } else { "light" }.into(),
+                ..StoredConfig::default()
+            };
+            saver.save(cfg, None);
+        }
+        runtime().block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), saver.flush())
+                .await
+                .expect("config saver flush timed out");
+        });
+        let loaded = StoredConfig::load();
+        assert_eq!(loaded.cache_size_mb, 320);
+        assert_eq!(loaded.theme, "dark");
     }
 }
 

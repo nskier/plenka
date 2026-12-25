@@ -150,6 +150,12 @@ pub struct BaseItemDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_logo_image_tag: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_thumb_item_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_thumb_image_tag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub series_primary_image_tag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub local_trailer_count: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub series_count: Option<i64>,
@@ -176,13 +182,56 @@ impl BaseItemDto {
     pub fn image_tag(&self, kind: &str) -> Option<String> {
         self.image_tags
             .as_ref()
-            .and_then(|tags| tags.get(kind).cloned())
+            .and_then(|tags| tags.get(kind))
+            .filter(|tag| !tag.is_empty())
+            .cloned()
     }
 
-    pub fn display_image_tag(&self) -> Option<String> {
-        self.image_tag("Primary")
-            .or_else(|| self.image_tag("Thumb"))
+    pub fn backdrop_tag(&self) -> Option<String> {
+        self.backdrop_image_tags
+            .as_ref()
+            .and_then(|tags| tags.iter().find(|tag| !tag.is_empty()).cloned())
             .or_else(|| self.image_tag("Backdrop"))
+    }
+
+    /// Resolve a verified backdrop `(item_id, tag)` without tagless `/Backdrop` requests.
+    pub fn backdrop_source(&self) -> Option<(String, String)> {
+        if let Some(tag) = self.backdrop_tag() {
+            return self
+                .id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .map(|id| (id.to_string(), tag));
+        }
+        let parent_id = self
+            .parent_backdrop_item_id
+            .as_deref()
+            .filter(|id| !id.is_empty())?;
+        let tag = self
+            .parent_backdrop_image_tags
+            .as_ref()?
+            .iter()
+            .find(|tag| !tag.is_empty())?;
+        Some((parent_id.to_string(), tag.clone()))
+    }
+
+    /// Resolve a verified Clear Logo `(item_id, tag)` without tagless `/Logo` requests.
+    pub fn logo_source(&self) -> Option<(String, String)> {
+        if let (Some(id), Some(tag)) = (
+            self.id.as_deref().filter(|id| !id.is_empty()),
+            self.image_tag("Logo"),
+        ) {
+            return Some((id.to_string(), tag));
+        }
+        let parent_id = self
+            .parent_logo_item_id
+            .as_deref()
+            .filter(|id| !id.is_empty())?;
+        let tag = self
+            .parent_logo_image_tag
+            .as_deref()
+            .filter(|tag| !tag.is_empty())?;
+        Some((parent_id.to_string(), tag.to_string()))
     }
 
     /// Only video libraries and collections belong in this video player.
@@ -419,6 +468,45 @@ mod tests {
         assert_eq!(
             item.media_sources.unwrap()[0].id.as_deref(),
             Some("source-1")
+        );
+    }
+
+    #[test]
+    fn parses_artwork_tags_and_requires_verified_backdrop_and_logo_tags() {
+        let ep: BaseItemDto = serde_json::from_value(serde_json::json!({
+            "Id": "ep-1",
+            "Type": "Episode",
+            "SeriesId": "series-1",
+            "ParentThumbItemId": "series-1",
+            "ParentThumbImageTag": "thumb-tag-1",
+            "SeriesPrimaryImageTag": "series-primary-1",
+            "ParentBackdropItemId": "series-1",
+            "ParentLogoItemId": "series-1",
+            "ImageTags": { "Primary": "ep-primary-1", "Thumb": "" }
+        }))
+        .unwrap();
+
+        assert_eq!(ep.parent_thumb_item_id.as_deref(), Some("series-1"));
+        assert_eq!(ep.parent_thumb_image_tag.as_deref(), Some("thumb-tag-1"));
+        assert_eq!(
+            ep.series_primary_image_tag.as_deref(),
+            Some("series-primary-1")
+        );
+        assert_eq!(ep.image_tag("Primary").as_deref(), Some("ep-primary-1"));
+        assert_eq!(ep.image_tag("Thumb"), None);
+        assert_eq!(ep.backdrop_source(), None);
+        assert_eq!(ep.logo_source(), None);
+
+        let mut tagged = ep;
+        tagged.parent_backdrop_image_tags = Some(vec!["bd-1".into()]);
+        tagged.parent_logo_image_tag = Some("logo-1".into());
+        assert_eq!(
+            tagged.backdrop_source(),
+            Some(("series-1".into(), "bd-1".into()))
+        );
+        assert_eq!(
+            tagged.logo_source(),
+            Some(("series-1".into(), "logo-1".into()))
         );
     }
 

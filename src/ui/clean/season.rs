@@ -313,14 +313,18 @@ impl SeasonView {
                 .unwrap_or(series_name);
             title.set_text(season_name);
 
-            if let Some(id) = season
-                .id
-                .as_deref()
-                .filter(|_| season.image_tag("Primary").is_some())
-            {
-                poster.load_item_image(&api, id, "Primary", season.image_tag("Primary"), 420);
-            } else if let Some(id) = series.id.as_deref() {
-                poster.load_item_image(&api, id, "Primary", series.image_tag("Primary"), 420);
+            if let (Some(id), Some(tag)) = (
+                season.id.as_deref().filter(|id| !id.is_empty()),
+                season.image_tag("Primary"),
+            ) {
+                poster.load_item_image(&api, id, "Primary", Some(tag), 420);
+            } else if let (Some(id), Some(tag)) = (
+                series.id.as_deref().filter(|id| !id.is_empty()),
+                series.image_tag("Primary"),
+            ) {
+                poster.load_item_image(&api, id, "Primary", Some(tag), 420);
+            } else {
+                poster.clear();
             }
 
             episodes.sort_by_key(|episode| episode.index_number.unwrap_or(0));
@@ -544,8 +548,12 @@ pub(super) fn episode_row(
     row.set_activatable(false);
     row.set_selectable(false);
     row.set_child(Some(&row_content));
-    let id = episode.id.clone().unwrap_or_default();
-    image.load_item_image(api, &id, "Primary", episode.image_tag("Primary"), 360);
+    if let (Some(id), Some(tag)) = (
+        episode.id.as_deref().filter(|id| !id.is_empty()),
+        episode.image_tag("Primary"),
+    ) {
+        image.load_item_image(api, id, "Primary", Some(tag), 360);
+    }
     row
 }
 
