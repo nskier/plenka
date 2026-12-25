@@ -58,21 +58,21 @@ pub struct BaseItemDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub original_title: Option<String>,
+    pub original_title: Option<Box<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub server_id: Option<String>,
+    pub server_id: Option<Box<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub etag: Option<String>,
+    pub etag: Option<Box<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub overview: Option<String>,
+    pub overview: Option<Box<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub genres: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tags: Option<Vec<String>>,
+    pub tags: Option<Box<[String]>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub studios: Option<Vec<NameIdDto>>,
+    pub studios: Option<Box<[NameIdDto]>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
     #[serde(rename = "Type", skip_serializing_if = "Option::is_none")]
@@ -84,15 +84,15 @@ pub struct BaseItemDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub community_rating: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub official_rating: Option<String>,
+    pub official_rating: Option<Box<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub premiere_date: Option<String>,
+    pub premiere_date: Option<Box<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub date_last_saved: Option<String>,
+    pub date_last_saved: Option<Box<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_time_ticks: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub play_access: Option<String>,
+    pub play_access: Option<Box<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub series_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -106,7 +106,7 @@ pub struct BaseItemDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_index_number_end: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub container: Option<String>,
+    pub container: Option<Box<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -114,7 +114,7 @@ pub struct BaseItemDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub primary_image_aspect_ratio: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
+    pub path: Option<Box<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_tags: Option<HashMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -126,11 +126,13 @@ pub struct BaseItemDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media_sources: Option<Vec<MediaSourceInfo>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub media_streams: Option<Vec<MediaStream>>,
+    pub media_streams: Option<Box<[MediaStream]>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub chapters: Option<Vec<ChapterInfo>>,
+    pub chapters: Option<Box<[ChapterInfo]>>,
+    // Keeps the common None case on list items at 8 bytes instead of 48 bytes.
+    #[allow(clippy::box_collection)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub trickplay: Option<HashMap<String, HashMap<String, TrickplayInfo>>>,
+    pub trickplay: Option<Box<HashMap<String, HashMap<String, TrickplayInfo>>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub child_count: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -140,7 +142,7 @@ pub struct BaseItemDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_folder: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub remote_trailers: Option<Vec<MediaUrl>>,
+    pub remote_trailers: Option<Box<[MediaUrl]>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_backdrop_item_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

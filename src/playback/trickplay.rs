@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
-use futures::{stream, StreamExt};
+use futures_util::{stream, StreamExt};
 use gdk_pixbuf::prelude::*;
 use tokio::sync::mpsc;
 
