@@ -18,8 +18,12 @@ mod websocket;
 use self::models::*;
 use crate::config::{CLIENT_NAME, CLIENT_VERSION, DEVICE_NAME};
 
-pub const FIELD_INFO: &str = "Path,Genres,SortName,Studios,Writer,Taglines,LocalTrailerCount,OfficialRating,CumulativeRunTimeTicks,ItemCounts,Metascore,AirTime,DateCreated,People,Overview,CriticRating,CriticRatingSummary,Etag,ShortOverview,ProductionLocations,Tags,ProviderIds,ParentId,RemoteTrailers,SpecialEpisodeNumbers,MediaSources,VoteCount,RecursiveItemCount,PrimaryImageAspectRatio";
-pub const FIELD_DETAIL: &str = "Path,MediaSources,MediaStreams,Overview,Chapters,Trickplay,People,Studios,Genres,Taglines,ProviderIds,CriticRating,CommunityRating,OfficialRating,ProductionLocations,RunTimeTicks,DateCreated,PremiereDate,ParentId,ParentBackdropItemId,SeriesId,SeasonId,SeriesName,SeasonName,IndexNumber,ParentIndexNumber,Container,ImageTags,RecursiveItemCount";
+pub const FIELD_INFO: &str = "Overview,ParentId,PrimaryImageAspectRatio";
+pub const FIELD_DETAIL: &str =
+    "MediaSources,MediaStreams,Overview,Trickplay,Studios,Genres,ParentId,PrimaryImageAspectRatio";
+
+const IMAGE_TYPES_LIST: &str = "Primary,Thumb";
+const IMAGE_TYPES_HOME: &str = "Primary,Thumb,Backdrop,Logo";
 
 /// Query options for listing items under the active user's library.
 #[derive(Clone, Debug, Default)]
@@ -263,6 +267,14 @@ impl reqwest::dns::Resolve for CachedDnsResolver {
 fn build_http_client(timeout: Duration) -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(timeout)
+        .connect_timeout(Duration::from_secs(10))
+        // Explicit 2 MiB stream / 8 MiB connection H2 windows; omit
+        // `http2_adaptive_window(true)`, which hyper overrides back to 64 KiB.
+        .http2_initial_stream_window_size(Some(2 * 1024 * 1024))
+        .http2_initial_connection_window_size(Some(8 * 1024 * 1024))
+        .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
         .dns_resolver(Arc::new(CachedDnsResolver::default()))
         .tls_backend_preconfigured(http_tls_config())
         .build()
@@ -624,7 +636,7 @@ impl Api {
                 generation,
                 Method::GET,
                 &format!("/Users/{user_id}/Views"),
-                |req| req,
+                |req| req.query(&[("ImageTypeLimit", "1"), ("EnableImageTypes", "Primary")]),
                 "fetching views",
             )
             .await?
@@ -639,7 +651,7 @@ impl Api {
     }
 
     pub async fn query_items(&self, query: &ItemsQuery<'_>) -> Result<Vec<BaseItemDto>> {
-        self.query_items_with_total(query)
+        self.query_items_inner(query, false)
             .await
             .map(|(items, _)| items)
     }
@@ -647,6 +659,14 @@ impl Api {
     pub async fn query_items_with_total(
         &self,
         params: &ItemsQuery<'_>,
+    ) -> Result<(Vec<BaseItemDto>, usize)> {
+        self.query_items_inner(params, true).await
+    }
+
+    async fn query_items_inner(
+        &self,
+        params: &ItemsQuery<'_>,
+        include_total_record_count: bool,
     ) -> Result<(Vec<BaseItemDto>, usize)> {
         let (session, generation) = self.snapshot_with_generation();
         let user_id = encode_path_segment(require_user_id(&session)?);
@@ -673,6 +693,12 @@ impl Api {
         if let Some(l) = params.limit {
             query.push(("Limit", l.to_string()));
         }
+        query.push((
+            "EnableTotalRecordCount",
+            include_total_record_count.to_string(),
+        ));
+        query.push(("ImageTypeLimit", "1".to_string()));
+        query.push(("EnableImageTypes", IMAGE_TYPES_LIST.to_string()));
         let r = self
             .send_authed(
                 &session,
@@ -764,6 +790,8 @@ impl Api {
                         ("SearchTerm", query.to_string()),
                         ("Limit", limit.to_string()),
                         ("EnableTotalRecordCount", "true".to_string()),
+                        ("ImageTypeLimit", "1".to_string()),
+                        ("EnableImageTypes", IMAGE_TYPES_LIST.to_string()),
                     ])
                 },
                 "searching items",
@@ -806,7 +834,11 @@ impl Api {
     ) -> Result<Vec<BaseItemDto>> {
         let (session, generation) = self.snapshot_with_generation();
         let user_id = encode_path_segment(require_user_id(&session)?);
-        let mut query: Vec<(&str, String)> = vec![("Limit", limit.to_string())];
+        let mut query: Vec<(&str, String)> = vec![
+            ("Limit", limit.to_string()),
+            ("ImageTypeLimit", "1".to_string()),
+            ("EnableImageTypes", IMAGE_TYPES_HOME.to_string()),
+        ];
         if !item_types.is_empty() {
             query.push(("IncludeItemTypes", item_types.join(",")));
         }
@@ -828,27 +860,65 @@ impl Api {
     }
 
     pub async fn continue_watching(&self, limit: u32) -> Result<Vec<BaseItemDto>> {
-        self.query_items(&ItemsQuery {
-            item_types: &["Episode", "Movie"],
-            recursive: true,
-            sort_by: Some("DatePlayed"),
-            sort_order: Some("Descending"),
-            filters: Some("IsResumable"),
-            limit: Some(limit),
-            ..Default::default()
-        })
-        .await
+        let (session, generation) = self.snapshot_with_generation();
+        let user_id = encode_path_segment(require_user_id(&session)?);
+        let query = [
+            ("Limit", limit.to_string()),
+            ("MediaTypes", "Video".to_string()),
+            ("EnableTotalRecordCount", "false".to_string()),
+            ("ImageTypeLimit", "1".to_string()),
+            ("EnableImageTypes", IMAGE_TYPES_HOME.to_string()),
+        ];
+        let result = self
+            .send_authed(
+                &session,
+                Some(generation),
+                Method::GET,
+                &format!("/Users/{user_id}/Items/Resume"),
+                |req| req.query(&query),
+                "fetching continue watching",
+            )
+            .await?
+            .json::<QueryResult<BaseItemDto>>()
+            .await
+            .context("parsing continue watching")?;
+        Ok(result.items.unwrap_or_default())
     }
 
     pub async fn next_up(&self, limit: u32) -> Result<Vec<BaseItemDto>> {
+        self.next_up_inner(None, limit).await
+    }
+
+    pub async fn next_up_for_series(
+        &self,
+        series_id: &str,
+        limit: u32,
+    ) -> Result<Vec<BaseItemDto>> {
+        self.next_up_inner(Some(series_id), limit).await
+    }
+
+    async fn next_up_inner(&self, series_id: Option<&str>, limit: u32) -> Result<Vec<BaseItemDto>> {
         let (session, generation) = self.snapshot_with_generation();
         let user_id = require_user_id(&session)?;
-        let query = [
+        let mut query = vec![
             ("UserId", user_id.to_string()),
             ("Limit", limit.to_string()),
             ("Fields", FIELD_INFO.to_string()),
+            ("EnableTotalRecordCount", "false".to_string()),
             ("ImageTypeLimit", "1".to_string()),
+            (
+                "EnableImageTypes",
+                if series_id.is_some() {
+                    "Primary"
+                } else {
+                    IMAGE_TYPES_HOME
+                }
+                .to_string(),
+            ),
         ];
+        if let Some(series_id) = series_id {
+            query.push(("SeriesId", series_id.to_string()));
+        }
         let result = self
             .send_authed(
                 &session,
@@ -871,6 +941,8 @@ impl Api {
         let mut query = vec![
             ("fields", FIELD_INFO.to_string()),
             ("EnableUserData", "true".to_string()),
+            ("ImageTypeLimit", "1".to_string()),
+            ("EnableImageTypes", "Primary".to_string()),
         ];
         if let Some(id) = session.user_id.as_ref().filter(|id| !id.is_empty()) {
             query.push(("UserId", id.clone()));
@@ -896,7 +968,7 @@ impl Api {
         series_id: &str,
         season_id: Option<&str>,
     ) -> Result<Vec<BaseItemDto>> {
-        self.episodes_with_fields(series_id, season_id, FIELD_INFO)
+        self.episodes_with_fields(series_id, season_id, FIELD_INFO, true)
             .await
     }
 
@@ -922,6 +994,8 @@ impl Api {
                             ("SortBy", "ParentIndexNumber,IndexNumber"),
                             ("SortOrder", "Ascending"),
                             ("Fields", FIELD_DETAIL),
+                            ("EnableTotalRecordCount", "false"),
+                            ("EnableImages", "false"),
                         ])
                     },
                     "fetching series episodes",
@@ -932,7 +1006,7 @@ impl Api {
                 .context("parsing series episodes")?;
             return Ok(result.items.unwrap_or_default());
         }
-        self.episodes_with_fields(series_id, season_id, FIELD_DETAIL)
+        self.episodes_with_fields(series_id, season_id, FIELD_DETAIL, false)
             .await
     }
 
@@ -941,6 +1015,7 @@ impl Api {
         series_id: &str,
         season_id: Option<&str>,
         fields: &str,
+        include_images: bool,
     ) -> Result<Vec<BaseItemDto>> {
         let (session, generation) = self.snapshot_with_generation();
         let series_id = encode_path_segment(series_id);
@@ -948,6 +1023,12 @@ impl Api {
             ("fields", fields.to_string()),
             ("EnableUserData", "true".to_string()),
         ];
+        if include_images {
+            query.push(("ImageTypeLimit", "1".to_string()));
+            query.push(("EnableImageTypes", IMAGE_TYPES_LIST.to_string()));
+        } else {
+            query.push(("EnableImages", "false".to_string()));
+        }
         if let Some(id) = session.user_id.as_ref().filter(|id| !id.is_empty()) {
             query.push(("UserId", id.clone()));
         }
@@ -1403,6 +1484,7 @@ pub async fn check_public_info(base_url: &str) -> Result<PublicInfo> {
     let res = public_info_client()
         .await
         .get(target)
+        .timeout(Duration::from_secs(10))
         .send()
         .await
         .and_then(|r| r.error_for_status())

@@ -233,7 +233,11 @@ fn spawn_eviction_worker(coord: &'static EvictionCoordinator) {
             tokio::time::sleep(Duration::from_millis(400)).await;
             while coord.dirty.swap(false, Ordering::AcqRel) {
                 let limit_mb = coord.pending_limit_mb.load(Ordering::Acquire);
-                let _ = tokio::task::spawn_blocking(move || enforce_cache_limit(limit_mb)).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    enforce_cache_limit(limit_mb);
+                    crate::ui::trim_c_heap();
+                })
+                .await;
             }
             coord.running.store(false, Ordering::Release);
             if coord.dirty.load(Ordering::Acquire)
