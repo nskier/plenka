@@ -12,7 +12,7 @@ Agent reference describing the current codebase structure and invariants.
 ## Ownership
 
 - `ui::app::App` is the main-thread controller (`Rc<RefCell<App>>`), owning `Api`, `StoredConfig`, `PlaybackManager`, selected server, login/main stack, `ToolbarView`/chrome widgets, root library pages, and a tracked `Vec<NavEntry>` of pushed pages (cleaned via `nav.connect_popped`).
-- `Api` is cloneable and thread-safe, wrapping `Arc<Mutex<Client>>`, `mpsc::UnboundedSender<ApiEvent>`, and `watch::Sender<u64>`. `Client` holds the mutable `Session`, shared `reqwest::Client`, and session generation.
+- `Api` is cloneable and thread-safe, wrapping `Arc<Mutex<Client>>`, a shared `reqwest::Client` (outside the mutex, also reused by `check_public_info`), `mpsc::UnboundedSender<ApiEvent>`, and `watch::Sender<u64>`. `Client` holds the mutable `Session` and session generation.
 - `Session` is the credential boundary. Authenticated `Api` calls snapshot `(session, generation)` atomically via `snapshot_with_generation()` (or accept an explicit `&Session` + `generation`) so requests never mix fields across an account switch.
 - `Api::set_session()` increments the generation and wakes the WebSocket loop immediately. HTTP 401 responses and WebSocket events carry/check their originating generation before affecting the active UI.
 - Views own their widgets and local state, using `Weak` / `Rc::downgrade` in signal handlers to avoid reference cycles. Actions flow back to `App` via `Navigate`/`Play` callbacks.
