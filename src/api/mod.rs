@@ -1,5 +1,7 @@
+use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE};
@@ -104,7 +106,7 @@ impl Session {
 #[derive(Clone)]
 pub struct Client {
     pub session: Session,
-    http: reqwest::Client,
+    http: Arc<tokio::sync::OnceCell<reqwest::Client>>,
     generation: u64,
 }
 
@@ -119,19 +121,159 @@ impl Client {
                 server_name: None,
                 device_id,
             },
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(30))
-                .build()
-                .expect("building http client"),
+            http: Arc::new(tokio::sync::OnceCell::new()),
             generation: 0,
         }
     }
+}
+
+static SHARED_TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+
+/// Process-wide TLS configuration backed by `aws-lc-rs` and the OS trust store
+/// (`rustls-platform-verifier`), shared by HTTP (`reqwest`) and WebSocket
+/// (`tokio-tungstenite`) so LAN/self-signed OS-trusted CAs work consistently
+/// and the system certificate bundle is parsed only once.
+pub(crate) fn shared_tls_config() -> &'static Arc<rustls::ClientConfig> {
+    SHARED_TLS_CONFIG.get_or_init(|| {
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+        let verifier = rustls_platform_verifier::Verifier::new(provider.clone())
+            .expect("initializing OS TLS certificate verifier");
+        let mut config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("configuring TLS protocol versions")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth();
+        // WebSocket upgrades require HTTP/1.1; HTTP clients clone this config
+        // (sharing the Arc<Verifier> and session cache) and advertise h2 + http/1.1.
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Arc::new(config)
+    })
+}
+
+pub(crate) async fn shared_tls_config_async() -> Arc<rustls::ClientConfig> {
+    if let Some(config) = SHARED_TLS_CONFIG.get() {
+        return Arc::clone(config);
+    }
+    tokio::task::spawn_blocking(|| Arc::clone(shared_tls_config()))
+        .await
+        .expect("initializing shared TLS config")
+}
+
+fn http_tls_config() -> rustls::ClientConfig {
+    let mut config = (**shared_tls_config()).clone();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    config
+}
+
+const NSS_CACHE_TTL: Duration = Duration::from_secs(60);
+const HICKORY_TIMEOUT: Duration = Duration::from_secs(2);
+
+type NssCache = Mutex<HashMap<String, (Instant, Vec<SocketAddr>)>>;
+
+#[derive(Clone)]
+struct CachedDnsResolver {
+    hickory: Arc<OnceLock<Option<hickory_resolver::TokioResolver>>>,
+    nss_cache: Arc<NssCache>,
+    hickory_timeout: Duration,
+}
+
+impl Default for CachedDnsResolver {
+    fn default() -> Self {
+        Self {
+            hickory: Arc::new(OnceLock::new()),
+            nss_cache: Arc::new(Mutex::new(HashMap::new())),
+            hickory_timeout: HICKORY_TIMEOUT,
+        }
+    }
+}
+
+fn is_local_mdns(host: &str) -> bool {
+    host.trim_end_matches('.')
+        .to_ascii_lowercase()
+        .strip_suffix(".local")
+        .is_some_and(|prefix| !prefix.is_empty())
+}
+
+impl CachedDnsResolver {
+    async fn resolve_with<F, Fut>(
+        &self,
+        host: &str,
+        nss_lookup: F,
+    ) -> Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: std::future::Future<Output = std::io::Result<Vec<SocketAddr>>>,
+    {
+        let key = host.trim_end_matches('.').to_ascii_lowercase();
+        if let Some((expires, addrs)) = self.nss_cache.lock().unwrap().get(&key) {
+            if Instant::now() < *expires {
+                return Ok(Box::new(addrs.clone().into_iter()));
+            }
+        }
+        if !is_local_mdns(&key) {
+            let resolver = self.hickory.get_or_init(|| {
+                let mut builder = hickory_resolver::TokioResolver::builder_tokio().ok()?;
+                builder.options_mut().ip_strategy =
+                    hickory_resolver::config::LookupIpStrategy::Ipv6AndIpv4;
+                builder.build().ok()
+            });
+            if let Some(resolver) = resolver {
+                if let Ok(Ok(lookup)) =
+                    tokio::time::timeout(self.hickory_timeout, resolver.lookup_ip(host)).await
+                {
+                    let addrs: Vec<_> = lookup.iter().map(|ip| SocketAddr::new(ip, 0)).collect();
+                    if !addrs.is_empty() {
+                        return Ok(Box::new(addrs.into_iter()));
+                    }
+                }
+            }
+        }
+        let addrs = nss_lookup(host.to_string()).await?;
+        if !addrs.is_empty() {
+            let mut cache = self.nss_cache.lock().unwrap();
+            if cache.len() >= 64 {
+                let now = Instant::now();
+                cache.retain(|_, (exp, _)| now < *exp);
+                if cache.len() >= 64 {
+                    cache.clear();
+                }
+            }
+            cache.insert(key, (Instant::now() + NSS_CACHE_TTL, addrs.clone()));
+        }
+        Ok(Box::new(addrs.into_iter()))
+    }
+}
+
+impl reqwest::dns::Resolve for CachedDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let resolver = self.clone();
+        Box::pin(async move {
+            resolver
+                .resolve_with(name.as_str(), |host| async move {
+                    Ok(tokio::net::lookup_host((host.as_str(), 0)).await?.collect())
+                })
+                .await
+        })
+    }
+}
+
+fn build_http_client(timeout: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .dns_resolver(Arc::new(CachedDnsResolver::default()))
+        .tls_backend_preconfigured(http_tls_config())
+        .build()
+        .expect("building http client")
 }
 
 /// The shareable API handle used from async tasks.
 #[derive(Clone)]
 pub struct Api {
     inner: Arc<Mutex<Client>>,
+    http: Arc<tokio::sync::OnceCell<reqwest::Client>>,
     /// Sender for events bubbling up to the UI main loop.
     events: mpsc::UnboundedSender<ApiEvent>,
     generation_tx: watch::Sender<u64>,
@@ -149,9 +291,11 @@ impl Api {
     pub fn new(client: Client) -> (Api, mpsc::UnboundedReceiver<ApiEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let (generation_tx, _) = watch::channel(client.generation);
+        let http = client.http.clone();
         (
             Api {
                 inner: Arc::new(Mutex::new(client)),
+                http,
                 events: tx,
                 generation_tx,
             },
@@ -217,8 +361,21 @@ impl Api {
         }
     }
 
-    fn http(&self) -> reqwest::Client {
-        self.inner.lock().unwrap().http.clone()
+    /// Warm the underlying HTTP client (including OS CA trust loading) on
+    /// Tokio's blocking pool so it can overlap with UI construction.
+    pub async fn warm_http_client(&self) {
+        let _ = self.http().await;
+    }
+
+    async fn http(&self) -> reqwest::Client {
+        self.http
+            .get_or_init(|| async {
+                tokio::task::spawn_blocking(|| build_http_client(Duration::from_secs(30)))
+                    .await
+                    .expect("building http client")
+            })
+            .await
+            .clone()
     }
 
     async fn send_authed_url(
@@ -232,7 +389,11 @@ impl Api {
     ) -> Result<reqwest::Response> {
         let auth = HeaderValue::from_str(&session.auth_header_value())
             .context("building Jellyfin authorization header")?;
-        let req = self.http().request(method, url).header(AUTHORIZATION, auth);
+        let req = self
+            .http()
+            .await
+            .request(method, url)
+            .header(AUTHORIZATION, auth);
         let res = build(req)
             .send()
             .await
@@ -282,6 +443,7 @@ impl Api {
             .context("building Jellyfin authorization header")?;
         let res = self
             .http()
+            .await
             .post(session.url("/Users/AuthenticateByName"))
             .header(AUTHORIZATION, auth)
             .json(&body)
@@ -348,6 +510,7 @@ impl Api {
         let auth = HeaderValue::from_str(&session.auth_header_value())
             .context("building Jellyfin authorization header")?;
         self.http()
+            .await
             .get(session.url("/QuickConnect/Connect"))
             .header(AUTHORIZATION, auth)
             .query(&[("secret", secret)])
@@ -1029,7 +1192,11 @@ impl Api {
     ) -> Result<Vec<u8>> {
         let item_id = encode_path_segment(item_id);
         let kind = encode_path_segment(kind);
-        let mut query: Vec<(&str, String)> = vec![("maxWidth", max_width.to_string())];
+        let mut query: Vec<(&str, String)> = vec![
+            ("maxWidth", max_width.to_string()),
+            ("format", "Webp".to_string()),
+            ("quality", "85".to_string()),
+        ];
         if let Some(t) = tag {
             query.push(("tag", t.to_string()));
         }
@@ -1208,14 +1375,16 @@ fn credential_query_key(key: &str) -> bool {
     )
 }
 
-fn public_info_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .expect("building public info client")
-    })
+async fn public_info_client() -> reqwest::Client {
+    static CLIENT: tokio::sync::OnceCell<reqwest::Client> = tokio::sync::OnceCell::const_new();
+    CLIENT
+        .get_or_init(|| async {
+            tokio::task::spawn_blocking(|| build_http_client(Duration::from_secs(10)))
+                .await
+                .expect("building public info client")
+        })
+        .await
+        .clone()
 }
 
 /// Validate that a base URL points at a reachable Jellyfin server.
@@ -1232,6 +1401,7 @@ pub async fn check_public_info(base_url: &str) -> Result<PublicInfo> {
         parsed.as_str().trim_end_matches('/')
     );
     let res = public_info_client()
+        .await
         .get(target)
         .send()
         .await

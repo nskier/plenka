@@ -19,7 +19,7 @@ impl Request {
     }
 }
 
-pub(crate) async fn read_request(socket: &mut tokio::net::TcpStream) -> Request {
+pub(crate) async fn read_request<S: tokio::io::AsyncRead + Unpin>(socket: &mut S) -> Request {
     let mut request = Vec::new();
     while !request.windows(4).any(|window| window == b"\r\n\r\n") {
         request.push(socket.read_u8().await.unwrap());
@@ -60,7 +60,7 @@ pub(crate) async fn read_request(socket: &mut tokio::net::TcpStream) -> Request 
     }
 }
 
-pub(crate) async fn respond(socket: &mut tokio::net::TcpStream, body: &str) {
+pub(crate) async fn respond<S: tokio::io::AsyncWrite + Unpin>(socket: &mut S, body: &str) {
     socket
         .write_all(
             format!(
@@ -779,4 +779,244 @@ async fn session_pinned_methods_use_snapshot_and_mark_unwatched_reports_correct_
     let err = api.mark_watched("item/1", false).await.unwrap_err();
     assert!(format!("{err:#}").contains("marking unwatched"));
     server.await.unwrap();
+}
+
+#[cfg(unix)]
+mod tls_trust_alignment_tests {
+    use super::*;
+    use futures::SinkExt;
+    use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    use std::process::Command;
+    use tokio_rustls::TlsAcceptor;
+    use tokio_tungstenite::{accept_hdr_async, tungstenite::Message};
+
+    #[test]
+    fn https_and_wss_share_os_trust_store_and_client_new_defers_tls_init() {
+        let dir = std::env::temp_dir().join(format!("plenka-tls-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let d = dir.to_str().unwrap();
+        let script = format!(
+            "printf 'basicConstraints=critical,CA:FALSE\\nkeyUsage=critical,digitalSignature\\nextendedKeyUsage=serverAuth\\nsubjectAltName=DNS:localhost,IP:127.0.0.1\\n' >\"{d}/leaf.ext\"\n\
+             for n in ca bad; do openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout \"{d}/$n.key\" -out \"{d}/$n.pem\" -days 1 -subj \"/CN=$n\" -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign; done\n\
+             openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout \"{d}/leaf.key\" -out \"{d}/leaf.csr\" -subj /CN=localhost\n\
+             openssl x509 -req -in \"{d}/leaf.csr\" -CA \"{d}/ca.pem\" -CAkey \"{d}/ca.key\" -CAcreateserial -out \"{d}/leaf.pem\" -days 1 -extfile \"{d}/leaf.ext\""
+        );
+        let setup = Command::new("sh")
+            .args(["-eu", "-c", &script])
+            .output()
+            .unwrap();
+        assert!(
+            setup.status.success(),
+            "{}",
+            String::from_utf8_lossy(&setup.stderr)
+        );
+
+        for (mode, ca) in [
+            ("trusted", dir.join("ca.pem")),
+            ("untrusted", dir.join("bad.pem")),
+        ] {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "api::session_contract_tests::tls_trust_alignment_tests::tls_alignment_child",
+                    "--nocapture",
+                ])
+                .env("PLENKA_TLS_TEST_MODE", mode)
+                .env("PLENKA_TLS_DIR", &dir)
+                .env("SSL_CERT_FILE", ca)
+                .env("NO_PROXY", "127.0.0.1,localhost")
+                .env("no_proxy", "127.0.0.1,localhost")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "mode={mode} failed:\n{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::result_large_err)]
+    async fn tls_alignment_child() {
+        let Ok(mode) = std::env::var("PLENKA_TLS_TEST_MODE") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(std::env::var_os("PLENKA_TLS_DIR").unwrap());
+        let certs: Vec<_> = CertificateDer::pem_file_iter(dir.join("leaf.pem"))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_file(dir.join("leaf.key")).unwrap();
+        let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(cfg));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(SHARED_TLS_CONFIG.get().is_none());
+        let (api, mut events) = Api::new(Client::new(
+            &format!("https://localhost:{port}"),
+            "dev".into(),
+        ));
+        assert!(SHARED_TLS_CONFIG.get().is_none());
+        let mut s = api.snapshot();
+        (s.user_id, s.token) = (Some("u1".into()), Some("tls-tok".into()));
+        api.set_session(s.clone());
+
+        if mode == "trusted" {
+            let srv = tokio::spawn(async move {
+                for (path, body) in [
+                    (
+                        "/System/Info/Public",
+                        r#"{"ServerName":"LAN TLS","Id":"id"}"#,
+                    ),
+                    ("/Users/u1/Views", r#"{"Items":[]}"#),
+                    (
+                        "/Items/m1/Images/Logo?maxWidth=640&format=Webp&quality=85&tag=t1",
+                        "RIFF",
+                    ),
+                ] {
+                    let mut tls = acceptor
+                        .accept(listener.accept().await.unwrap().0)
+                        .await
+                        .unwrap();
+                    assert_eq!(read_request(&mut tls).await.target, path);
+                    respond(&mut tls, body).await;
+                }
+                let tls = acceptor
+                    .accept(listener.accept().await.unwrap().0)
+                    .await
+                    .unwrap();
+                let mut ws = accept_hdr_async(tls, |_: &_, r| Ok(r)).await.unwrap();
+                ws.send(Message::Text(
+                    r#"{"MessageType":"UserDataChanged","Data":{}}"#.into(),
+                ))
+                .await
+                .unwrap();
+                ws.close(None).await.unwrap();
+            });
+            api.warm_http_client().await;
+            assert_eq!(
+                check_public_info(&format!("https://127.0.0.1:{port}"))
+                    .await
+                    .unwrap()
+                    .name
+                    .as_deref(),
+                Some("LAN TLS")
+            );
+            assert!(api.views().await.unwrap().is_empty());
+            assert_eq!(
+                api.image_bytes("m1", "Logo", Some("t1"), 640)
+                    .await
+                    .unwrap(),
+                b"RIFF"
+            );
+            api.websocket_once(s, api.generation()).await.unwrap();
+            assert!(matches!(
+                events.recv().await,
+                Some(ApiEvent::WebSocketConnected)
+            ));
+            assert!(matches!(
+                events.recv().await,
+                Some(ApiEvent::ContentChanged)
+            ));
+            srv.await.unwrap();
+        } else {
+            let srv = tokio::spawn(async move {
+                for _ in 0..2 {
+                    if let Ok((t, _)) = listener.accept().await {
+                        let _ = acceptor.accept(t).await;
+                    }
+                }
+            });
+            assert!(api.views().await.is_err());
+            assert!(api.websocket_once(s, api.generation()).await.is_err());
+            srv.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_dns_preserves_local_mdns_and_caches_nss_fallback() {
+        use hickory_resolver::config::{
+            ConnectionConfig, NameServerConfig, ResolveHosts, ResolverConfig,
+        };
+        use reqwest::dns::Resolve;
+        assert!(is_local_mdns("jellyfin.local") && is_local_mdns("JELLYFIN.LOCAL."));
+        assert!(
+            !is_local_mdns("media.example.com")
+                && !is_local_mdns("local")
+                && !is_local_mdns(".local")
+        );
+
+        let mdns_addr: SocketAddr = "192.0.2.10:0".parse().unwrap();
+        let mdns = CachedDnsResolver::default();
+        let first: Vec<_> = mdns
+            .resolve_with("JELLYFIN.LOCAL.", |_| async move { Ok(vec![mdns_addr]) })
+            .await
+            .unwrap()
+            .collect();
+        assert_eq!(first, vec![mdns_addr]);
+        assert!(mdns.hickory.get().is_none());
+        let cached: Vec<_> = mdns
+            .resolve_with("jellyfin.local", |_| async { panic!("must hit nss_cache") })
+            .await
+            .unwrap()
+            .collect();
+        assert_eq!(cached, vec![mdns_addr]);
+
+        // Stalled upstream DNS must time out promptly and fall back to cached OS NSS.
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut conn = ConnectionConfig::udp();
+        conn.port = blackhole.local_addr().unwrap().port();
+        let ns = NameServerConfig::new(blackhole.local_addr().unwrap().ip(), true, vec![conn]);
+        let mut b = hickory_resolver::TokioResolver::builder_with_config(
+            ResolverConfig::from_parts(None, vec![], vec![ns]),
+            hickory_resolver::net::runtime::TokioRuntimeProvider::default(),
+        );
+        b.options_mut().use_hosts_file = ResolveHosts::Never;
+        b.options_mut().timeout = Duration::from_secs(5);
+        b.options_mut().attempts = 3;
+        let stalled = CachedDnsResolver {
+            hickory: Arc::new(OnceLock::from(Some(b.build().unwrap()))),
+            nss_cache: Arc::new(Mutex::new(HashMap::new())),
+            hickory_timeout: Duration::from_millis(50),
+        };
+        let nss_addr: SocketAddr = "192.0.2.20:0".parse().unwrap();
+        let started = Instant::now();
+        let addrs: Vec<_> = stalled
+            .resolve_with("jellyfin.internal", |_| async move { Ok(vec![nss_addr]) })
+            .await
+            .unwrap()
+            .collect();
+        assert_eq!(addrs, vec![nss_addr]);
+        assert!(
+            started.elapsed() >= Duration::from_millis(40)
+                && started.elapsed() < Duration::from_secs(1)
+        );
+        let hit: Vec<_> = stalled
+            .resolve_with("jellyfin.internal", |_| async {
+                panic!("must hit nss_cache")
+            })
+            .await
+            .unwrap()
+            .collect();
+        assert_eq!(hit, vec![nss_addr]);
+        assert!(CachedDnsResolver::default()
+            .resolve("localhost".parse().unwrap())
+            .await
+            .unwrap()
+            .next()
+            .is_some());
+    }
 }

@@ -92,12 +92,21 @@ pub fn children(w: &impl IsA<gtk::Widget>) -> Vec<gtk::Widget> {
     out
 }
 
+/// Bounded Tokio worker count for desktop client networking and background I/O.
+pub fn runtime_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, 4)
+}
+
 /// A tokio runtime for all network work. GTK runs on the main thread, so
 /// results are relayed back over channels.
 pub fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(runtime_worker_threads())
             .enable_all()
             .build()
             .expect("building tokio runtime")
@@ -121,7 +130,7 @@ pub fn format_duration(ticks: Option<i64>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::order_by_saved;
+    use super::{order_by_saved, runtime, runtime_worker_threads};
 
     #[test]
     fn order_by_saved_places_known_ids_first_and_preserves_unknown_tail() {
@@ -129,5 +138,12 @@ mod tests {
         let order = vec!["c".to_string(), "missing".to_string(), "a".to_string()];
         let ordered = order_by_saved(items, &order, |item, id| *item == id);
         assert_eq!(ordered, vec!["c", "a", "b", "d"]);
+    }
+
+    #[test]
+    fn runtime_worker_threads_are_bounded_for_desktop_clients() {
+        let expected = runtime_worker_threads();
+        assert!((2..=4).contains(&expected));
+        assert_eq!(runtime().metrics().num_workers(), expected);
     }
 }

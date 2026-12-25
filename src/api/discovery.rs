@@ -1,31 +1,51 @@
 use std::collections::HashSet;
 use std::io::ErrorKind;
-use std::net::UdpSocket;
-use std::time::{Duration, Instant};
+use std::net::SocketAddr;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use tokio::net::UdpSocket;
+use tokio::time::Instant;
 
 use super::models::DiscoveredServer;
 
-/// Discover Jellyfin servers on the local network via UDP broadcast.
-pub fn discover(timeout_secs: u64) -> Vec<DiscoveredServer> {
-    let mut found = Vec::new();
-    let timeout = Duration::from_secs(timeout_secs);
+pub const DISCOVERY_PORT: u16 = 7359;
+pub const DISCOVERY_MESSAGE: &[u8] = b"who is JellyfinServer?";
+
+/// Stream Jellyfin servers discovered on the local network via UDP broadcast.
+/// Each unique server is forwarded over `tx` as soon as its reply arrives
+/// instead of waiting for the full discovery window to elapse.
+pub async fn discover_stream(
+    timeout: Duration,
+    tx: async_channel::Sender<DiscoveredServer>,
+) -> Result<()> {
+    discover_stream_to(
+        SocketAddr::from(([255, 255, 255, 255], DISCOVERY_PORT)),
+        true,
+        timeout,
+        tx,
+    )
+    .await
+}
+
+pub(crate) async fn discover_stream_to(
+    target: SocketAddr,
+    broadcast: bool,
+    timeout: Duration,
+    tx: async_channel::Sender<DiscoveredServer>,
+) -> Result<()> {
     if timeout.is_zero() {
-        return found;
+        return Ok(());
     }
-    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
-        return found;
-    };
-    if sock.set_broadcast(true).is_err() {
-        return found;
+    let sock = UdpSocket::bind("0.0.0.0:0")
+        .await
+        .context("binding UDP discovery socket")?;
+    if broadcast {
+        sock.set_broadcast(true).context("enabling UDP broadcast")?;
     }
-    if sock
-        .send_to(b"who is JellyfinServer?", ("255.255.255.255", 7359))
-        .is_err()
-    {
-        return found;
-    }
+    sock.send_to(DISCOVERY_MESSAGE, target)
+        .await
+        .context("sending Jellyfin discovery broadcast")?;
 
     let deadline = Instant::now() + timeout;
     let mut seen_ids = HashSet::new();
@@ -33,42 +53,37 @@ pub fn discover(timeout_secs: u64) -> Vec<DiscoveredServer> {
     let mut buf = [0u8; 4096];
 
     while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-        if remaining.is_zero() || sock.set_read_timeout(Some(remaining)).is_err() {
+        if remaining.is_zero() {
             break;
         }
-        match sock.recv_from(&mut buf) {
-            Ok((len, _)) => {
+        match tokio::time::timeout(remaining, sock.recv_from(&mut buf)).await {
+            Ok(Ok((len, _))) => {
                 if let Ok(text) = std::str::from_utf8(&buf[..len]) {
                     if let Ok(server) = parse_discovery_response(text) {
-                        insert_unique_server(
-                            &mut found,
-                            &mut seen_ids,
-                            &mut seen_addresses,
-                            server,
-                        );
+                        if record_unique_server(&mut seen_ids, &mut seen_addresses, &server)
+                            && tx.send(server).await.is_err()
+                        {
+                            break;
+                        }
                     }
                 }
             }
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                break;
-            }
-            Err(_) => break,
+            Ok(Err(err)) if err.kind() == ErrorKind::Interrupted => continue,
+            Ok(Err(_)) | Err(_) => break,
         }
     }
-    found
+    Ok(())
 }
 
 fn normalize_endpoint(raw: &str) -> String {
     raw.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
-fn insert_unique_server(
-    found: &mut Vec<DiscoveredServer>,
+fn record_unique_server(
     seen_ids: &mut HashSet<String>,
     seen_addresses: &mut HashSet<String>,
-    server: DiscoveredServer,
-) {
+    server: &DiscoveredServer,
+) -> bool {
     let id_key = server
         .id
         .as_deref()
@@ -82,15 +97,12 @@ fn insert_unique_server(
         .map(normalize_endpoint)
         .filter(|addr| !addr.is_empty());
 
-    if let Some(id) = &id_key {
-        if seen_ids.contains(id) {
-            return;
-        }
-    }
-    if let Some(addr) = &addr_key {
-        if seen_addresses.contains(addr) {
-            return;
-        }
+    if id_key.as_ref().is_some_and(|id| seen_ids.contains(id))
+        || addr_key
+            .as_ref()
+            .is_some_and(|a| seen_addresses.contains(a))
+    {
+        return false;
     }
     if let Some(id) = id_key {
         seen_ids.insert(id);
@@ -98,7 +110,7 @@ fn insert_unique_server(
     if let Some(addr) = addr_key {
         seen_addresses.insert(addr);
     }
-    found.push(server);
+    true
 }
 
 fn parse_discovery_response(text: &str) -> Result<DiscoveredServer> {
@@ -113,49 +125,69 @@ fn parse_discovery_response(text: &str) -> Result<DiscoveredServer> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::time::{Duration, Instant};
 
-    use super::{discover, insert_unique_server, parse_discovery_response};
+    use tokio::net::UdpSocket;
+
+    use super::{discover_stream, discover_stream_to, parse_discovery_response, DISCOVERY_MESSAGE};
 
     #[test]
-    fn parses_json_discovery_response() {
+    fn parses_and_validates_discovery_response() {
         let server = parse_discovery_response(
             r#"{"Id":"server","Name":"Jellyfin","Address":"http://host:8096"}"#,
         )
         .unwrap();
-
         assert_eq!(server.id.as_deref(), Some("server"));
         assert_eq!(server.address.as_deref(), Some("http://host:8096"));
-    }
-
-    #[test]
-    fn rejects_non_discovery_json() {
         assert!(parse_discovery_response(r#"{"Name":"Jellyfin"}"#).is_err());
     }
 
-    #[test]
-    fn deduplicates_servers_by_id_and_normalized_address() {
-        let mut found = Vec::new();
-        let mut ids = HashSet::new();
-        let mut addrs = HashSet::new();
+    #[tokio::test]
+    async fn streams_unique_servers_immediately_and_cancels_cleanly() {
+        let (zero_tx, zero_rx) = async_channel::bounded(1);
+        discover_stream(Duration::ZERO, zero_tx).await.unwrap();
+        assert!(zero_rx.recv().await.is_err());
 
-        for text in [
-            r#"{"Id":"srv-1","Name":"Home","Address":"http://192.168.1.10:8096/"}"#,
-            r#"{"Id":"srv-1","Name":"Home","Address":"http://192.168.1.10:8096"}"#,
-            r#"{"Name":"Home (no id)","Address":"HTTP://192.168.1.10:8096"}"#,
-            r#"{"Id":"srv-2","Name":"Other","Address":"http://192.168.1.11:8096"}"#,
-        ] {
-            let server = parse_discovery_response(text).unwrap();
-            insert_unique_server(&mut found, &mut ids, &mut addrs, server);
-        }
+        let responder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = responder.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            let (len, peer) = responder.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..len], DISCOVERY_MESSAGE);
+            for payload in [
+                r#"{"Id":"srv-1","Name":"Home","Address":"http://192.168.1.10:8096/"}"#,
+                r#"{"Id":"srv-1","Name":"Home","Address":"http://192.168.1.10:8096"}"#,
+                r#"{"Name":"Dup addr","Address":"HTTP://192.168.1.10:8096"}"#,
+                r#"{"Id":"srv-2","Name":"Studio","Address":"http://192.168.1.11:8096"}"#,
+            ] {
+                responder.send_to(payload.as_bytes(), peer).await.unwrap();
+            }
+        });
 
-        assert_eq!(found.len(), 2);
-        assert_eq!(found[0].id.as_deref(), Some("srv-1"));
-        assert_eq!(found[1].id.as_deref(), Some("srv-2"));
-    }
+        let (tx, rx) = async_channel::bounded(8);
+        let started = Instant::now();
+        let task = tokio::spawn(discover_stream_to(addr, false, Duration::from_secs(2), tx));
 
-    #[test]
-    fn zero_timeout_returns_immediately() {
-        assert!(discover(0).is_empty());
+        let first = tokio::time::timeout(Duration::from_millis(250), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.id.as_deref(), Some("srv-1"));
+        assert!(started.elapsed() < Duration::from_millis(250));
+
+        let second = tokio::time::timeout(Duration::from_millis(250), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.id.as_deref(), Some("srv-2"));
+        assert!(tokio::time::timeout(Duration::from_millis(40), rx.recv())
+            .await
+            .is_err());
+
+        let abort_at = Instant::now();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(abort_at.elapsed() < Duration::from_millis(100));
+        server.await.unwrap();
     }
 }
