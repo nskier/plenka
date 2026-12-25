@@ -9,6 +9,7 @@ use adw::gtk;
 use adw::gtk::prelude::*;
 use adw::prelude::*;
 use async_channel::bounded;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::api::models::BaseItemDto;
 use crate::api::{Api, ApiEvent, Client, Session};
@@ -100,10 +101,91 @@ struct NavigationShell {
     main_widget: gtk::Widget,
 }
 
+enum ConfigSaveMsg {
+    Save(
+        Box<StoredConfig>,
+        Option<async_channel::Sender<anyhow::Error>>,
+    ),
+    Flush(oneshot::Sender<()>),
+}
+
+/// Serialized off-main-thread `StoredConfig::save()` worker that coalesces
+/// bursts to the latest snapshot so `fsync` never stalls the GLib main thread.
+#[derive(Clone)]
+struct ConfigSaver(mpsc::UnboundedSender<ConfigSaveMsg>);
+
+impl ConfigSaver {
+    fn new() -> Self {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        runtime().spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                match msg {
+                    ConfigSaveMsg::Save(mut config, mut on_error) => {
+                        let mut flushers = Vec::new();
+                        while let Ok(next) = rx.try_recv() {
+                            match next {
+                                ConfigSaveMsg::Save(newer, err_tx) => {
+                                    config = newer;
+                                    on_error = err_tx.or(on_error);
+                                }
+                                ConfigSaveMsg::Flush(done) => flushers.push(done),
+                            }
+                        }
+                        let res = tokio::task::spawn_blocking(move || config.save()).await;
+                        if let Some(tx) = on_error {
+                            match res {
+                                Ok(Ok(())) => {}
+                                Ok(Err(err)) => {
+                                    let _ = tx.send(err).await;
+                                }
+                                Err(err) => {
+                                    let _ =
+                                        tx.send(anyhow::anyhow!("config save failed: {err}")).await;
+                                }
+                            }
+                        }
+                        for done in flushers {
+                            let _ = done.send(());
+                        }
+                    }
+                    ConfigSaveMsg::Flush(done) => {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        });
+        Self(tx)
+    }
+
+    fn save(&self, config: StoredConfig, toast: Option<(&adw::ToastOverlay, &'static str)>) {
+        let on_error = toast.map(|(toast, prefix)| {
+            let (tx, rx) = bounded::<anyhow::Error>(1);
+            let toast_weak = toast.downgrade();
+            glib::spawn_future_local(async move {
+                if let Ok(err) = rx.recv().await {
+                    if let Some(toast) = toast_weak.upgrade() {
+                        toast.add_toast(adw::Toast::new(&format!("{prefix}: {err}")));
+                    }
+                }
+            });
+            tx
+        });
+        let _ = self.0.send(ConfigSaveMsg::Save(Box::new(config), on_error));
+    }
+
+    async fn flush(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.0.send(ConfigSaveMsg::Flush(tx)).is_ok() {
+            let _ = rx.await;
+        }
+    }
+}
+
 struct App {
     api: Api,
     playback: PlaybackManager,
     config: StoredConfig,
+    config_saver: ConfigSaver,
     toast: adw::ToastOverlay,
     stack: gtk::Stack,
     toolbar: adw::ToolbarView,
@@ -134,15 +216,28 @@ pub fn register_views(app: &adw::Application) {
 }
 
 fn build_views(app: &adw::Application) -> AppRef {
-    crate::ui::style::ensure_registered();
-    gtk::Window::set_default_icon_name("com.nskier.plenka");
     let config = StoredConfig::load();
-    crate::ui::card::set_editorial_mode(config.immersive_ui);
-    crate::ui::cache::schedule_cache_eviction(config.cache_size_mb);
-    apply_theme(&config.theme);
-
     let (api, events) = init_api(&config);
     let boot_generation = api.generation();
+
+    // Overlap stored-token I/O, HTTP client / OS CA bundle initialization, and
+    // auto-login validation on Tokio with GTK CSS/icon/window construction.
+    let pending_auto_login = if let Some((server, account)) = auto_login_target(&config) {
+        let rx = spawn_account_connect(api.clone(), &config, &server, &account);
+        Some((server, account, rx))
+    } else {
+        let warm_api = api.clone();
+        runtime().spawn(async move {
+            warm_api.warm_http_client().await;
+        });
+        None
+    };
+
+    crate::ui::style::ensure_registered();
+    gtk::Window::set_default_icon_name("com.nskier.plenka");
+    crate::ui::card::set_editorial_mode(config.immersive_ui);
+    crate::ui::cache::set_cache_size_mb(config.cache_size_mb);
+    apply_theme(&config.theme);
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
@@ -182,12 +277,25 @@ fn build_views(app: &adw::Application) -> AppRef {
         search_page,
     );
 
-    let playback = app_ref.borrow().playback.clone();
+    let (playback, config_saver) = {
+        let app = app_ref.borrow();
+        (app.playback.clone(), app.config_saver.clone())
+    };
     // Keep the controller alive with the window without creating an Rc cycle.
     let window_keep = Rc::new(RefCell::new(Some(app_ref.clone())));
     window.connect_destroy(move |_| {
+        if let Some(rc) = window_keep.borrow().as_ref() {
+            let mut app = rc.borrow_mut();
+            if let Some(source) = app.cache_debounce.take() {
+                source.remove();
+                app.save_config_async(None);
+            }
+        }
         runtime().block_on(async {
-            let _ = tokio::time::timeout(Duration::from_secs(5), playback.stop()).await;
+            let _ = tokio::join!(
+                tokio::time::timeout(Duration::from_secs(5), playback.stop()),
+                tokio::time::timeout(Duration::from_secs(5), config_saver.flush()),
+            );
         });
         window_keep.borrow_mut().take();
     });
@@ -196,15 +304,50 @@ fn build_views(app: &adw::Application) -> AppRef {
     wire_app(&app_ref);
     wire_header_controls(&app_ref, &shell);
 
-    window.present();
-
     spawn_event_loop(Rc::downgrade(&app_ref), events);
     runtime().spawn(async move {
         api.websocket_sync_loop().await;
     });
-    schedule_auto_login(Rc::downgrade(&app_ref), boot_generation);
+    if let Some((server, account, rx)) = pending_auto_login {
+        let weak = Rc::downgrade(&app_ref);
+        if let Ok(result) = rx.try_recv() {
+            app_ref.borrow_mut().finish_account_connect(
+                &weak,
+                boot_generation,
+                server,
+                account,
+                true,
+                Ok(result),
+            );
+        } else {
+            app_ref.borrow_mut().show_login("Reconnecting…");
+            glib::spawn_future_local(async move {
+                let result = rx.recv().await;
+                if let Some(rc) = weak.upgrade() {
+                    rc.borrow_mut().finish_account_connect(
+                        &weak,
+                        boot_generation,
+                        server,
+                        account,
+                        true,
+                        result,
+                    );
+                }
+            });
+        }
+    }
+
+    window.present();
 
     app_ref
+}
+
+fn auto_login_target(config: &StoredConfig) -> Option<(SavedServer, SavedAccount)> {
+    let url = config.server_url.as_deref()?.trim_end_matches('/');
+    let uid = config.user_id.as_deref()?;
+    let server = config.servers.iter().find(|s| s.url == url)?.clone();
+    let account = server.accounts.iter().find(|a| a.user_id == uid)?.clone();
+    Some((server, account))
 }
 
 fn init_api(config: &StoredConfig) -> (Api, tokio::sync::mpsc::UnboundedReceiver<ApiEvent>) {
@@ -422,6 +565,7 @@ fn create_app(
         api,
         playback: PlaybackManager::new(),
         config,
+        config_saver: ConfigSaver::new(),
         toast,
         stack,
         toolbar: shell.toolbar.clone(),
@@ -617,18 +761,6 @@ fn spawn_event_loop(
     });
 }
 
-fn schedule_auto_login(boot_app: AppWeak, boot_generation: u64) {
-    glib::idle_add_local(move || {
-        if let Some(rc) = boot_app.upgrade() {
-            let mut app = rc.borrow_mut();
-            if app.api.generation() == boot_generation {
-                app.attempt_auto_login(&boot_app);
-            }
-        }
-        glib::ControlFlow::Break
-    });
-}
-
 fn update_back_tooltip(navigation: &adw::NavigationView, back_button: &gtk::Button) {
     let tooltip = navigation
         .visible_page()
@@ -639,6 +771,11 @@ fn update_back_tooltip(navigation: &adw::NavigationView, back_button: &gtk::Butt
 }
 
 impl App {
+    fn save_config_async(&self, error_prefix: Option<&'static str>) {
+        let toast = error_prefix.map(|prefix| (&self.toast, prefix));
+        self.config_saver.save(self.config.clone(), toast);
+    }
+
     fn navigate(&self) -> Navigate {
         self.navigate.clone()
     }
@@ -654,8 +791,12 @@ impl App {
 
     fn remove_nav_entry(&mut self, page: &adw::NavigationPage) {
         self.play_slot.cancel();
+        let before = self.nav_entries.len();
         self.nav_entries.retain(|entry| entry.page() != page);
         self.sync_chrome_palette();
+        if self.nav_entries.len() < before {
+            crate::ui::schedule_heap_trim();
+        }
     }
 
     fn sync_chrome_palette(&self) {
@@ -731,9 +872,16 @@ impl App {
         self.stack.set_visible_child_name("main");
     }
 
-    fn refresh_after_login(&mut self, self_weak: &AppWeak) {
+    fn refresh_after_login(
+        &mut self,
+        self_weak: &AppWeak,
+        preloaded_views: Option<Vec<crate::api::models::BaseItemDto>>,
+    ) {
         self.home_view.refresh();
-        self.build_topbar_libraries(self_weak);
+        match preloaded_views {
+            Some(views) => self.apply_loaded_libraries(views),
+            None => self.build_topbar_libraries(self_weak),
+        }
         let api = self.api.clone();
         runtime().spawn(async move {
             crate::ui::series::refresh_cached_series(&api).await;
@@ -823,11 +971,18 @@ impl App {
         self.nav_to_root();
         self.reset_topbar_libraries();
         self.root_page.set_title("Home");
+        crate::ui::schedule_heap_trim();
     }
 
-    fn install_authenticated_session(&mut self, session: Session, username: String) {
+    fn install_authenticated_session(
+        &mut self,
+        session: Session,
+        username: String,
+        persist_token: bool,
+    ) {
         self.stop_playback();
         self.reset_authenticated_views();
+        let previous_config = self.config.clone();
         self.config.server_url = Some(session.base_url.clone());
         self.config.server_name = session.server_name.clone();
         self.config.server_id = session.server_id.clone();
@@ -848,33 +1003,41 @@ impl App {
         });
         self.selected_server = Some(session.base_url.trim_end_matches('/').to_string());
 
-        if let Some(token) = session.token.as_deref() {
-            let config_for_token = self.config.clone();
-            let token = token.to_string();
-            let (tx, rx) = bounded(1);
-            runtime().spawn_blocking(move || {
-                let res = config_for_token.store_token(&token, false);
-                let _ = tx.send_blocking(res);
-            });
-            let toast_weak = self.toast.downgrade();
-            glib::spawn_future_local(async move {
-                if let Ok(Err(e)) = rx.recv().await {
-                    if let Some(toast) = toast_weak.upgrade() {
-                        toast.add_toast(adw::Toast::new(&format!("Token storage failed: {e}")));
+        if persist_token {
+            if let Some(token) = session.token.as_deref() {
+                let config_for_token = self.config.clone();
+                let token = token.to_string();
+                let (tx, rx) = bounded(1);
+                runtime().spawn_blocking(move || {
+                    let res = config_for_token.store_token(&token, false);
+                    let _ = tx.send_blocking(res);
+                });
+                let toast_weak = self.toast.downgrade();
+                glib::spawn_future_local(async move {
+                    if let Ok(Err(e)) = rx.recv().await {
+                        if let Some(toast) = toast_weak.upgrade() {
+                            toast.add_toast(adw::Toast::new(&format!("Token storage failed: {e}")));
+                        }
                     }
-                }
-            });
+                });
+            }
         }
-        if let Err(e) = self.config.save() {
-            self.toast
-                .add_toast(adw::Toast::new(&format!("Config save failed: {e}")));
+        if self.config != previous_config {
+            self.save_config_async(Some("Config save failed"));
         }
         self.api.set_session(session);
     }
 
     fn nav_to_root(&mut self) {
+        let had_entries = !self.nav_entries.is_empty();
         self.nav_entries.clear();
-        while self.nav.pop() {}
+        let mut popped = false;
+        while self.nav.pop() {
+            popped = true;
+        }
+        if had_entries || popped {
+            crate::ui::schedule_heap_trim();
+        }
     }
 
     fn select_home(&mut self) {
@@ -947,27 +1110,20 @@ impl App {
     fn set_library_preferences(&mut self, order: Vec<String>, hidden: Vec<String>) {
         self.config.library_order = order;
         self.config.hidden_libraries = hidden;
-        if let Err(error) = self.config.save() {
-            self.toast.add_toast(adw::Toast::new(&format!(
-                "Preferences save failed: {error}"
-            )));
-        }
+        self.save_config_async(Some("Preferences save failed"));
         self.apply_library_preferences();
     }
 
     fn set_home_preferences(&mut self, order: Vec<String>, hidden: Vec<String>) {
         self.config.home_section_order = order.clone();
         self.config.hidden_home_sections = hidden.clone();
-        if let Err(error) = self.config.save() {
-            self.toast.add_toast(adw::Toast::new(&format!(
-                "Preferences save failed: {error}"
-            )));
-        }
+        self.save_config_async(Some("Preferences save failed"));
         self.home_view.set_section_preferences(order, hidden);
     }
 
     fn set_cache_size(&mut self, size_mb: u32, self_weak: &AppWeak) {
         self.config.cache_size_mb = size_mb;
+        crate::ui::cache::set_cache_size_mb(size_mb);
         crate::ui::cache::schedule_cache_eviction(size_mb);
         if let Some(source) = self.cache_debounce.take() {
             source.remove();
@@ -977,34 +1133,32 @@ impl App {
             let Some(rc) = weak.upgrade() else {
                 return;
             };
-            let config = {
+            let (config, saver) = {
                 let mut app = rc.borrow_mut();
                 app.cache_debounce = None;
-                app.config.clone()
+                (app.config.clone(), app.config_saver.clone())
             };
-            runtime().spawn_blocking(move || {
-                let _ = config.save();
-            });
+            saver.save(config, None);
         });
         self.cache_debounce = Some(source);
     }
 
     fn set_theme(&mut self, theme: String) {
         self.config.theme = theme.clone();
-        let _ = self.config.save();
+        self.save_config_async(None);
         apply_theme(&theme);
     }
 
     fn set_use_episode_images(&mut self, enabled: bool) {
         self.config.use_episode_images = enabled;
-        let _ = self.config.save();
+        self.save_config_async(None);
         self.home_view.set_use_episode_images(enabled);
         self.home_view.refresh();
     }
 
     fn set_play_whole_series(&mut self, enabled: bool) {
         self.config.play_whole_series = enabled;
-        let _ = self.config.save();
+        self.save_config_async(None);
         for entry in &self.nav_entries {
             if let NavEntry::Detail { view, .. } = entry {
                 view.set_play_whole_series(enabled);
@@ -1017,11 +1171,7 @@ impl App {
             return;
         }
         self.config.immersive_ui = enabled;
-        if let Err(error) = self.config.save() {
-            self.toast.add_toast(adw::Toast::new(&format!(
-                "Preferences save failed: {error}"
-            )));
-        }
+        self.save_config_async(Some("Preferences save failed"));
         crate::ui::card::set_editorial_mode(enabled);
         apply_shell_chrome(&self.toolbar, &self.header, &self.switcher_bar, enabled);
 
@@ -1116,6 +1266,7 @@ impl App {
             }
         }
         schedule_chrome_palette_sync(self_weak);
+        crate::ui::schedule_heap_trim();
     }
 
     fn select_library(&mut self, id: &str, name: &str) {
@@ -1305,7 +1456,7 @@ impl App {
         });
         self.config.username = None;
         self.config.user_id = None;
-        let _ = self.config.save();
+        self.save_config_async(None);
         self.open_accounts();
     }
 
@@ -1344,6 +1495,17 @@ impl App {
         self.show_login("");
     }
 
+    fn apply_loaded_libraries(&mut self, views: Vec<crate::api::models::BaseItemDto>) {
+        self.reset_topbar_libraries();
+        self.libraries = views
+            .into_iter()
+            .filter(|view| {
+                view.is_video_library() && view.id.as_deref().is_some_and(|id| !id.is_empty())
+            })
+            .collect();
+        self.apply_library_preferences();
+    }
+
     fn build_topbar_libraries(&mut self, self_weak: &AppWeak) {
         self.reset_topbar_libraries();
         let api = self.api.clone();
@@ -1362,115 +1524,127 @@ impl App {
                 };
                 let mut a = rc.borrow_mut();
                 if a.api.generation() == generation {
-                    a.libraries = views
-                        .into_iter()
-                        .filter(|view| {
-                            view.is_video_library()
-                                && view.id.as_deref().is_some_and(|id| !id.is_empty())
-                        })
-                        .collect();
-                    a.apply_library_preferences();
+                    a.apply_loaded_libraries(views);
                 }
             }
         });
     }
 
-    fn attempt_auto_login(&mut self, self_weak: &AppWeak) {
-        let Some(server) = self.selected_server() else {
-            return;
-        };
-        let Some(account) = server
-            .accounts
-            .iter()
-            .find(|account| Some(&account.user_id) == self.config.user_id.as_ref())
-            .cloned()
-        else {
-            return;
-        };
-        self.connect_account(self_weak, account, true);
-    }
-
-    fn connect_account(&mut self, self_weak: &AppWeak, account: SavedAccount, automatic: bool) {
+    fn connect_account(&mut self, self_weak: &AppWeak, account: SavedAccount) {
         let Some(server) = self.selected_server() else {
             return;
         };
         self.disconnect_session();
         let generation = self.api.generation();
-        let config = self.config.account_config(&server, &account);
-        let mut candidate = Session {
-            base_url: server.url.clone(),
-            server_name: Some(server.name.clone()),
-            server_id: server.id.clone(),
-            user_id: Some(account.user_id.clone()),
-            token: None,
-            device_id: self.config.device_id(),
-        };
         self.show_login("Reconnecting…");
-        let api = self.api.clone();
+        let rx = spawn_account_connect(self.api.clone(), &self.config, &server, &account);
         let weak = self_weak.clone();
-        let (tx, rx) = bounded(1);
-        runtime().spawn(async move {
-            let result = async {
-                let token = tokio::task::spawn_blocking(move || config.load_token(false)).await?;
-                let Some(token) = token else {
-                    return Ok(None);
-                };
-                candidate.token = Some(token);
-                api.views_with(&candidate).await?;
-                Ok::<_, anyhow::Error>(Some(candidate))
-            }
-            .await;
-            let _ = tx.send(result).await;
-        });
         glib::spawn_future_local(async move {
             let result = rx.recv().await;
             let Some(rc) = weak.upgrade() else {
                 return;
             };
-            let mut a = rc.borrow_mut();
-            if a.api.generation() != generation {
-                return;
-            }
-            match result {
-                Ok(Ok(Some(session))) => {
-                    a.install_authenticated_session(session, account.username);
-                    a.refresh_after_login(&weak);
-                    a.show_main();
-                }
-                Ok(Ok(None)) => {
-                    a.show_login("Select an account to sign in.");
-                    if !automatic {
-                        a.login_page.add_account(server, Some(account.username));
-                    }
-                }
-                Ok(Err(error)) => {
-                    let invalid_token = error
-                        .chain()
-                        .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
-                        .any(|cause| {
-                            matches!(
-                                cause.status(),
-                                Some(
-                                    reqwest::StatusCode::UNAUTHORIZED
-                                        | reqwest::StatusCode::FORBIDDEN
-                                )
-                            )
-                        });
-                    if invalid_token {
-                        a.show_login("This account needs to sign in again.");
-                        if !automatic {
-                            a.login_page.add_account(server, Some(account.username));
-                        }
-                    } else {
-                        a.show_login("Could not reconnect. Check the server connection, then select the account to retry.");
-                    }
-                }
-                Err(_) => {
-                    a.show_login("Connection task ended unexpectedly. Select an account to retry.")
-                }
-            }
+            rc.borrow_mut()
+                .finish_account_connect(&weak, generation, server, account, false, result);
         });
     }
+
+    fn finish_account_connect(
+        &mut self,
+        weak: &AppWeak,
+        generation: u64,
+        server: SavedServer,
+        account: SavedAccount,
+        automatic: bool,
+        result: Result<ConnectResult, async_channel::RecvError>,
+    ) {
+        if self.api.generation() != generation {
+            return;
+        }
+        match result {
+            Ok(Ok(Some((session, views, origin)))) => {
+                self.install_authenticated_session(
+                    session,
+                    account.username,
+                    origin == crate::config::TokenOrigin::NeedsPersist,
+                );
+                self.refresh_after_login(weak, Some(views));
+                self.show_main();
+            }
+            Ok(Ok(None)) => {
+                self.show_login("Select an account to sign in.");
+                if !automatic {
+                    self.login_page.add_account(server, Some(account.username));
+                }
+            }
+            Ok(Err(error)) => {
+                let invalid_token = error
+                    .chain()
+                    .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
+                    .any(|cause| {
+                        matches!(
+                            cause.status(),
+                            Some(
+                                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+                            )
+                        )
+                    });
+                if invalid_token {
+                    self.show_login("This account needs to sign in again.");
+                    if !automatic {
+                        self.login_page.add_account(server, Some(account.username));
+                    }
+                } else {
+                    self.show_login("Could not reconnect. Check the server connection, then select the account to retry.");
+                }
+            }
+            Err(_) => {
+                self.show_login("Connection task ended unexpectedly. Select an account to retry.")
+            }
+        }
+    }
+}
+
+type ConnectResult = anyhow::Result<
+    Option<(
+        Session,
+        Vec<crate::api::models::BaseItemDto>,
+        crate::config::TokenOrigin,
+    )>,
+>;
+
+fn spawn_account_connect(
+    api: Api,
+    config: &StoredConfig,
+    server: &SavedServer,
+    account: &SavedAccount,
+) -> async_channel::Receiver<ConnectResult> {
+    let account_config = config.account_config(server, account);
+    let mut candidate = Session {
+        base_url: server.url.clone(),
+        server_name: Some(server.name.clone()),
+        server_id: server.id.clone(),
+        user_id: Some(account.user_id.clone()),
+        token: None,
+        device_id: config.device_id(),
+    };
+    let (tx, rx) = bounded(1);
+    runtime().spawn(async move {
+        let result = async {
+            let token_task =
+                tokio::task::spawn_blocking(move || account_config.load_token_with_origin(false));
+            let (token_res, ()) = tokio::join!(token_task, api.warm_http_client());
+            let Some((token, origin)) = token_res? else {
+                return Ok(None);
+            };
+            candidate.token = Some(token);
+            let views = api.views_with(&candidate).await?;
+            Ok(Some((candidate, views, origin)))
+        }
+        .await;
+        let _ = tx.send(result).await;
+    });
+    rx
 }
 
 fn apply_theme(theme: &str) {
@@ -1747,21 +1921,45 @@ fn wire_app(app: &AppRef) {
                 LoginAction::ServerAdded(server) => {
                     let url = server.url.clone();
                     a.config.remember_server(server);
-                    if let Err(error) = a.config.save() {
-                        a.toast
-                            .add_toast(adw::Toast::new(&format!("Server save failed: {error}")));
-                    }
+                    a.save_config_async(Some("Server save failed"));
                     a.selected_server = Some(url);
                     a.open_accounts();
                 }
-                LoginAction::AccountSelected(account) => a.connect_account(&weak, account, false),
+                LoginAction::AccountSelected(account) => a.connect_account(&weak, account),
                 LoginAction::Connected(session, username) => {
-                    a.install_authenticated_session(session, username);
-                    a.refresh_after_login(&weak);
+                    a.install_authenticated_session(session, username, true);
+                    a.refresh_after_login(&weak, None);
                     a.show_main();
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod config_saver_tests {
+    use super::*;
+
+    #[test]
+    fn config_saver_persists_latest_snapshot_off_calling_thread_in_order() {
+        let _env = crate::ui::cache::test_support::TestCacheEnv::new("config-saver");
+        let saver = ConfigSaver::new();
+        for i in 1..=20u32 {
+            let cfg = StoredConfig {
+                cache_size_mb: i * 16,
+                theme: if i == 20 { "dark" } else { "light" }.into(),
+                ..StoredConfig::default()
+            };
+            saver.save(cfg, None);
+        }
+        runtime().block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), saver.flush())
+                .await
+                .expect("config saver flush timed out");
+        });
+        let loaded = StoredConfig::load();
+        assert_eq!(loaded.cache_size_mb, 320);
+        assert_eq!(loaded.theme, "dark");
     }
 }
 

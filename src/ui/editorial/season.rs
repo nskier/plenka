@@ -492,8 +492,12 @@ pub(super) fn episode_row(
     row.add_css_class("episode-row");
     row.append(&button);
     row.append(&watched);
-    let id = episode.id.clone().unwrap_or_default();
-    image.load_item_image(api, &id, "Primary", episode.image_tag("Primary"), 360);
+    if let (Some(id), Some(tag)) = (
+        episode.id.as_deref().filter(|id| !id.is_empty()),
+        episode.image_tag("Primary"),
+    ) {
+        image.load_item_image(api, id, "Primary", Some(tag), 360);
+    }
     row
 }
 

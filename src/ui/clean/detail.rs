@@ -736,10 +736,15 @@ impl DetailView {
                         if !b.busy.get() {
                             b.spinner.stop();
                         }
-                        let tag = item.image_tag("Primary");
-                        let item_image_id = item.id.clone().unwrap_or_default();
-                        b.poster
-                            .load_item_image(&api, &item_image_id, "Primary", tag, 480);
+                        if let (Some(id), Some(tag)) = (
+                            item.id.as_deref().filter(|id| !id.is_empty()),
+                            item.image_tag("Primary"),
+                        ) {
+                            b.poster
+                                .load_item_image(&api, id, "Primary", Some(tag), 480);
+                        } else {
+                            b.poster.clear();
+                        }
 
                         if item.item_type() == "Episode"
                             && previous_season_id.as_deref() != item.season_id.as_deref()
@@ -831,11 +836,16 @@ fn spawn_detail_cache_load(
             if !detail.busy.get() {
                 detail.spinner.stop();
             }
-            let tag = item.image_tag("Primary");
-            let image_id = item.id.clone().unwrap_or_default();
-            detail
-                .poster
-                .load_item_image(&api, &image_id, "Primary", tag, 480);
+            if let (Some(id), Some(tag)) = (
+                item.id.as_deref().filter(|id| !id.is_empty()),
+                item.image_tag("Primary"),
+            ) {
+                detail
+                    .poster
+                    .load_item_image(&api, id, "Primary", Some(tag), 480);
+            } else {
+                detail.poster.clear();
+            }
             autoplay.replace(false)
         };
         if should_autoplay {
@@ -1407,6 +1417,7 @@ fn trigger_play(
         let state = play_state.borrow();
         PlaybackRequest {
             item_id: state.item_id.clone(),
+            item_has_detail_fields: state.item.is_some(),
             item: state.item.clone(),
             tracks: TrackPreferences {
                 aid: state.aid,

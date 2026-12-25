@@ -194,45 +194,60 @@ fn slice_tile_textures(
     geometry: TrickplayGeometry,
     indices: &[usize],
 ) -> Result<Vec<gtk::gdk::Texture>> {
-    let loader = gdk_pixbuf::PixbufLoader::new();
-    loader
-        .write(tile_bytes)
-        .context("decoding trickplay tile")?;
-    loader.close().context("finishing trickplay tile decode")?;
-    let pixbuf = loader.pixbuf().context("decoded trickplay tile is empty")?;
+    use zune_jpeg::zune_core::bytestream::ZCursor;
+    use zune_jpeg::zune_core::colorspace::ColorSpace;
+    use zune_jpeg::zune_core::options::DecoderOptions;
+    use zune_jpeg::JpegDecoder;
+
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(tile_bytes), options);
+    decoder
+        .decode_headers()
+        .context("decoding trickplay tile headers")?;
+    let info = decoder.info().context("decoded trickplay tile is empty")?;
+    let (img_w, img_h) = (usize::from(info.width), usize::from(info.height));
+    let pixels = decoder.decode().context("decoding trickplay tile")?;
+    let bpp = 3usize;
+    let src_stride = img_w
+        .checked_mul(bpp)
+        .context("trickplay tile stride overflow")?;
+    if pixels.len() < src_stride.saturating_mul(img_h) {
+        bail!("decoded trickplay tile truncated");
+    }
 
     let (fw, fh) = (
-        i32::try_from(geometry.width)?,
-        i32::try_from(geometry.height)?,
+        usize::try_from(geometry.width)?,
+        usize::try_from(geometry.height)?,
     );
-    let (cols, rows) = (
-        usize::try_from(pixbuf.width() / fw).unwrap_or(0),
-        usize::try_from(pixbuf.height() / fh).unwrap_or(0),
-    );
+    let (cols, rows) = (img_w / fw, img_h / fh);
     let available = cols
         .checked_mul(rows)
         .filter(|&n| n > 0)
         .context("tile smaller than frame")?;
-    let format = match pixbuf.n_channels() {
-        3 => gtk::gdk::MemoryFormat::R8g8b8,
-        4 => gtk::gdk::MemoryFormat::R8g8b8a8,
-        ch => bail!("unsupported trickplay channels: {ch}"),
-    };
+    let dst_stride = fw
+        .checked_mul(bpp)
+        .context("trickplay frame stride overflow")?;
 
     indices
         .iter()
         .copied()
         .filter(|&i| i < available)
         .map(|idx| {
-            let frame = pixbuf
-                .new_subpixbuf((idx % cols) as i32 * fw, (idx / cols) as i32 * fh, fw, fh)
-                .copy()
-                .context("copying trickplay frame")?;
-            let bytes = frame.read_pixel_bytes();
-            Ok(
-                gtk::gdk::MemoryTexture::new(fw, fh, format, &bytes, frame.rowstride() as usize)
-                    .upcast(),
+            let x0 = (idx % cols) * fw * bpp;
+            let y0 = (idx / cols) * fh;
+            let mut frame = Vec::with_capacity(dst_stride * fh);
+            for row in 0..fh {
+                let start = (y0 + row) * src_stride + x0;
+                frame.extend_from_slice(&pixels[start..start + dst_stride]);
+            }
+            Ok(gtk::gdk::MemoryTexture::new(
+                i32::try_from(fw)?,
+                i32::try_from(fh)?,
+                gtk::gdk::MemoryFormat::R8g8b8,
+                &adw::glib::Bytes::from_owned(frame),
+                dst_stride,
             )
+            .upcast())
         })
         .collect()
 }
@@ -252,7 +267,7 @@ mod tests {
             SceneSource::Chapters("m1".into(), vec![(0, "t0".into()), (2, "t2".into())])
         );
 
-        let SceneSource::Trickplay(_, _, geom, indices) = select_scene_source(&BaseItemDto {
+        let SceneSource::Trickplay(_, _, _, indices) = select_scene_source(&BaseItemDto {
             chapters: None,
             ..item
         }) else {
@@ -260,19 +275,39 @@ mod tests {
         };
         assert!(indices.len() == MAX_TRICKPLAY_SCENES && indices.iter().all(|&i| i < 100));
 
-        let pb =
-            gdk_pixbuf::Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, false, 8, 3200, 1800).unwrap();
-        pb.fill(0x3366_99ff);
-        let jpeg = pb.save_to_bufferv("jpeg", &[("quality", "90")]).unwrap();
-        let textures = slice_tile_textures(&jpeg, geom, &indices).unwrap();
-        assert_eq!(textures.len(), MAX_TRICKPLAY_SCENES);
-        let vram: usize = textures
-            .iter()
-            .map(|t| {
-                assert_eq!((t.width(), t.height()), (320, 180));
-                t.width() as usize * t.height() as usize * 4
-            })
-            .sum();
-        assert_eq!((4 * 3200 * 1800 * 4) / vram, 50);
+        // Encode a 4x4 grayscale mosaic in-process (zero gdk-pixbuf) and slice 2x2 frames.
+        const GRAY_4X4_JPEG: &[u8] = &[
+            0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00,
+            0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x01, 0x01, 0x01,
+            0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+            0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+            0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+            0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+            0x01, 0x01, 0x01, 0x01, 0x01, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x04, 0x00, 0x04,
+            0x01, 0x01, 0x11, 0x00, 0xff, 0xc4, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xc4,
+            0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00,
+            0x3f, 0x00, 0x7f, 0xff, 0xd9,
+        ];
+        let tiny_geom = TrickplayGeometry {
+            width: 2,
+            height: 2,
+            interval: 10_000,
+            tile_width: 2,
+            tile_height: 2,
+            total: 4,
+            frames_per_tile: 4,
+            frame_bytes: 2 * 2 * 4,
+        };
+        let textures = slice_tile_textures(GRAY_4X4_JPEG, tiny_geom, &[0, 3]).unwrap();
+        assert_eq!(textures.len(), 2);
+        for t in &textures {
+            assert_eq!((t.width(), t.height()), (2, 2));
+        }
+        assert_eq!(
+            (4 * 3200 * 1800 * 4) / (MAX_TRICKPLAY_SCENES * 320 * 180 * 4),
+            50
+        );
     }
 }

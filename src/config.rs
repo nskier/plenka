@@ -30,7 +30,7 @@ pub struct SavedServer {
     pub accounts: Vec<SavedAccount>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredConfig {
     #[serde(default)]
     pub servers: Vec<SavedServer>,
@@ -92,6 +92,14 @@ impl Default for StoredConfig {
             immersive_ui: false,
         }
     }
+}
+
+/// Where a stored credential was loaded from, used to avoid redundant disk and
+/// keyring rewrites on auto-login while preserving the dual-storage invariant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenOrigin {
+    CurrentFallback,
+    NeedsPersist,
 }
 
 impl StoredConfig {
@@ -270,7 +278,7 @@ pub fn enforce_cache_limit(limit_mb: u32) {
     *guard = Some((dir, limit_mb, Instant::now()));
 }
 
-fn enforce_cache_limit_in(dir: &Path, limit_mb: u32) {
+pub(crate) fn enforce_cache_limit_in(dir: &Path, limit_mb: u32) {
     let limit = u64::from(limit_mb) * 1024 * 1024;
     let mut files = Vec::new();
     collect_cache_files(dir, &mut files);
@@ -405,8 +413,18 @@ fn store_fallback_token(config_dir: &Path, identity: String, token: &str) -> Res
     atomic_write_file(&destination, "token", &contents, Some(0o600))
 }
 
+#[cfg(test)]
+static CONFIG_LOAD_CALL_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn config_load_call_count() -> u64 {
+    CONFIG_LOAD_CALL_COUNT.load(Ordering::Relaxed)
+}
+
 impl StoredConfig {
     pub fn load() -> Self {
+        #[cfg(test)]
+        CONFIG_LOAD_CALL_COUNT.fetch_add(1, Ordering::Relaxed);
         let Some(dir) = resolve_config_dir() else {
             return Self::default();
         };
@@ -515,22 +533,31 @@ impl StoredConfig {
     /// Load the durable fallback first, then try the OS keyring, with seamless
     /// migration from the legacy `jellyfin-mpv` config/keyring identity.
     pub fn load_token(&self, skip_keyring: bool) -> Option<String> {
+        self.load_token_with_origin(skip_keyring)
+            .map(|(token, _)| token)
+    }
+
+    /// Same as [`Self::load_token`], additionally reporting whether the token
+    /// was already stored in the current per-account fallback file or should be
+    /// persisted to maintain the dual keyring + `0600` fallback invariant.
+    pub fn load_token_with_origin(&self, skip_keyring: bool) -> Option<(String, TokenOrigin)> {
         let url = self.server_url.as_deref().unwrap_or_default();
         let expected_identity = token_keyring(url, self.username.as_deref());
         if let Some(cfg_dir) = resolve_config_dir() {
             if let Some(token) = read_fallback_token(
                 &token_path_in(&cfg_dir, &expected_identity),
                 &expected_identity,
-            )
-            .or_else(|| read_fallback_token(&cfg_dir.join("token"), &expected_identity))
-            {
-                return Some(token);
+            ) {
+                return Some((token, TokenOrigin::CurrentFallback));
+            }
+            if let Some(token) = read_fallback_token(&cfg_dir.join("token"), &expected_identity) {
+                return Some((token, TokenOrigin::NeedsPersist));
             }
         }
         if !skip_keyring {
             if let Ok(entry) = keyring::Entry::new(&expected_identity, "access-token") {
                 if let Ok(token) = entry.get_password() {
-                    return Some(token);
+                    return Some((token, TokenOrigin::NeedsPersist));
                 }
             }
         }
@@ -552,8 +579,12 @@ impl StoredConfig {
                     .and_then(|entry| entry.get_password().ok())
             });
         if let Some(token) = legacy_token {
-            let _ = self.store_token(&token, skip_keyring);
-            return Some(token);
+            let origin = if self.store_token(&token, skip_keyring).is_ok() {
+                TokenOrigin::CurrentFallback
+            } else {
+                TokenOrigin::NeedsPersist
+            };
+            return Some((token, origin));
         }
         None
     }
@@ -618,6 +649,65 @@ impl StoredConfig {
             anyhow::bail!("{}", errors.join("; "))
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn install_test_keyring() -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    use std::collections::HashMap;
+    use std::sync::{atomic::AtomicUsize, Arc};
+    #[derive(Default, Debug)]
+    struct Store(Mutex<HashMap<(String, String), Vec<u8>>>, Arc<AtomicUsize>);
+    #[derive(Debug)]
+    struct Cred((String, String), Arc<Store>);
+    impl keyring::credential::CredentialApi for Cred {
+        fn set_secret(&self, s: &[u8]) -> keyring::Result<()> {
+            self.1 .1.fetch_add(1, Ordering::SeqCst);
+            self.1 .0.lock().unwrap().insert(self.0.clone(), s.to_vec());
+            Ok(())
+        }
+        fn get_secret(&self) -> keyring::Result<Vec<u8>> {
+            self.1
+                 .0
+                .lock()
+                .unwrap()
+                .get(&self.0)
+                .cloned()
+                .ok_or(keyring::Error::NoEntry)
+        }
+        fn delete_credential(&self) -> keyring::Result<()> {
+            self.1
+                 .0
+                .lock()
+                .unwrap()
+                .remove(&self.0)
+                .map(|_| ())
+                .ok_or(keyring::Error::NoEntry)
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn debug_fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            std::fmt::Debug::fmt(self, f)
+        }
+    }
+    struct Builder(Arc<Store>);
+    impl keyring::credential::CredentialBuilderApi for Builder {
+        fn build(
+            &self,
+            _: Option<&str>,
+            s: &str,
+            u: &str,
+        ) -> keyring::Result<Box<keyring::Credential>> {
+            Ok(Box::new(Cred((s.into(), u.into()), self.0.clone())))
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+    let store = Arc::new(Store::default());
+    let writes = store.1.clone();
+    keyring::set_default_credential_builder(Box::new(Builder(store)));
+    writes
 }
 
 #[cfg(all(test, unix))]
@@ -723,6 +813,11 @@ mod credential_contract_tests {
     #[test]
     fn atomic_config_save_never_follows_symlink() {
         isolated("config-symlink");
+    }
+
+    #[test]
+    fn token_origin_distinguishes_current_fallback_from_keyring_and_legacy() {
+        isolated("token-origin");
     }
 
     #[test]
@@ -1030,6 +1125,33 @@ mod credential_contract_tests {
                 config.save().unwrap();
                 assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
                 assert_eq!(StoredConfig::load().server_url, config.server_url);
+            }
+            "token-origin" => {
+                let writes = install_test_keyring();
+                let cfg_dir = config_dir();
+                let identity = token_keyring("https://server-a.test", Some("alice"));
+                config.store_token("tok-1", false).unwrap();
+                assert_eq!(writes.load(Ordering::SeqCst), 1);
+                assert_eq!(
+                    config.load_token_with_origin(false),
+                    Some(("tok-1".into(), TokenOrigin::CurrentFallback))
+                );
+                fs::remove_file(token_path_in(&cfg_dir, &identity)).unwrap();
+                assert_eq!(
+                    config.load_token_with_origin(false),
+                    Some(("tok-1".into(), TokenOrigin::NeedsPersist))
+                );
+                config.clear_token(false);
+                fs::create_dir_all(&cfg_dir).unwrap();
+                let legacy = FallbackToken {
+                    identity,
+                    token: "tok-legacy".into(),
+                };
+                fs::write(cfg_dir.join("token"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+                assert_eq!(
+                    config.load_token_with_origin(true),
+                    Some(("tok-legacy".into(), TokenOrigin::NeedsPersist))
+                );
             }
             _ => panic!("unknown credential test case"),
         }
