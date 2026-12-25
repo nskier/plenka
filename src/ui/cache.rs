@@ -281,11 +281,12 @@ fn spawn_eviction_worker(coord: &'static EvictionCoordinator) {
 }
 
 #[cfg(test)]
+pub(crate) static CACHE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use std::sync::{Mutex, MutexGuard};
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    use std::sync::MutexGuard;
 
     pub(crate) struct TestCacheEnv {
         _lock: MutexGuard<'static, ()>,
@@ -297,7 +298,7 @@ pub(crate) mod test_support {
 
     impl TestCacheEnv {
         pub(crate) fn new(name: &str) -> Self {
-            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let lock = CACHE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let root = std::env::temp_dir()
                 .join(format!("plenka-cache-test-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);

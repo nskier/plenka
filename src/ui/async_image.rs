@@ -31,6 +31,7 @@ const MAX_NEGATIVE_CACHE_ENTRIES: usize = 4096;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ImageTarget {
     Item(String, String, String, u32), // (item_id, kind, tag, max_width)
+    Chapter(String, usize, String, u32), // (item_id, chapter_index, tag, max_width)
     Path(String),
 }
 
@@ -45,6 +46,15 @@ impl ImageTarget {
         match self {
             Self::Item(id, kind, tag, w) => {
                 cache::read_bytes(scope, "images", &[id, kind, tag, &w.to_string()], "img").await
+            }
+            Self::Chapter(id, idx, tag, w) => {
+                cache::read_bytes(
+                    scope,
+                    "images",
+                    &[id, "Chapter", &idx.to_string(), tag, &w.to_string()],
+                    "img",
+                )
+                .await
             }
             Self::Path(path) => cache::read_bytes(scope, "path_images", &[path], "img").await,
         }
@@ -62,6 +72,16 @@ impl ImageTarget {
                 )
                 .await
             }
+            Self::Chapter(id, idx, tag, w) => {
+                cache::write_bytes(
+                    scope,
+                    "images",
+                    &[id, "Chapter", &idx.to_string(), tag, &w.to_string()],
+                    "img",
+                    bytes,
+                )
+                .await
+            }
             Self::Path(path) => {
                 cache::write_bytes(scope, "path_images", &[path], "img", bytes).await
             }
@@ -73,6 +93,12 @@ impl ImageTarget {
             Self::Item(id, kind, tag, w) => {
                 let tag = (!tag.is_empty()).then_some(tag.as_str());
                 api.image_bytes_with(session, gen, id, kind, tag, *w).await
+            }
+            Self::Chapter(id, idx, tag, w) => {
+                let tag = (!tag.is_empty()).then_some(tag.as_str());
+                api.chapter_image_bytes_with(session, gen, id, *idx, tag, *w)
+                    .await
+                    .map(Bytes::from)
             }
             Self::Path(path) => api.get_bytes_with(session, gen, path).await,
         }
@@ -900,6 +926,30 @@ fn build_memory_texture(
     )
     .upcast::<gtk::gdk::Texture>();
     Some((texture, palette))
+}
+
+impl AsyncImage {
+    /// Load a chapter still (`/Items/{id}/Images/Chapter/{chapter_index}`)
+    /// through the shared texture LRU, singleflight, and in-process decoder.
+    pub fn load_chapter_image(
+        &self,
+        api: &Api,
+        item_id: &str,
+        chapter_index: usize,
+        tag: Option<String>,
+        max_width: u32,
+    ) {
+        if item_id.is_empty() {
+            self.state.cancel();
+            return;
+        }
+        let tag = tag.filter(|t| !t.is_empty()).unwrap_or_default();
+        self.load_target(
+            ImageLoader::global(),
+            api,
+            ImageTarget::Chapter(item_id.to_string(), chapter_index, tag, max_width),
+        );
+    }
 }
 
 impl Default for AsyncImage {

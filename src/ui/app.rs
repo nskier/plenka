@@ -11,9 +11,10 @@ use adw::prelude::*;
 use async_channel::bounded;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::api::models::BaseItemDto;
 use crate::api::{Api, ApiEvent, Client, Session};
 use crate::config::{SavedAccount, SavedServer, StoredConfig};
-use crate::playback::PlaybackManager;
+use crate::playback::{self, PlaybackManager, PlaybackRequest};
 use crate::ui::detail::DetailView;
 use crate::ui::home;
 use crate::ui::home::HomeView;
@@ -23,6 +24,7 @@ use crate::ui::preferences;
 use crate::ui::search::SearchView;
 use crate::ui::season::SeasonView;
 use crate::ui::series::SeriesView;
+use crate::ui::task::TaskSlot;
 use crate::ui::{runtime, Navigate, Play};
 
 type AppRef = Rc<RefCell<App>>;
@@ -200,6 +202,7 @@ struct App {
     selected_server: Option<String>,
     navigate: Navigate,
     play: Play,
+    play_slot: TaskSlot,
     search_view: SearchView,
     search_page: adw::NavigationPage,
     nav_entries: Vec<NavEntry>,
@@ -578,7 +581,8 @@ fn create_app(
         login_page,
         selected_server,
         navigate: Rc::new(|_, _, _| {}),
-        play: Rc::new(|_, _, _| {}),
+        play: Rc::new(|_| {}),
+        play_slot: TaskSlot::new(),
         search_view,
         search_page,
         nav_entries: Vec::new(),
@@ -628,6 +632,7 @@ fn wire_header_controls(app: &AppRef, shell: &NavigationShell) {
             let Some(rc) = weak.upgrade() else {
                 return;
             };
+            rc.borrow().play_slot.cancel();
             let nav = rc.borrow().nav.clone();
             if !nav.pop() {
                 rc.borrow_mut().open_accounts();
@@ -785,6 +790,7 @@ impl App {
     }
 
     fn remove_nav_entry(&mut self, page: &adw::NavigationPage) {
+        self.play_slot.cancel();
         let before = self.nav_entries.len();
         self.nav_entries.retain(|entry| entry.page() != page);
         self.sync_chrome_palette();
@@ -1035,12 +1041,14 @@ impl App {
     }
 
     fn select_home(&mut self) {
+        self.play_slot.cancel();
         self.set_root_tab("home");
         self.root_page.set_title("Home");
         self.nav_to_root();
     }
 
     fn open_search(&mut self) {
+        self.play_slot.cancel();
         self.nav_to_root();
         self.nav.push(&self.search_page);
         self.search_view.focus();
@@ -1262,6 +1270,7 @@ impl App {
     }
 
     fn select_library(&mut self, id: &str, name: &str) {
+        self.play_slot.cancel();
         self.ensure_library_page(id, name, "inode-directory-symbolic");
         if let Some(view) = self.library_views.get(id) {
             view.load(id, name);
@@ -1271,11 +1280,55 @@ impl App {
         self.nav_to_root();
     }
 
-    fn open_item(&mut self, id: &str, name: &str, item_type: &str) {
-        self.open_item_with_play(id, name, item_type, false);
+    fn play_item(&mut self, item: BaseItemDto) {
+        let Some(item_id) = item.id.clone().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let item_type = item.item_type();
+        if matches!(item_type, "CollectionFolder" | "Folder" | "BoxSet") {
+            let name = item.name.clone().unwrap_or_default();
+            self.open_item(&item_id, &name, item_type);
+            return;
+        }
+
+        let request = PlaybackRequest {
+            item_id,
+            item: Some(item),
+            auto_resume: true,
+            play_whole_series: self.config.play_whole_series,
+            ..Default::default()
+        };
+        let playback = self.playback.clone();
+        let toast_weak = self.toast.downgrade();
+        self.play_slot.spawn_with(
+            &self.api,
+            move |api, session, generation| async move {
+                if api.generation() != generation {
+                    return Ok(());
+                }
+                let prepared =
+                    playback::prepare_item_playback_with(&api, &session, generation, request)
+                        .await?;
+                if api.generation() != generation {
+                    return Ok(());
+                }
+                playback
+                    .play_prepared_with(&api, session, generation, prepared)
+                    .await
+            },
+            move |_, result| {
+                if let Err(err) = result {
+                    eprintln!("direct card playback error: {err:#}");
+                    if let Some(toast) = toast_weak.upgrade() {
+                        toast.add_toast(adw::Toast::new(&format!("{err:#}")));
+                    }
+                }
+            },
+        );
     }
 
-    fn open_item_with_play(&mut self, id: &str, name: &str, item_type: &str, play: bool) {
+    fn open_item(&mut self, id: &str, name: &str, item_type: &str) {
+        self.play_slot.cancel();
         if item_type == "Episode" {
             let play_whole_series = self.config.play_whole_series;
             if let Some(visible) = self.nav.visible_page() {
@@ -1291,11 +1344,7 @@ impl App {
                 {
                     page.set_title(name);
                     view.set_play_whole_series(play_whole_series);
-                    if play {
-                        view.load_and_play(id, name);
-                    } else {
-                        view.load(id, name);
-                    }
+                    view.load(id, name);
                     *item_id = id.to_string();
                     *item_name = name.to_string();
                     return;
@@ -1315,11 +1364,7 @@ impl App {
                     .build();
                 self.watch_page_palette(&page, view.palette_page());
                 self.nav.push(&page);
-                if play {
-                    view.load_and_play(id, name);
-                } else {
-                    view.load(id, name);
-                }
+                view.load(id, name);
                 self.nav_entries.push(NavEntry::Series {
                     page,
                     view,
@@ -1383,11 +1428,7 @@ impl App {
                     .build();
                 self.watch_page_palette(&page, view.palette_page());
                 self.nav.push(&page);
-                if play {
-                    view.load_and_play(id, name);
-                } else {
-                    view.load(id, name);
-                }
+                view.load(id, name);
                 self.nav_entries.push(NavEntry::Detail {
                     page,
                     view,
@@ -1400,6 +1441,7 @@ impl App {
     }
 
     fn stop_playback(&self) {
+        self.play_slot.cancel();
         let playback = self.playback.clone();
         runtime().spawn(async move {
             playback.stop().await;
@@ -1817,10 +1859,9 @@ fn wire_app(app: &AppRef) {
 
         let play: Play = {
             let weak = Rc::downgrade(app);
-            Rc::new(move |id, name, item_type| {
+            Rc::new(move |item| {
                 if let Some(rc) = weak.upgrade() {
-                    rc.borrow_mut()
-                        .open_item_with_play(&id, &name, &item_type, true);
+                    rc.borrow_mut().play_item(item);
                 }
             })
         };
@@ -2037,5 +2078,119 @@ mod ui_mode_tests {
                 _ => panic!("expected Detail nav entry after switching back"),
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn card_play_routes_directly_without_pushing_views() {
+        use crate::api::session_contract_tests::{read_request, respond};
+        use std::sync::{Arc, Mutex};
+
+        if std::env::var_os("PLENKA_DIRECT_PLAY_CHILD").is_none() {
+            let root =
+                std::env::temp_dir().join(format!("plenka-direct-play-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir(&root).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "ui::app::ui_mode_tests::card_play_routes_directly_without_pushing_views",
+                    "--ignored",
+                ])
+                .env("PLENKA_DIRECT_PLAY_CHILD", "1")
+                .env("XDG_CONFIG_HOME", &root)
+                .env("XDG_CACHE_HOME", &root)
+                .env("NO_PROXY", "127.0.0.1,localhost")
+                .env("no_proxy", "127.0.0.1,localhost")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        adw::init().unwrap();
+        let listener = runtime()
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = seen.clone();
+        let server = runtime().spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let seen_srv = seen_srv.clone();
+                tokio::spawn(async move {
+                    let req = read_request(&mut socket).await;
+                    seen_srv.lock().unwrap().push(format!("{} {}", req.method, req.target));
+                    if req.target.starts_with("/Shows/NextUp?") {
+                        respond(
+                            &mut socket,
+                            r#"{"Items":[{"Id":"ep-1","Name":"Pilot","Type":"Episode","SeriesId":"s1","SeasonId":"sn1"}]}"#,
+                        )
+                        .await;
+                    } else {
+                        respond(&mut socket, "{}").await;
+                    }
+                });
+            }
+        });
+
+        let app = adw::Application::builder()
+            .application_id("org.example.plenka.direct_play_test")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        let app_ref = build_views(&app);
+        {
+            let a = app_ref.borrow();
+            let mut session = a.api.snapshot();
+            session.base_url = base;
+            session.user_id = Some("user-a".into());
+            session.token = Some("token-a".into());
+            a.api.set_session(session);
+        }
+        settle();
+
+        let wait_for = |needle: &str| {
+            let (deadline, ctx) = (
+                Instant::now() + Duration::from_secs(5),
+                glib::MainContext::default(),
+            );
+            while Instant::now() < deadline {
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+                if seen.lock().unwrap().iter().any(|r| r == needle) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("timed out waiting for {needle}");
+        };
+
+        for (json, expected, rtts) in [
+            (
+                r#"{"Id":"m1","Name":"Dune","Type":"Movie"}"#,
+                "POST /Items/m1/PlaybackInfo",
+                1,
+            ),
+            (
+                r#"{"Id":"s1","Name":"Andor","Type":"Series"}"#,
+                "POST /Items/ep-1/PlaybackInfo",
+                2,
+            ),
+        ] {
+            seen.lock().unwrap().clear();
+            app_ref
+                .borrow_mut()
+                .play_item(serde_json::from_str(json).unwrap());
+            wait_for(expected);
+            assert!(app_ref.borrow().nav_entries.is_empty());
+            assert_eq!(seen.lock().unwrap().len(), rtts);
+        }
+        server.abort();
     }
 }

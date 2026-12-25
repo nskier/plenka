@@ -20,8 +20,7 @@ use self::models::*;
 use crate::config::{CLIENT_NAME, CLIENT_VERSION, DEVICE_NAME};
 
 pub const FIELD_INFO: &str = "Overview,ParentId,PrimaryImageAspectRatio";
-pub const FIELD_DETAIL: &str =
-    "MediaSources,MediaStreams,Overview,Trickplay,Studios,Genres,ParentId,PrimaryImageAspectRatio";
+pub const FIELD_DETAIL: &str = "MediaSources,MediaStreams,Overview,Chapters,Trickplay,Studios,Genres,ParentId,PrimaryImageAspectRatio";
 pub const FIELD_PLAYBACK: &str = "MediaSources,MediaStreams,Trickplay,SeriesId,SeasonId,SeriesName,IndexNumber,ParentIndexNumber";
 
 const IMAGE_TYPES_LIST: &str = "Primary,Thumb";
@@ -812,11 +811,21 @@ impl Api {
 
     pub async fn item(&self, item_id: &str, fields: &str) -> Result<BaseItemDto> {
         let (session, generation) = self.snapshot_with_generation();
-        let user_id = encode_path_segment(require_user_id(&session)?);
+        self.item_with(&session, generation, item_id, fields).await
+    }
+
+    pub async fn item_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        item_id: &str,
+        fields: &str,
+    ) -> Result<BaseItemDto> {
+        let user_id = encode_path_segment(require_user_id(session)?);
         let item_id = encode_path_segment(item_id);
         let mut item = self
             .send_authed(
-                &session,
+                session,
                 Some(generation),
                 Method::GET,
                 &format!("/Users/{user_id}/Items/{item_id}"),
@@ -940,6 +949,96 @@ impl Api {
             .await
             .context("parsing next up")?;
         Ok(result.items.unwrap_or_default())
+    }
+
+    async fn query_items_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        path: &str,
+        query: &[(&str, &str)],
+        ctx: &str,
+    ) -> Result<Vec<BaseItemDto>> {
+        let result: QueryResult<BaseItemDto> = self
+            .send_authed(
+                session,
+                Some(generation),
+                Method::GET,
+                path,
+                |r| r.query(query),
+                ctx,
+            )
+            .await?
+            .json()
+            .await
+            .with_context(|| ctx.to_string())?;
+        Ok(result.items.unwrap_or_default())
+    }
+
+    pub async fn next_up_for_series_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        series_id: &str,
+        limit: u32,
+    ) -> Result<Vec<BaseItemDto>> {
+        let limit_str = limit.to_string();
+        self.query_items_with(
+            session,
+            generation,
+            "/Shows/NextUp",
+            &[
+                ("UserId", require_user_id(session)?),
+                ("SeriesId", series_id),
+                ("Limit", &limit_str),
+                ("Fields", "Trickplay"),
+                ("EnableUserData", "true"),
+            ],
+            "fetching series next up",
+        )
+        .await
+    }
+
+    pub async fn first_episode_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        parent_id: &str,
+        recursive: bool,
+        unplayed_only: bool,
+    ) -> Result<Option<BaseItemDto>> {
+        let user_id = encode_path_segment(require_user_id(session)?);
+        let sort = if recursive {
+            "ParentIndexNumber,IndexNumber"
+        } else {
+            "IndexNumber"
+        };
+        let mut query = vec![
+            ("ParentId", parent_id),
+            ("IncludeItemTypes", "Episode"),
+            ("SortBy", sort),
+            ("SortOrder", "Ascending"),
+            ("Limit", "1"),
+            ("Fields", "Trickplay"),
+            ("EnableUserData", "true"),
+        ];
+        if recursive {
+            query.push(("Recursive", "true"));
+        }
+        if unplayed_only {
+            query.push(("Filters", "IsUnplayed"));
+        }
+        Ok(self
+            .query_items_with(
+                session,
+                generation,
+                &format!("/Users/{user_id}/Items"),
+                &query,
+                "fetching first episode",
+            )
+            .await?
+            .into_iter()
+            .next())
     }
 
     pub async fn seasons(&self, series_id: &str) -> Result<Vec<BaseItemDto>> {
@@ -1323,6 +1422,49 @@ impl Api {
         Ok(bytes)
     }
 
+    pub async fn chapter_image_bytes_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        item_id: &str,
+        chapter_index: usize,
+        tag: Option<&str>,
+        max_width: u32,
+    ) -> Result<Vec<u8>> {
+        let width = max_width.to_string();
+        let mut query = vec![("maxWidth", width.as_str())];
+        if let Some(t) = tag.filter(|t| !t.is_empty()) {
+            query.push(("tag", t));
+        }
+        Ok(self
+            .send_authed(
+                session,
+                Some(generation),
+                Method::GET,
+                &format!(
+                    "/Items/{}/Images/Chapter/{chapter_index}",
+                    encode_path_segment(item_id)
+                ),
+                |req| req.query(&query),
+                "fetching chapter image",
+            )
+            .await?
+            .bytes()
+            .await?
+            .to_vec())
+    }
+
+    pub fn trickplay_tile_path(
+        item_id: &str,
+        media_source_id: &str,
+        width: i64,
+        tile_index: i64,
+    ) -> String {
+        let item_id = encode_path_segment(item_id);
+        let source_id = encode_path_segment(media_source_id);
+        format!("/Videos/{item_id}/Trickplay/{width}/{tile_index}.jpg?MediaSourceId={source_id}")
+    }
+
     /// Fetch raw bytes from an arbitrary endpoint (used for trickplay tiles).
     pub async fn get_bytes(&self, path: &str) -> Result<Bytes> {
         let (session, generation) = self.snapshot_with_generation();
@@ -1367,7 +1509,7 @@ fn sanitize_header_param(value: &str) -> String {
         .collect()
 }
 
-fn encode_path_segment(segment: &str) -> String {
+pub(crate) fn encode_path_segment(segment: &str) -> String {
     if segment == "." || segment == ".." {
         return segment.replace('.', "%2E");
     }

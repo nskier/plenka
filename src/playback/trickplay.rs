@@ -14,11 +14,12 @@ use zune_jpeg::zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
 
 use crate::api::{models::TrickplayInfo, Api, Session};
+use crate::ui::cache::{self, CacheScope};
 
 use super::ipc;
 
 pub const TRICKPLAY_WINDOW_BYTES: usize = 50 * 1024 * 1024;
-pub const TRICKPLAY_MICROBATCHES: i64 = 10;
+pub const TRICKPLAY_MAX_WINDOW_TILES: i64 = 3;
 pub const TRICKPLAY_TILE_CACHE_SIZE: usize = 16;
 pub const TRICKPLAY_TILE_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const TRICKPLAY_FETCH_CONCURRENCY: usize = 4;
@@ -43,8 +44,9 @@ pub struct TrickplayWindow {
     pub interval: i64,
     pub width: i64,
     pub height: i64,
-    pub microbatch_frames: i64,
-    pub focus_microbatch: i64,
+    pub safe_first: i64,
+    pub safe_last: i64,
+    pub frames_per_tile: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -54,28 +56,33 @@ pub struct TrickplayTarget {
     pub info: TrickplayInfo,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TrickplayTileKey {
+    pub item_id: String,
+    pub media_source_id: String,
+    pub width: i64,
+    pub tile_index: i64,
+}
+
 #[derive(Default)]
 pub struct TrickplayTileCache {
-    entries: VecDeque<(i64, Bytes)>,
+    entries: VecDeque<(TrickplayTileKey, Bytes)>,
 }
 
 impl TrickplayTileCache {
-    pub fn get(&mut self, index: i64) -> Option<Bytes> {
-        let position = self
-            .entries
-            .iter()
-            .position(|(cached, _)| *cached == index)?;
+    pub fn get(&mut self, key: &TrickplayTileKey) -> Option<Bytes> {
+        let position = self.entries.iter().position(|(cached, _)| cached == key)?;
         let entry = self.entries.remove(position)?;
         let data = entry.1.clone();
         self.entries.push_back(entry);
         Some(data)
     }
 
-    pub fn insert(&mut self, index: i64, data: Bytes) {
+    pub fn insert(&mut self, key: TrickplayTileKey, data: Bytes) {
         if data.len() > TRICKPLAY_TILE_CACHE_BYTES {
             return;
         }
-        if let Some(pos) = self.entries.iter().position(|(cached, _)| *cached == index) {
+        if let Some(pos) = self.entries.iter().position(|(cached, _)| cached == &key) {
             self.entries.remove(pos);
         }
         while self.entries.len() >= TRICKPLAY_TILE_CACHE_SIZE
@@ -91,11 +98,11 @@ impl TrickplayTileCache {
                 break;
             }
         }
-        self.entries.push_back((index, data));
+        self.entries.push_back((key, data));
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrickplayGeometry {
     pub width: i64,
     pub height: i64,
@@ -107,15 +114,14 @@ pub struct TrickplayGeometry {
     pub frames_per_tile: i64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrickplayWindowPlan {
     pub first: i64,
     pub count: i64,
     pub first_tile: i64,
     pub last_tile: i64,
-    pub center_tile: i64,
-    pub microbatch_frames: i64,
-    pub focus_microbatch: i64,
+    pub safe_first: i64,
+    pub safe_last: i64,
 }
 
 pub fn trickplay_geometry(info: &TrickplayInfo) -> Result<TrickplayGeometry> {
@@ -160,29 +166,78 @@ pub fn trickplay_geometry(info: &TrickplayInfo) -> Result<TrickplayGeometry> {
     })
 }
 
-pub fn trickplay_window_plan(geometry: TrickplayGeometry, seconds: f64) -> TrickplayWindowPlan {
-    let center = ((seconds.max(0.0) * 1000.0) as i64 / geometry.interval).min(geometry.total - 1);
-    let microbatch_frames = ((TRICKPLAY_WINDOW_BYTES / TRICKPLAY_MICROBATCHES as usize)
-        / geometry.frame_bytes)
-        .max(1) as i64;
-    let window_frames = (microbatch_frames * TRICKPLAY_MICROBATCHES).min(geometry.total);
-    let total_microbatches = (geometry.total + microbatch_frames - 1) / microbatch_frames;
-    let window_microbatches = (window_frames + microbatch_frames - 1) / microbatch_frames;
-    let focus_microbatch = center / microbatch_frames;
-    let first_microbatch = (focus_microbatch - TRICKPLAY_MICROBATCHES / 2)
-        .max(0)
-        .min(total_microbatches - window_microbatches);
-    let first = first_microbatch * microbatch_frames;
-    let count = window_frames.min(geometry.total - first);
+fn compute_safe_range(first: i64, count: i64, total: i64, frames_per_tile: i64) -> (i64, i64) {
+    let last = (first + count - 1).max(first);
+    let edge_margin = if count < 4 {
+        0
+    } else {
+        (frames_per_tile / 4).clamp(1, count / 4)
+    };
+    let safe_first = if first <= 0 {
+        0
+    } else {
+        (first + edge_margin).min(last)
+    };
+    let safe_last = if first + count >= total {
+        (total - 1).max(safe_first)
+    } else {
+        (last - edge_margin).max(safe_first)
+    };
+    (safe_first, safe_last)
+}
 
+/// Plan either a minimal 1-tile window (`expanded == false`) for 1-RTT first
+/// hover or a tile-aligned sliding window (`expanded == true`) with an interior
+/// safe zone to avoid rebuilding the memfd on small scrub steps.
+pub fn window_plan(
+    geometry: TrickplayGeometry,
+    seconds: f64,
+    expanded: bool,
+) -> TrickplayWindowPlan {
+    let center =
+        ((seconds.max(0.0) * 1000.0) as i64 / geometry.interval).clamp(0, geometry.total - 1);
+    let max_frames = (TRICKPLAY_WINDOW_BYTES / geometry.frame_bytes).max(1) as i64;
+    let cursor_tile = center / geometry.frames_per_tile;
+    let (first_tile, last_tile, first, count) =
+        if !expanded || geometry.frames_per_tile > max_frames {
+            let start = cursor_tile * geometry.frames_per_tile;
+            let len = geometry.frames_per_tile.min(geometry.total - start);
+            let count = len.min(max_frames);
+            let first = if len <= max_frames {
+                start
+            } else {
+                (center - count / 2).clamp(start, start + len - count)
+            };
+            (cursor_tile, cursor_tile, first, count)
+        } else {
+            let total_tiles =
+                (geometry.total + geometry.frames_per_tile - 1) / geometry.frames_per_tile;
+            let tiles = (max_frames / geometry.frames_per_tile)
+                .clamp(1, TRICKPLAY_MAX_WINDOW_TILES)
+                .min(total_tiles);
+            let first_tile = match tiles {
+                1 => cursor_tile,
+                2 if (center - cursor_tile * geometry.frames_per_tile) * 2
+                    < geometry.frames_per_tile =>
+                {
+                    (cursor_tile - 1).clamp(0, total_tiles - 2)
+                }
+                2 => cursor_tile.clamp(0, total_tiles - 2),
+                _ => (cursor_tile - tiles / 2).clamp(0, total_tiles - tiles),
+            };
+            let first = first_tile * geometry.frames_per_tile;
+            let count = (tiles * geometry.frames_per_tile).min(geometry.total - first);
+            (first_tile, first_tile + tiles - 1, first, count)
+        };
+    let (safe_first, safe_last) =
+        compute_safe_range(first, count, geometry.total, geometry.frames_per_tile);
     TrickplayWindowPlan {
         first,
         count,
-        first_tile: first / geometry.frames_per_tile,
-        last_tile: (first + count - 1) / geometry.frames_per_tile,
-        center_tile: center / geometry.frames_per_tile,
-        microbatch_frames,
-        focus_microbatch,
+        first_tile,
+        last_tile,
+        safe_first,
+        safe_last,
     }
 }
 
@@ -409,8 +464,8 @@ mod platform {
                     format!("@{target_fd}"),
                     window.first.to_string(),
                     window.total.to_string(),
-                    window.microbatch_frames.to_string(),
-                    window.focus_microbatch.to_string(),
+                    window.safe_first.to_string(),
+                    window.safe_last.to_string(),
                 ],
             };
             if commands.send(command).await.is_err() {
@@ -544,19 +599,80 @@ struct DecodedTile {
     stride: usize,
 }
 
+/// Publish trickplay metadata to `thumbfast.lua` so `uosc` knows seek previews
+/// are available without downloading or decoding any mosaic tiles at startup.
+pub async fn send_trickplay_info(
+    commands: &mpsc::Sender<ipc::MpvCommand>,
+    info: &TrickplayInfo,
+) -> Result<()> {
+    let geometry = trickplay_geometry(info)?;
+    let _ = commands
+        .send(ipc::MpvCommand::ScriptMessageTo {
+            target: "thumbfast".into(),
+            args: vec![
+                "jellyfin-trickplay-info".to_string(),
+                geometry.interval.to_string(),
+                geometry.width.to_string(),
+                geometry.height.to_string(),
+                geometry.total.to_string(),
+                geometry.frames_per_tile.to_string(),
+            ],
+        })
+        .await;
+    Ok(())
+}
+
+/// Fetch a compressed trickplay JPEG tile via account-scoped disk cache
+/// (`CacheScope`, `"trickplay"` namespace) before falling back to HTTP.
+pub async fn fetch_cached_tile_bytes(
+    api: &Api,
+    session: &Session,
+    session_generation: u64,
+    item_id: &str,
+    media_source_id: &str,
+    width: i64,
+    tile_index: i64,
+) -> Result<Bytes> {
+    let scope = CacheScope::from_session(session);
+    let width_key = width.to_string();
+    let tile_key = tile_index.to_string();
+    let key_parts = [
+        item_id,
+        media_source_id,
+        width_key.as_str(),
+        tile_key.as_str(),
+    ];
+    if let Some(scope) = scope.as_ref() {
+        if let Some(bytes) = cache::read_bytes(scope, "trickplay", &key_parts, "jpg").await {
+            return Ok(bytes);
+        }
+    }
+    let path = Api::trickplay_tile_path(item_id, media_source_id, width, tile_index);
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(10),
+        api.get_bytes_with(session, session_generation, &path),
+    )
+    .await
+    .context("timed out fetching trickplay tile")?
+    .context("fetching trickplay tile")?;
+    if let Some(scope) = scope.as_ref() {
+        cache::write_bytes(scope, "trickplay", &key_parts, "jpg", bytes.clone()).await;
+    }
+    Ok(bytes)
+}
+
 #[allow(clippy::too_many_arguments)]
-pub async fn build_trickplay_window(
+pub async fn build_trickplay_window_for_plan(
     api: &Api,
     session: &Session,
     session_generation: u64,
     target: &TrickplayTarget,
-    seconds: f64,
+    geometry: TrickplayGeometry,
+    plan: TrickplayWindowPlan,
     previous: Option<&TrickplayWindow>,
     tile_cache: &Arc<tokio::sync::Mutex<TrickplayTileCache>>,
     memfd_target: Option<DirectMemfdTarget>,
 ) -> Result<TrickplayWindow> {
-    let geometry = trickplay_geometry(&target.info)?;
-    let plan = trickplay_window_plan(geometry, seconds);
     let TrickplayGeometry {
         width,
         height,
@@ -571,9 +687,8 @@ pub async fn build_trickplay_window(
         count,
         first_tile,
         last_tile,
-        center_tile,
-        microbatch_frames,
-        focus_microbatch,
+        safe_first,
+        safe_last,
     } = plan;
     let output_bytes = usize::try_from(count)
         .ok()
@@ -616,6 +731,7 @@ pub async fn build_trickplay_window(
             s < e && overlap_bounds.is_none_or(|(ov_s, ov_e)| s < ov_s || e > ov_e)
         })
         .collect();
+    let center_tile = (first_tile + last_tile) / 2;
     needed_tiles.sort_by_key(|&tile_index| ((tile_index - center_tile).abs(), tile_index));
 
     #[cfg(target_os = "linux")]
@@ -702,22 +818,28 @@ pub async fn build_trickplay_window(
             let tile_cache = Arc::clone(tile_cache);
             let tx = tile_tx.clone();
             let cancel_flag = Arc::clone(&cancel);
-            let path = format!(
-                "/Videos/{item_id}/Trickplay/{width}/{tile_index}.jpg?MediaSourceId={media_source_id}"
-            );
+            let key = TrickplayTileKey {
+                item_id: item_id.clone(),
+                media_source_id: media_source_id.clone(),
+                width,
+                tile_index,
+            };
             async move {
-                let cached = tile_cache.lock().await.get(tile_index);
+                let cached = tile_cache.lock().await.get(&key);
                 let tile = match cached {
                     Some(tile) => tile,
                     None => {
-                        let bytes = tokio::time::timeout(
-                            Duration::from_secs(10),
-                            api.get_bytes_with(session, session_generation, &path),
+                        let bytes = fetch_cached_tile_bytes(
+                            api,
+                            session,
+                            session_generation,
+                            &key.item_id,
+                            &key.media_source_id,
+                            width,
+                            tile_index,
                         )
-                        .await
-                        .context("timed out fetching trickplay tile")?
-                        .context("fetching trickplay tile")?;
-                        tile_cache.lock().await.insert(tile_index, bytes.clone());
+                        .await?;
+                        tile_cache.lock().await.insert(key, bytes.clone());
                         bytes
                     }
                 };
@@ -749,12 +871,21 @@ pub async fn build_trickplay_window(
         interval,
         width,
         height,
-        microbatch_frames,
-        focus_microbatch,
+        safe_first,
+        safe_last,
+        frames_per_tile,
     })
 }
 
 impl TrickplayWindow {
+    pub fn covers(&self, seconds: f64) -> bool {
+        if self.interval <= 0 || self.total <= 0 {
+            return false;
+        }
+        let frame = ((seconds.max(0.0) * 1000.0) as i64 / self.interval).clamp(0, self.total - 1);
+        frame >= self.first && frame < self.first + self.count
+    }
+
     fn frame_bytes_matches(&self, frame_bytes: usize) -> bool {
         usize::try_from(self.width)
             .ok()
@@ -888,42 +1019,35 @@ pub struct TrickplayFetchRequest {
     pub session: Session,
     pub session_generation: u64,
     pub target: TrickplayTarget,
-    pub seconds: f64,
+    pub geometry: TrickplayGeometry,
+    pub plan: TrickplayWindowPlan,
     pub previous: Option<TrickplayWindow>,
     pub tile_cache: Arc<tokio::sync::Mutex<TrickplayTileCache>>,
     pub memfd_target: Option<DirectMemfdTarget>,
     pub generation: u64,
     pub debounce: bool,
-    pub tx: mpsc::Sender<(u64, Result<TrickplayWindow>)>,
 }
 
-pub fn fetch_trickplay_window(req: TrickplayFetchRequest) -> tokio::task::JoinHandle<()> {
+pub fn fetch_trickplay_window(
+    req: TrickplayFetchRequest,
+) -> tokio::task::JoinHandle<Result<TrickplayWindow>> {
     tokio::spawn(async move {
         if req.debounce {
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
-        let result = build_trickplay_window(
+        build_trickplay_window_for_plan(
             &req.api,
             &req.session,
             req.session_generation,
             &req.target,
-            req.seconds,
+            req.geometry,
+            req.plan,
             req.previous.as_ref(),
             &req.tile_cache,
             req.memfd_target,
         )
-        .await;
-        let _ = req.tx.send((req.generation, result)).await;
+        .await
     })
-}
-
-#[cfg(test)]
-pub(crate) fn window_covers(window: &TrickplayWindow, seconds: f64) -> bool {
-    if window.interval <= 0 || window.total <= 0 {
-        return false;
-    }
-    let frame = ((seconds.max(0.0) * 1000.0) as i64 / window.interval).min(window.total - 1);
-    frame >= window.first && frame < window.first + window.count
 }
 
 #[cfg(test)]
@@ -957,8 +1081,9 @@ mod tests {
             interval: 10_000,
             width: 320,
             height: 180,
-            microbatch_frames: 10,
-            focus_microbatch: 4,
+            safe_first: first,
+            safe_last: (first + count - 1).max(first),
+            frames_per_tile: 100,
         }
     }
 
@@ -1134,67 +1259,137 @@ mod tests {
     #[test]
     fn trickplay_window_tracks_cursor_microbatches() {
         let window = sample_window(20, 50, 0);
-
-        assert!(window_covers(&window, 200.0));
-        assert!(window_covers(&window, 690.0));
-        assert!(!window_covers(&window, 700.0));
+        assert!(window.covers(200.0) && window.covers(690.0) && !window.covers(700.0));
     }
 
     #[test]
     fn trickplay_tile_cache_obeys_its_memory_limit() {
         let mut cache = TrickplayTileCache::default();
-        cache.insert(1, Bytes::from(vec![0; 3 * 1024 * 1024]));
-        cache.insert(2, Bytes::from(vec![0; 3 * 1024 * 1024]));
-        cache.insert(3, Bytes::from(vec![0; 3 * 1024 * 1024]));
+        let key = |tile_index: i64| TrickplayTileKey {
+            item_id: "item-1".into(),
+            media_source_id: "src-1".into(),
+            width: 320,
+            tile_index,
+        };
+        cache.insert(key(1), Bytes::from(vec![0; 3 * 1024 * 1024]));
+        cache.insert(key(2), Bytes::from(vec![0; 3 * 1024 * 1024]));
+        cache.insert(key(3), Bytes::from(vec![0; 3 * 1024 * 1024]));
 
-        assert!(cache.get(1).is_none());
-        assert!(cache.get(2).is_some());
-        assert!(cache.get(3).is_some());
+        assert!(cache.get(&key(1)).is_none());
+        assert!(cache.get(&key(2)).is_some());
+        assert!(cache.get(&key(3)).is_some());
     }
 
     #[test]
-    fn trickplay_window_moves_one_microbatch_at_a_time() {
-        let geometry = trickplay_geometry(&TrickplayInfo {
+    fn trickplay_single_tile_and_expanded_windows_avoid_thrashing_and_clamp_edges() {
+        let info = |tile_count, thumbnail_count| TrickplayInfo {
             width: Some(320),
             height: Some(180),
             interval: Some(10_000),
             tile_width: Some(10),
             tile_height: Some(10),
-            tile_count: Some(10),
-            thumbnail_count: Some(1_000),
+            tile_count: Some(tile_count),
+            thumbnail_count: Some(thumbnail_count),
             bandwidth: None,
-        })
-        .unwrap();
-        let first = trickplay_window_plan(geometry, 2_200.0);
-        let next = trickplay_window_plan(geometry, 2_420.0);
-
-        assert_eq!(next.first - first.first, first.microbatch_frames);
+        };
+        let geom = trickplay_geometry(&info(10, 1_000)).unwrap();
+        let single = window_plan(geom, 2_250.0, false);
         assert_eq!(
-            first.count,
-            first.microbatch_frames * TRICKPLAY_MICROBATCHES
+            (
+                single.first_tile,
+                single.last_tile,
+                single.first,
+                single.count
+            ),
+            (2, 2, 200, 100)
         );
-        assert!(first.count as usize * geometry.frame_bytes <= TRICKPLAY_WINDOW_BYTES);
+        let right = window_plan(geom, 1_750.0, true);
+        assert_eq!(
+            (right.first, right.count, right.safe_first, right.safe_last),
+            (100, 200, 125, 274)
+        );
+        assert!(right.count as usize * geom.frame_bytes <= TRICKPLAY_WINDOW_BYTES);
+        let left = window_plan(geom, 1_240.0, true);
+        assert_eq!((left.first, left.count), (0, 200));
+        assert!(124 >= left.safe_first && 124 <= left.safe_last);
+
+        let short = trickplay_geometry(&info(2, 123)).unwrap();
+        let start = window_plan(short, 0.0, true);
+        assert_eq!(
+            (start.first, start.count, start.safe_first, start.safe_last),
+            (0, 123, 0, 122)
+        );
+        assert_eq!(window_plan(short, 100_000.0, true).safe_last, 122);
     }
 
-    #[test]
-    fn trickplay_window_clamps_to_media_edges() {
-        let geometry = trickplay_geometry(&TrickplayInfo {
-            width: Some(320),
-            height: Some(180),
-            interval: Some(10_000),
-            tile_width: Some(10),
-            tile_height: Some(10),
-            tile_count: Some(2),
-            thumbnail_count: Some(123),
-            bandwidth: None,
-        })
-        .unwrap();
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn trickplay_tiles_persist_to_account_scoped_disk_cache_and_isolate_accounts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
 
-        let start = trickplay_window_plan(geometry, 0.0);
-        let end = trickplay_window_plan(geometry, 100_000.0);
-        assert_eq!(start.first, 0);
-        assert!(end.first + end.count <= geometry.total);
-        assert!(end.focus_microbatch >= start.focus_microbatch);
+        let _env_guard = crate::ui::cache::CACHE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let item_id = format!("tp-disk-{}", std::process::id());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let fetches_srv = fetches.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let _ = crate::api::session_contract_tests::read_request(&mut s).await;
+                fetches_srv.fetch_add(1, Ordering::SeqCst);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    GRAYSCALE_4X4_JPEG.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(GRAYSCALE_4X4_JPEG).await;
+            }
+        });
+
+        let (api, _) = Api::new(crate::api::Client::new(&base, "device".into()));
+        let mut session_a = api.snapshot();
+        session_a.user_id = Some("alice".into());
+        session_a.token = Some("secret-alice-token".into());
+        api.set_session(session_a.clone());
+        let gen_a = api.generation();
+        let path_a = CacheScope::from_session(&session_a).unwrap().path(
+            "trickplay",
+            &[&item_id, "s1", "2", "0"],
+            "jpg",
+        );
+        let _ = std::fs::remove_file(&path_a);
+
+        assert_eq!(
+            fetch_cached_tile_bytes(&api, &session_a, gen_a, &item_id, "s1", 2, 0)
+                .await
+                .unwrap(),
+            GRAYSCALE_4X4_JPEG
+        );
+        assert!(path_a.exists() && !path_a.to_string_lossy().contains("secret-alice-token"));
+        fetch_cached_tile_bytes(&api, &session_a, gen_a, &item_id, "s1", 2, 0)
+            .await
+            .unwrap();
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+        let mut session_b = session_a;
+        session_b.user_id = Some("bob".into());
+        api.set_session(session_b.clone());
+        let path_b = CacheScope::from_session(&session_b).unwrap().path(
+            "trickplay",
+            &[&item_id, "s1", "2", "0"],
+            "jpg",
+        );
+        let _ = std::fs::remove_file(&path_b);
+        fetch_cached_tile_bytes(&api, &session_b, api.generation(), &item_id, "s1", 2, 0)
+            .await
+            .unwrap();
+        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+        server.abort();
+        let _ = std::fs::remove_file(path_a);
+        let _ = std::fs::remove_file(path_b);
     }
 
     #[cfg(target_os = "linux")]
@@ -1246,12 +1441,15 @@ mod tests {
         let mut buffers = create_trickplay_buffers().unwrap().unwrap();
         let (tx, mut rx) = mpsc::channel(4);
 
-        let w1 = build_trickplay_window(
+        let geom = trickplay_geometry(&target.info).unwrap();
+        let plan = window_plan(geom, 0.0, true);
+        let w1 = build_trickplay_window_for_plan(
             &api,
             &session,
             gen,
             &target,
-            0.0,
+            geom,
+            plan,
             None,
             &cache,
             Some(buffers.prepare_target()),
@@ -1268,20 +1466,23 @@ mod tests {
         let _ = rx.recv().await.unwrap();
         assert!(buffers.acknowledge(buffers.raw_fds()[0]).await.is_none());
 
-        let owned = build_trickplay_window(&api, &session, gen, &target, 0.0, None, &cache, None)
-            .await
-            .unwrap();
+        let owned = build_trickplay_window_for_plan(
+            &api, &session, gen, &target, geom, plan, None, &cache, None,
+        )
+        .await
+        .unwrap();
         let TrickplayWindowData::Owned(expected) = owned.data else {
             panic!("expected owned data");
         };
         assert_eq!(buffers.slot_bytes(0, expected.len()).await, *expected);
 
-        let w2 = build_trickplay_window(
+        let w2 = build_trickplay_window_for_plan(
             &api,
             &session,
             gen,
             &target,
-            0.0,
+            geom,
+            plan,
             Some(&w1),
             &cache,
             Some(buffers.prepare_target()),
