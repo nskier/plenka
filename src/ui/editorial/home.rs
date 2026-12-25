@@ -1,7 +1,6 @@
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use adw::gtk;
 use adw::gtk::prelude::*;
@@ -9,14 +8,16 @@ use adw::gtk::prelude::*;
 use super::media_page::{HeroTitle, MediaPage};
 use crate::api::models::BaseItemDto;
 use crate::api::Api;
-use crate::ui::card::{self, CardAspect, CardImageSource, CardOptions};
-use crate::ui::task::{TaskGroup, TaskGroupWeak, TaskSlot};
+use crate::ui::card;
+use crate::ui::home::{
+    populate_landscape_shelf, refresh_latest_shelves, scroll_step, spawn_slot_collection,
+    HomeItemsEvent, HomeLayoutState, LatestSpotlight, Shelf, CONTINUE_SECTION, NEXT_SECTION,
+};
+use crate::ui::task::{TaskGroup, TaskSlot};
 use crate::ui::{set_play_button_content, Navigate, Play};
 
 const LANDSCAPE_WIDTH: i32 = 340;
 const POSTER_WIDTH: i32 = 176;
-pub const CONTINUE_SECTION: &str = "continue-watching";
-pub const NEXT_SECTION: &str = "next-up";
 
 pub struct HomeView {
     pub widget: gtk::Box,
@@ -31,12 +32,31 @@ pub struct HomeView {
     shelf_tasks: TaskGroup,
 }
 
+type SpotlightEntry = Option<(&'static str, BaseItemDto)>;
+
 #[derive(Default)]
 struct SpotlightState {
     settled_mask: u8, // bit 0: Continue Watching, bit 1: Next Up
-    latest_remaining: Option<usize>,
-    best: Option<(u8, &'static str, Arc<BaseItemDto>)>,
-    committed: Option<u8>,
+    latest_known: bool,
+    latest_expected: HashSet<String>,
+    latest_settled: HashSet<String>,
+    latest_order: Vec<(String, BaseItemDto)>,
+    slots: [SpotlightEntry; 3],
+    rendered: SpotlightEntry,
+}
+
+impl SpotlightState {
+    fn latest_all_settled(&self) -> bool {
+        self.latest_known && self.latest_expected.is_subset(&self.latest_settled)
+    }
+
+    fn reset_latest(&mut self) {
+        self.latest_known = false;
+        self.latest_expected.clear();
+        self.latest_settled.clear();
+        self.latest_order.clear();
+        self.slots[2] = None;
+    }
 }
 
 #[derive(Clone)]
@@ -73,7 +93,21 @@ impl HeroSpotlight {
     }
 
     fn begin_refresh(&self) {
-        *self.state.borrow_mut() = SpotlightState::default();
+        let mut s = self.state.borrow_mut();
+        s.settled_mask = 0;
+        s.slots = [None, None, None];
+        s.reset_latest();
+    }
+
+    fn begin_user_data_refresh(&self) {
+        let mut s = self.state.borrow_mut();
+        s.settled_mask = 0;
+        s.slots[0] = None;
+        s.slots[1] = None;
+    }
+
+    fn begin_latest_refresh(&self) {
+        self.state.borrow_mut().reset_latest();
     }
 
     fn clear_display(&self) {
@@ -84,78 +118,130 @@ impl HeroSpotlight {
     }
 
     fn reset(&self) {
-        self.begin_refresh();
+        *self.state.borrow_mut() = SpotlightState::default();
         self.clear_display();
     }
 
-    fn set_latest_count(&self, api: &Api, count: usize) {
-        self.state.borrow_mut().latest_remaining = Some(count);
+    fn set_expected_latest(&self, api: &Api, expected: HashSet<String>) {
+        {
+            let mut s = self.state.borrow_mut();
+            s.latest_known = true;
+            s.latest_expected = expected;
+        }
         self.commit_if_ready(api);
     }
 
-    /// Record a shelf's result (0 = Continue Watching, 1 = Next Up, 2 = Latest)
-    /// and commit the winning spotlight once higher-priority shelves settle.
-    fn settle(
+    fn settle_priority(
         &self,
         api: &Api,
-        priority: u8,
+        priority: usize,
         kicker: &'static str,
-        items: Option<&[Arc<BaseItemDto>]>,
+        item: Option<&BaseItemDto>,
+        is_fresh: bool,
     ) {
+        if priority >= 2 {
+            return;
+        }
         {
             let mut s = self.state.borrow_mut();
-            if priority < 2 {
+            let valid = item
+                .filter(|i| i.id.as_deref().is_some_and(|id| !id.is_empty()))
+                .map(|i| (kicker, i.clone()));
+            if is_fresh {
                 s.settled_mask |= 1 << priority;
-            } else if let Some(rem) = s.latest_remaining.as_mut() {
-                *rem = rem.saturating_sub(1);
+                s.slots[priority] = valid;
+            } else if valid.is_some() {
+                s.slots[priority] = valid;
             }
-            if let Some(item) = items
-                .into_iter()
-                .flatten()
-                .find(|i| i.id.as_deref().is_some_and(|id| !id.is_empty()))
-            {
-                if s.best.as_ref().is_none_or(|(p, _, _)| priority < *p) {
-                    s.best = Some((priority, kicker, Arc::clone(item)));
+        }
+        self.commit_if_ready(api);
+    }
+
+    fn settle_latest(&self, api: &Api, view_id: &str, item: Option<&BaseItemDto>, is_fresh: bool) {
+        {
+            let mut s = self.state.borrow_mut();
+            if is_fresh {
+                s.latest_settled.insert(view_id.to_string());
+            }
+            let valid = item
+                .filter(|i| i.id.as_deref().is_some_and(|id| !id.is_empty()))
+                .cloned();
+            if let Some(pos) = s.latest_order.iter().position(|(id, _)| id == view_id) {
+                if let Some(next) = valid {
+                    s.latest_order[pos].1 = next;
+                } else if is_fresh {
+                    s.latest_order.remove(pos);
                 }
+            } else if let Some(next) = valid {
+                s.latest_order.push((view_id.to_string(), next));
             }
+            s.slots[2] = s
+                .latest_order
+                .first()
+                .map(|(_, item)| ("RECENTLY ADDED", item.clone()));
         }
         self.commit_if_ready(api);
     }
 
     fn commit_if_ready(&self, api: &Api) {
+        enum Action {
+            Render(&'static str, Box<BaseItemDto>),
+            Clear,
+            Wait,
+        }
         let action = {
             let mut s = self.state.borrow_mut();
-            if let Some((priority, kicker, item)) = s.best.clone() {
+            if let Some((priority, (kicker, item))) = s
+                .slots
+                .iter()
+                .enumerate()
+                .find_map(|(p, slot)| slot.clone().map(|v| (p, v)))
+            {
                 let needed = (1u8 << priority) - 1;
-                if (s.settled_mask & needed) == needed && s.committed.is_none_or(|c| priority < c) {
-                    s.committed = Some(priority);
-                    Some(Some((kicker, item)))
+                if (s.settled_mask & needed) == needed {
+                    if s.rendered
+                        .as_ref()
+                        .is_some_and(|(k, cur)| *k == kicker && cur.content_eq(&item))
+                    {
+                        Action::Wait
+                    } else {
+                        s.rendered = Some((kicker, item.clone()));
+                        Action::Render(kicker, Box::new(item))
+                    }
                 } else {
-                    None
+                    Action::Wait
                 }
-            } else if s.settled_mask == 0b11 && s.latest_remaining == Some(0) {
-                Some(None)
+            } else if s.settled_mask == 0b11 && s.latest_all_settled() {
+                if s.rendered.take().is_some() {
+                    Action::Clear
+                } else {
+                    Action::Wait
+                }
             } else {
-                None
+                Action::Wait
             }
         };
         match action {
-            Some(Some((kicker, item))) => self.apply_candidate(api, kicker, &item),
-            Some(None) => self.clear_display(),
-            None => {}
+            Action::Render(kicker, item) => self.render(api, kicker, &item),
+            Action::Clear => self.clear_display(),
+            Action::Wait => {}
         }
     }
 
-    fn apply_candidate(&self, api: &Api, kicker: &str, item: &Arc<BaseItemDto>) {
-        let item_type = item.item_type();
+    fn render(&self, api: &Api, kicker: &str, item: &BaseItemDto) {
+        let Some(id) = item.id.clone().filter(|id| !id.is_empty()) else {
+            return;
+        };
+
+        let item_type = item.item_type().to_string();
         let display_name = if item_type == "Episode" {
             item.series_name
-                .as_deref()
+                .clone()
                 .filter(|s| !s.is_empty())
-                .or(item.name.as_deref())
-                .unwrap_or("")
+                .or_else(|| item.name.clone())
+                .unwrap_or_default()
         } else {
-            item.name.as_deref().unwrap_or("")
+            item.name.clone().unwrap_or_default()
         };
 
         let subtitle = if item_type == "Episode" {
@@ -209,128 +295,16 @@ impl HeroSpotlight {
             });
 
         self.kicker.set_text(kicker);
-        self.title.set_text(display_name);
+        self.title.set_text(&display_name);
         self.title.load_logo_for_item(api, item);
         self.subtitle.set_text(&subtitle);
         self.subtitle.set_visible(!subtitle.is_empty());
         set_play_button_content(&self.play_button, resume_label.as_deref().unwrap_or("Play"));
 
-        let id = item.id.clone().unwrap_or_default();
-        let nav_name = item
-            .name
-            .clone()
-            .unwrap_or_else(|| display_name.to_string());
-        *self.target.borrow_mut() = Some((id, nav_name, item_type.to_string()));
+        let nav_name = item.name.clone().unwrap_or_else(|| display_name.clone());
+        *self.target.borrow_mut() = Some((id, nav_name, item_type));
         self.page.set_backdrop_for_item(api, item);
         self.container.set_visible(true);
-    }
-}
-
-#[derive(Clone)]
-struct HomeLayoutState {
-    sections: gtk::Box,
-    order: Rc<RefCell<Vec<String>>>,
-    hidden: Rc<RefCell<Vec<String>>>,
-    has_cards: Rc<RefCell<HashMap<String, bool>>>,
-    navigate: Rc<RefCell<Option<Navigate>>>,
-    play: Rc<RefCell<Option<Play>>>,
-    use_episode_images: Rc<Cell<bool>>,
-}
-
-impl HomeLayoutState {
-    fn apply(&self) {
-        let children = crate::ui::children(&self.sections);
-        let order = self.order.borrow();
-        let ordered =
-            crate::ui::order_by_saved(children, &order, |child, id| child.widget_name() == id);
-        let hidden = self.hidden.borrow();
-        let has_cards = self.has_cards.borrow();
-        let mut prev: Option<gtk::Widget> = None;
-        for child in ordered {
-            let name = child.widget_name();
-            let is_hidden = hidden.iter().any(|id| id == name.as_str());
-            let populated = has_cards.get(name.as_str()).copied().unwrap_or(false);
-            child.set_visible(!is_hidden && populated);
-            self.sections.reorder_child_after(&child, prev.as_ref());
-            prev = Some(child);
-        }
-    }
-
-    fn set_populated(&self, key: &str, populated: bool) {
-        self.has_cards
-            .borrow_mut()
-            .insert(key.to_string(), populated);
-    }
-
-    fn remove_latest(&self) {
-        let mut has_cards = self.has_cards.borrow_mut();
-        for child in crate::ui::children(&self.sections) {
-            let name = child.widget_name();
-            if name.starts_with("latest:") {
-                has_cards.remove(name.as_str());
-                self.sections.remove(&child);
-            }
-        }
-    }
-}
-
-struct Shelf {
-    section: gtk::Box,
-    cards: gtk::Box,
-    spinner: gtk::Spinner,
-    key: String,
-}
-
-#[derive(Clone)]
-struct ShelfHandles {
-    section: gtk::Box,
-    cards: gtk::Box,
-    spinner: gtk::Spinner,
-    key: String,
-    layout: HomeLayoutState,
-}
-
-impl Shelf {
-    fn handles(&self, layout: &HomeLayoutState) -> ShelfHandles {
-        ShelfHandles {
-            section: self.section.clone(),
-            cards: self.cards.clone(),
-            spinner: self.spinner.clone(),
-            key: self.key.clone(),
-            layout: layout.clone(),
-        }
-    }
-}
-
-impl ShelfHandles {
-    fn start_loading(&self) {
-        self.spinner.start();
-        self.spinner.set_visible(true);
-    }
-
-    fn fill(&self, cards: impl Iterator<Item = gtk::Box>) {
-        for child in crate::ui::children(&self.cards) {
-            self.cards.remove(&child);
-        }
-        let mut count = 0usize;
-        for card in cards {
-            self.cards.append(&card);
-            count += 1;
-        }
-        self.spinner.stop();
-        self.spinner.set_visible(false);
-        self.layout.set_populated(&self.key, count > 0);
-        self.section.set_visible(count > 0);
-    }
-
-    fn finish_empty(&self) {
-        for child in crate::ui::children(&self.cards) {
-            self.cards.remove(&child);
-        }
-        self.spinner.stop();
-        self.spinner.set_visible(false);
-        self.layout.set_populated(&self.key, false);
-        self.section.set_visible(false);
     }
 }
 
@@ -393,15 +367,7 @@ impl HomeView {
         outer.set_vexpand(true);
         outer.append(&page.widget);
 
-        let layout = HomeLayoutState {
-            sections,
-            order: Rc::new(RefCell::new(Vec::new())),
-            hidden: Rc::new(RefCell::new(Vec::new())),
-            has_cards: Rc::new(RefCell::new(HashMap::new())),
-            navigate: Rc::new(RefCell::new(None)),
-            play: Rc::new(RefCell::new(None)),
-            use_episode_images: Rc::new(Cell::new(false)),
-        };
+        let layout = HomeLayoutState::new(sections, make_shelf);
 
         let spotlight = HeroSpotlight::new(
             page,
@@ -419,7 +385,12 @@ impl HomeView {
                 let t = target.borrow().clone();
                 let cb = play.borrow().clone();
                 if let (Some((id, name, kind)), Some(cb)) = (t, cb) {
-                    cb(id, name, kind);
+                    cb(BaseItemDto {
+                        id: Some(id),
+                        name: Some(name),
+                        type_field: Some(kind),
+                        ..Default::default()
+                    });
                 }
             });
         }
@@ -468,7 +439,11 @@ impl HomeView {
     }
 
     pub fn set_use_episode_images(&self, enabled: bool) {
-        self.layout.use_episode_images.set(enabled);
+        if self.layout.use_episode_images.replace(enabled) != enabled {
+            let mut rendered = self.layout.rendered_items.borrow_mut();
+            rendered.remove(CONTINUE_SECTION);
+            rendered.remove(NEXT_SECTION);
+        }
     }
 
     pub fn clear(&self) {
@@ -484,12 +459,47 @@ impl HomeView {
     }
 
     pub fn refresh(&self) {
+        self.refresh_with_views(None);
+    }
+
+    pub fn refresh_user_data_shelves(&self) {
+        self.spotlight.begin_user_data_refresh();
+        self.refresh_continue_watching();
+        self.refresh_next_up();
+    }
+
+    pub fn refresh_with_views(&self, views: Option<Vec<BaseItemDto>>) {
         self.shelf_tasks.clear();
-        self.layout.remove_latest();
         self.spotlight.begin_refresh();
         self.refresh_continue_watching();
         self.refresh_next_up();
-        self.refresh_libraries();
+        self.refresh_latest_shelves_inner(views);
+    }
+
+    pub fn refresh_latest_shelves(&self, views: Option<Vec<BaseItemDto>>) {
+        self.spotlight.begin_latest_refresh();
+        self.refresh_latest_shelves_inner(views);
+    }
+
+    fn refresh_latest_shelves_inner(&self, views: Option<Vec<BaseItemDto>>) {
+        let spotlight_views = self.spotlight.clone();
+        let spotlight_shelf = self.spotlight.clone();
+        refresh_latest_shelves(
+            &self.libraries_slot,
+            &self.shelf_tasks.downgrade(),
+            &self.api,
+            &self.layout,
+            (POSTER_WIDTH, 326),
+            Some(LatestSpotlight {
+                on_views_settled: Rc::new(move |api, expected| {
+                    spotlight_views.set_expected_latest(api, expected);
+                }),
+                on_shelf_event: Rc::new(move |api, view_id, first, is_fresh| {
+                    spotlight_shelf.settle_latest(api, view_id, first, is_fresh);
+                }),
+            }),
+            views,
+        );
     }
 
     fn refresh_continue_watching(&self) {
@@ -498,12 +508,36 @@ impl HomeView {
         let api_card = self.api.clone();
         let layout = self.layout.clone();
         let spotlight = self.spotlight.clone();
-        self.continue_slot.spawn_with(
+        spawn_slot_collection(
+            &self.continue_slot,
             &self.api,
+            "home:continue",
             |api, _, _| async move { api.continue_watching(15).await },
-            move |_, result| {
-                spotlight.settle(&api_card, 0, "CONTINUE WATCHING", result.as_deref().ok());
-                populate_landscape_shelf(&handles, &api_card, &layout, result, true);
+            move |event| {
+                match &event {
+                    HomeItemsEvent::Cached(items) if !items.is_empty() => spotlight
+                        .settle_priority(&api_card, 0, "CONTINUE WATCHING", items.first(), false),
+                    HomeItemsEvent::Fresh(Ok(items)) => spotlight.settle_priority(
+                        &api_card,
+                        0,
+                        "CONTINUE WATCHING",
+                        items.first(),
+                        true,
+                    ),
+                    HomeItemsEvent::Fresh(Err(_)) => {
+                        spotlight.settle_priority(&api_card, 0, "CONTINUE WATCHING", None, true)
+                    }
+                    _ => {}
+                }
+                populate_landscape_shelf(
+                    &handles,
+                    &api_card,
+                    &layout,
+                    event,
+                    true,
+                    LANDSCAPE_WIDTH,
+                    " · ",
+                );
             },
         );
     }
@@ -514,160 +548,36 @@ impl HomeView {
         let api_card = self.api.clone();
         let layout = self.layout.clone();
         let spotlight = self.spotlight.clone();
-        self.next_slot.spawn_with(
+        spawn_slot_collection(
+            &self.next_slot,
             &self.api,
+            "home:next_up",
             |api, _, _| async move { api.next_up(15).await },
-            move |_, result| {
-                spotlight.settle(&api_card, 1, "NEXT UP", result.as_deref().ok());
-                populate_landscape_shelf(&handles, &api_card, &layout, result, false);
-            },
-        );
-    }
-
-    fn refresh_libraries(&self) {
-        let api_card = self.api.clone();
-        let layout = self.layout.clone();
-        let spotlight = self.spotlight.clone();
-        let shelf_tasks = self.shelf_tasks.downgrade();
-        self.libraries_slot.spawn_with(
-            &self.api,
-            |api, _, _| async move { api.views().await },
-            move |_, result| {
-                let Ok(views) = result else {
-                    spotlight.set_latest_count(&api_card, 0);
-                    return;
-                };
-                let eligible: Vec<_> = views
-                    .into_iter()
-                    .filter(|view| {
-                        is_movie_or_show_library(view)
-                            && view.id.as_deref().is_some_and(|id| !id.is_empty())
-                    })
-                    .collect();
-                spotlight.set_latest_count(&api_card, eligible.len());
-                for view in eligible {
-                    let name = view.name.clone().unwrap_or_default();
-                    let view_id = view.id.clone().unwrap_or_default();
-                    library_shelf(
-                        &api_card,
-                        &layout,
-                        &spotlight,
-                        &shelf_tasks,
-                        &view_id,
-                        &format!("Latest {name}"),
-                        view.collection_type.as_deref(),
-                    );
+            move |event| {
+                match &event {
+                    HomeItemsEvent::Cached(items) if !items.is_empty() => {
+                        spotlight.settle_priority(&api_card, 1, "NEXT UP", items.first(), false)
+                    }
+                    HomeItemsEvent::Fresh(Ok(items)) => {
+                        spotlight.settle_priority(&api_card, 1, "NEXT UP", items.first(), true)
+                    }
+                    HomeItemsEvent::Fresh(Err(_)) => {
+                        spotlight.settle_priority(&api_card, 1, "NEXT UP", None, true)
+                    }
+                    _ => {}
                 }
+                populate_landscape_shelf(
+                    &handles,
+                    &api_card,
+                    &layout,
+                    event,
+                    false,
+                    LANDSCAPE_WIDTH,
+                    " · ",
+                );
             },
         );
     }
-}
-
-fn populate_landscape_shelf(
-    handles: &ShelfHandles,
-    api: &Api,
-    layout: &HomeLayoutState,
-    result: anyhow::Result<Vec<Arc<BaseItemDto>>>,
-    is_continue: bool,
-) {
-    let Ok(items) = result else {
-        handles.finish_empty();
-        layout.apply();
-        return;
-    };
-    if items.is_empty() {
-        handles.finish_empty();
-        layout.apply();
-        return;
-    }
-    let navigate = layout.navigate.borrow().clone();
-    let play = layout.play.borrow().clone();
-    let use_episode_images = layout.use_episode_images.get();
-    handles.fill(items.iter().map(|item| {
-        let (title, subtitle) = if is_continue {
-            continue_texts(item)
-        } else {
-            next_up_texts(item)
-        };
-        card::build_card(CardOptions {
-            api,
-            item,
-            aspect: CardAspect::Landscape,
-            width: LANDSCAPE_WIDTH,
-            title: &title,
-            subtitle: &subtitle,
-            show_progress: is_continue,
-            track_watched: false,
-            navigate: navigate.clone(),
-            play: play.clone(),
-            image_source: CardImageSource::Landscape { use_episode_images },
-        })
-        .widget
-    }));
-    layout.apply();
-}
-
-fn library_shelf(
-    api: &Api,
-    layout: &HomeLayoutState,
-    spotlight: &HeroSpotlight,
-    shelf_tasks: &TaskGroupWeak,
-    library_id: &str,
-    shelf_title: &str,
-    collection_type: Option<&str>,
-) {
-    let key = format!("latest:{library_id}");
-    let shelf = make_shelf(&layout.sections, &key, shelf_title, true, 326);
-    let handles = shelf.handles(layout);
-    handles.start_loading();
-
-    let api_card = api.clone();
-    let layout = layout.clone();
-    let spotlight = spotlight.clone();
-    let library_id = library_id.to_string();
-    let item_types = library_item_types(collection_type);
-    shelf_tasks.spawn_with(
-        api,
-        move |api, _, _| async move {
-            api.items(
-                Some(&library_id),
-                item_types,
-                true,
-                Some("DateCreated"),
-                Some("Descending"),
-                None,
-                None,
-                Some(15),
-            )
-            .await
-        },
-        move |_, result| {
-            spotlight.settle(&api_card, 2, "RECENTLY ADDED", result.as_deref().ok());
-            let Ok(items) = result else {
-                handles.finish_empty();
-                layout.apply();
-                return;
-            };
-            if items.is_empty() {
-                handles.finish_empty();
-                layout.apply();
-                return;
-            }
-            let navigate = layout.navigate.borrow().clone();
-            let play = layout.play.borrow().clone();
-            handles.fill(items.iter().map(|item| {
-                card::build(
-                    &api_card,
-                    item,
-                    POSTER_WIDTH,
-                    false,
-                    navigate.clone(),
-                    play.clone(),
-                )
-            }));
-            layout.apply();
-        },
-    );
 }
 
 fn make_shelf(
@@ -739,80 +649,13 @@ fn make_shelf(
     }
 }
 
-fn scroll_step(scroller: &gtk::ScrolledWindow, forward: bool) {
-    let adjustment = scroller.hadjustment();
-    let step = (adjustment.page_size() * 0.9).max(200.0);
-    let upper = (adjustment.upper() - adjustment.page_size()).max(adjustment.lower());
-    let value = if forward {
-        adjustment.value() + step
-    } else {
-        adjustment.value() - step
-    };
-    adjustment.set_value(value.clamp(adjustment.lower(), upper));
-}
-
-fn next_up_texts(item: &BaseItemDto) -> (String, String) {
-    let title = item
-        .series_name
-        .clone()
-        .unwrap_or_else(|| item.name.clone().unwrap_or_default());
-    let subtitle = format!(
-        "{} · {}",
-        card::episode_label(item),
-        item.name.as_deref().unwrap_or("Episode")
-    );
-    (title, subtitle)
-}
-
-fn continue_texts(item: &BaseItemDto) -> (String, String) {
-    if item.item_type() == "Episode" {
-        next_up_texts(item)
-    } else {
-        (item.name.clone().unwrap_or_default(), year_text(item))
-    }
-}
-
-fn year_text(item: &BaseItemDto) -> String {
-    item.production_year
-        .map(|year| year.to_string())
-        .unwrap_or_default()
-}
-
-/// Latest shelves cover only movies and shows; collections and other video
-/// libraries are reachable through the topbar instead.
-fn is_movie_or_show_library(view: &BaseItemDto) -> bool {
-    matches!(
-        view.collection_type
-            .as_deref()
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .as_str(),
-        "movies" | "tvshows"
-    )
-}
-
-fn library_item_types(collection_type: Option<&str>) -> &'static [&'static str] {
-    match collection_type
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "tvshows" => &["Series"],
-        "musicvideos" => &["MusicVideo"],
-        "homevideos" | "trailers" => &["Video"],
-        "boxsets" | "collections" => &["BoxSet"],
-        "movies" => &["Movie"],
-        _ => &["Movie", "Series", "Video", "MusicVideo", "BoxSet"],
-    }
-}
-
 #[cfg(test)]
 mod spotlight_tests {
     use super::*;
     use crate::api::session_contract_tests::{read_request, respond};
     use crate::ui::runtime;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use tokio::io::AsyncWriteExt;
     use tokio::sync::watch;
@@ -841,6 +684,7 @@ mod spotlight_tests {
     #[ignore = "requires a GTK display"]
     fn hero_spotlight_waits_for_higher_priority_shelves_before_downloading_artwork() {
         let tmp = std::env::temp_dir().join(format!("plenka-hero-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
         std::env::set_var("XDG_CACHE_HOME", &tmp);
         adw::init().unwrap();
         let listener = runtime()
@@ -873,13 +717,13 @@ mod spotlight_tests {
                         r#"{"Items":[{"Id":"lib-m","Name":"Movies","Type":"CollectionFolder","CollectionType":"movies"}]}"#
                     } else if t.contains("ParentId=lib-m") {
                         lh.store(true, Ordering::SeqCst);
-                        r#"{"Items":[{"Id":"latest-1","Name":"Latest","Type":"Movie","BackdropImageTags":["b1"],"ImageTags":{"Logo":"l1"}}]}"#
-                    } else if t.contains("Filters=IsResumable") {
+                        r#"{"Items":[{"Id":"latest-1","Name":"Latest","Type":"Movie","BackdropImageTags":["b1"],"ImageTags":{"Primary":"p1","Logo":"l1"}}]}"#
+                    } else if t.contains("/Items/Resume") || t.contains("Filters=IsResumable") {
                         let _ = rel.wait_for(|v| *v).await;
                         if eh.load(Ordering::SeqCst) {
                             r#"{"Items":[]}"#
                         } else {
-                            r#"{"Items":[{"Id":"cw-1","Name":"CW","Type":"Movie","BackdropImageTags":["b2"],"ImageTags":{"Logo":"l2"}}]}"#
+                            r#"{"Items":[{"Id":"cw-1","Name":"CW","Type":"Movie","BackdropImageTags":["b2"],"ImageTags":{"Primary":"p2","Logo":"l2"}}]}"#
                         }
                     } else if t.contains("/Shows/NextUp") {
                         let _ = rel.wait_for(|v| *v).await;

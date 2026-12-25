@@ -10,6 +10,7 @@ use gtk::subclass::prelude::*;
 
 use crate::api::{models::BaseItemDto, Api};
 use crate::ui::async_image::AsyncImage;
+use crate::ui::virtual_list::HeaderListScrollable;
 
 pub enum PageLayout {
     Text,
@@ -77,7 +78,7 @@ struct PageState {
     image: AsyncImage,
     epoch: Arc<AtomicU64>,
     identity: RefCell<Option<(u64, String)>>,
-    source: RefCell<Option<(String, Option<String>)>>,
+    source: RefCell<Option<(String, String)>>,
 }
 
 impl Drop for PageState {
@@ -88,6 +89,24 @@ impl Drop for PageState {
 
 impl MediaPage {
     pub fn new(heading: &gtk::Box, body: &gtk::Box, layout: PageLayout) -> Self {
+        Self::build(heading, body, None::<&gtk::GridView>, layout)
+    }
+
+    pub fn new_with_virtual_list(
+        heading: &gtk::Box,
+        body: &gtk::Box,
+        list: &(impl IsA<gtk::Widget> + IsA<gtk::Scrollable>),
+        layout: PageLayout,
+    ) -> Self {
+        Self::build(heading, body, Some(list), layout)
+    }
+
+    fn build(
+        heading: &gtk::Box,
+        body: &gtk::Box,
+        list: Option<&(impl IsA<gtk::Widget> + IsA<gtk::Scrollable>)>,
+        layout: PageLayout,
+    ) -> Self {
         crate::ui::style::ensure_registered();
         heading.add_css_class("media-page-lead");
         heading.set_valign(gtk::Align::Start);
@@ -96,25 +115,37 @@ impl MediaPage {
         let document = gtk::Box::new(gtk::Orientation::Vertical, 20);
         document.set_valign(gtk::Align::Start);
         document.set_margin_top(28);
-        document.set_margin_bottom(40);
         document.set_margin_start(20);
         document.set_margin_end(20);
         document.append(heading);
         document.append(body);
-        let clamp = adw::Clamp::new();
+
         let width = match &layout {
             PageLayout::Text => 920,
             PageLayout::Illustrated(_) => 1120,
         };
-        clamp.set_maximum_size(width);
-        clamp.set_tightening_threshold(width);
-        clamp.set_child(Some(&document));
         let scroll = gtk::ScrolledWindow::new();
         scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
         scroll.set_hexpand(true);
         scroll.set_vexpand(true);
         scroll.add_css_class("media-page-scroll");
-        scroll.set_child(Some(&clamp));
+
+        if let Some(list) = list {
+            let container = HeaderListScrollable::new(&document, list);
+            container.set_bottom_margin(40);
+            let clamp = adw::ClampScrollable::new();
+            clamp.set_maximum_size(width);
+            clamp.set_tightening_threshold(width);
+            clamp.set_child(Some(&container));
+            scroll.set_child(Some(&clamp));
+        } else {
+            document.set_margin_bottom(40);
+            let clamp = adw::Clamp::new();
+            clamp.set_maximum_size(width);
+            clamp.set_tightening_threshold(width);
+            clamp.set_child(Some(&document));
+            scroll.set_child(Some(&clamp));
+        }
 
         let image = AsyncImage::new();
         let background = PageBackground::new(&image.picture);
@@ -224,7 +255,7 @@ impl MediaPage {
         {
             return;
         }
-        let source = backdrop_source(item);
+        let source = item.backdrop_source();
         if *self.state.source.borrow() == source {
             return;
         }
@@ -232,34 +263,10 @@ impl MediaPage {
         if let Some((id, tag)) = &source {
             self.state
                 .image
-                .load_item_image(api, id, "Backdrop", tag.clone(), 1600);
+                .load_item_image(api, id, "Backdrop", Some(tag.clone()), 1600);
         }
         *self.state.source.borrow_mut() = source;
     }
-}
-
-fn backdrop_source(item: &BaseItemDto) -> Option<(String, Option<String>)> {
-    let first_tag = |tags: &Option<Vec<String>>| {
-        tags.as_ref()
-            .and_then(|tags| tags.iter().find(|tag| !tag.is_empty()).cloned())
-    };
-    let own_tag = first_tag(&item.backdrop_image_tags).or_else(|| item.image_tag("Backdrop"));
-    if own_tag.is_some() {
-        return item
-            .id
-            .as_ref()
-            .filter(|id| !id.is_empty())
-            .map(|id| (id.clone(), own_tag));
-    }
-    if let Some(id) = item
-        .parent_backdrop_item_id
-        .as_ref()
-        .filter(|id| !id.is_empty())
-    {
-        return Some((id.clone(), first_tag(&item.parent_backdrop_image_tags)));
-    }
-    let id = item.series_id.as_ref().or(item.id.as_ref())?.clone();
-    (!id.is_empty()).then_some((id, None))
 }
 
 mod background_imp {

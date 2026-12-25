@@ -11,6 +11,7 @@ use gtk::subclass::prelude::*;
 use crate::api::{models::BaseItemDto, Api};
 use crate::ui::async_image::AsyncImage;
 use crate::ui::palette::{self, CanvasPalette};
+use crate::ui::virtual_list::HeaderListScrollable;
 
 #[derive(Clone)]
 pub struct PageLoad {
@@ -44,12 +45,13 @@ struct PageState {
     background: EditorialCanvas,
     image: AsyncImage,
     top_spacer: gtk::Box,
+    virtual_container: Option<HeaderListScrollable>,
     tall_hero: bool,
     item_loaded: Rc<Cell<bool>>,
     last_viewport_width: Rc<Cell<i32>>,
     epoch: Arc<AtomicU64>,
     identity: RefCell<Option<(u64, String)>>,
-    source: RefCell<Option<(String, Option<String>)>>,
+    source: RefCell<Option<(String, String)>>,
     palette: Rc<Cell<Option<CanvasPalette>>>,
     palette_listeners: PaletteListeners,
     short_viewport: Rc<Cell<bool>>,
@@ -64,15 +66,28 @@ impl Drop for PageState {
 
 impl MediaPage {
     pub fn new(hero: &gtk::Box, body: &gtk::Box) -> Self {
-        Self::build(hero, body, true)
+        Self::build(hero, body, None::<&gtk::GridView>, true)
+    }
+
+    pub fn new_with_virtual_list(
+        hero: &gtk::Box,
+        body: &gtk::Box,
+        list: &(impl IsA<gtk::Widget> + IsA<gtk::Scrollable>),
+    ) -> Self {
+        Self::build(hero, body, Some(list), true)
     }
 
     /// Variant for browse pages like Home where shelves should stay high above the fold.
     pub fn new_showcase(hero: &gtk::Box, body: &gtk::Box) -> Self {
-        Self::build(hero, body, false)
+        Self::build(hero, body, None::<&gtk::GridView>, false)
     }
 
-    fn build(hero: &gtk::Box, body: &gtk::Box, tall_hero: bool) -> Self {
+    fn build(
+        hero: &gtk::Box,
+        body: &gtk::Box,
+        list: Option<&(impl IsA<gtk::Widget> + IsA<gtk::Scrollable>)>,
+        tall_hero: bool,
+    ) -> Self {
         crate::ui::style::ensure_registered();
 
         hero.add_css_class("editorial-hero");
@@ -93,7 +108,6 @@ impl MediaPage {
         });
         document.set_hexpand(true);
         document.set_vexpand(tall_hero);
-        document.set_margin_bottom(if tall_hero { 40 } else { 56 });
         document.set_margin_start(56);
         document.set_margin_end(56);
         document.append(&top_spacer);
@@ -105,7 +119,18 @@ impl MediaPage {
         scroll.set_hexpand(true);
         scroll.set_vexpand(true);
         scroll.add_css_class("media-page-scroll");
-        scroll.set_child(Some(&document));
+
+        let virtual_container = if let Some(list) = list {
+            let container = HeaderListScrollable::new(&document, list);
+            container.set_bottom_margin(if tall_hero { 40 } else { 56 });
+            container.set_bottom_anchor(tall_hero);
+            scroll.set_child(Some(&container));
+            Some(container)
+        } else {
+            document.set_margin_bottom(if tall_hero { 40 } else { 56 });
+            scroll.set_child(Some(&document));
+            None
+        };
 
         let image = AsyncImage::new();
         let background = EditorialCanvas::new(&image.picture, tall_hero);
@@ -141,6 +166,7 @@ impl MediaPage {
         {
             let spacer_weak = top_spacer.downgrade();
             let doc_weak = document.downgrade();
+            let container_weak = virtual_container.as_ref().map(|c| c.downgrade());
             let root_weak = widget.downgrade();
             let item_loaded = item_loaded.clone();
             let last_viewport_width = last_viewport_width.clone();
@@ -184,19 +210,28 @@ impl MediaPage {
 
                 let spacer_weak = spacer_weak.clone();
                 let doc_weak = doc_weak.clone();
+                let container_weak = container_weak.clone();
                 let root_weak = root_weak.clone();
                 let short_listeners = short_listeners.clone();
                 let item_loaded = item_loaded.clone();
                 glib::idle_add_local_once(move || {
+                    let expand_now = tall_hero && w > 720 && item_loaded.get();
                     if let Some(spacer) = spacer_weak.upgrade() {
                         if top_changed {
                             spacer.set_size_request(-1, min_top);
                         }
                         if expand_changed {
-                            spacer.set_vexpand(tall_hero && w > 720 && item_loaded.get());
+                            spacer.set_vexpand(expand_now);
                         }
                     }
-                    if bottom_changed {
+                    if let Some(container) = container_weak.as_ref().and_then(|c| c.upgrade()) {
+                        if expand_changed {
+                            container.set_bottom_anchor(expand_now);
+                        }
+                        if bottom_changed {
+                            container.set_bottom_margin(target_margin_bottom);
+                        }
+                    } else if bottom_changed {
                         if let Some(doc) = doc_weak.upgrade() {
                             doc.set_margin_bottom(target_margin_bottom);
                         }
@@ -281,6 +316,7 @@ impl MediaPage {
                 background,
                 image,
                 top_spacer,
+                virtual_container,
                 tall_hero,
                 item_loaded,
                 last_viewport_width,
@@ -428,6 +464,9 @@ impl MediaPage {
             *self.state.identity.borrow_mut() = Some(identity);
             self.state.item_loaded.set(false);
             self.state.top_spacer.set_vexpand(false);
+            if let Some(container) = &self.state.virtual_container {
+                container.set_bottom_anchor(false);
+            }
             self.scroll.vadjustment().set_value(0.0);
         }
         let epoch = self.state.epoch.fetch_add(1, Ordering::SeqCst) + 1;
@@ -458,22 +497,35 @@ impl MediaPage {
         let width = self.state.last_viewport_width.get();
         let should_expand = self.state.tall_hero && (width == 0 || width > 720);
         self.state.top_spacer.set_vexpand(should_expand);
+        if let Some(container) = &self.state.virtual_container {
+            container.set_bottom_anchor(should_expand);
+        }
         self.set_backdrop_for_item(api, item);
     }
 
     /// Directly load a backdrop + adaptive dominant palette for an item without
     /// requiring a prior `begin()` identity (used by HomeView's hero spotlight).
     pub fn set_backdrop_for_item(&self, api: &Api, item: &BaseItemDto) {
-        let source = backdrop_source(item);
+        let source = item.backdrop_source();
         if *self.state.source.borrow() == source {
             return;
         }
         self.state.image.clear();
         self.state.background.clear_palette();
         if let Some((id, tag)) = &source {
-            self.state
-                .image
-                .load_item_image(api, id, "Backdrop", tag.clone(), 1600);
+            let bg_weak = self.state.background.downgrade();
+            self.state.image.load_item_image_with_palette(
+                api,
+                id,
+                "Backdrop",
+                Some(tag.clone()),
+                1600,
+                move |pal| {
+                    if let Some(bg) = bg_weak.upgrade() {
+                        bg.stage_palette(pal);
+                    }
+                },
+            );
         }
         *self.state.source.borrow_mut() = source;
     }
@@ -483,54 +535,6 @@ impl MediaPage {
     pub fn set_test_backdrop(&self, texture: &gtk::gdk::Texture) {
         self.state.image.picture.set_paintable(Some(texture));
     }
-}
-
-pub fn backdrop_source(item: &BaseItemDto) -> Option<(String, Option<String>)> {
-    let first_tag = |tags: &Option<Vec<String>>| {
-        tags.as_ref()
-            .and_then(|tags| tags.iter().find(|tag| !tag.is_empty()).cloned())
-    };
-    let own_tag = first_tag(&item.backdrop_image_tags).or_else(|| item.image_tag("Backdrop"));
-    if own_tag.is_some() {
-        return item
-            .id
-            .as_ref()
-            .filter(|id| !id.is_empty())
-            .map(|id| (id.clone(), own_tag));
-    }
-    if let Some(id) = item
-        .parent_backdrop_item_id
-        .as_ref()
-        .filter(|id| !id.is_empty())
-    {
-        return Some((id.clone(), first_tag(&item.parent_backdrop_image_tags)));
-    }
-    if let Some(id) = item.series_id.as_ref().filter(|id| !id.is_empty()) {
-        return Some((id.clone(), None));
-    }
-    let id = item.id.as_ref()?.clone();
-    (!id.is_empty()).then_some((id, None))
-}
-
-pub fn logo_source(item: &BaseItemDto) -> Option<(String, Option<String>)> {
-    if let Some(tag) = item.image_tag("Logo").filter(|t| !t.is_empty()) {
-        if let Some(id) = item.id.as_ref().filter(|id| !id.is_empty()) {
-            return Some((id.clone(), Some(tag)));
-        }
-    }
-    if let Some(id) = item
-        .parent_logo_item_id
-        .as_ref()
-        .filter(|id| !id.is_empty())
-    {
-        let tag = item
-            .parent_logo_image_tag
-            .as_ref()
-            .filter(|t| !t.is_empty())
-            .cloned();
-        return Some((id.clone(), tag));
-    }
-    None
 }
 
 /// Strictly height-and-width-bounded logo container so square/tall Clear Logos
@@ -657,17 +661,17 @@ impl LogoFrame {
     }
 }
 
+type LogoSourceKey = (u64, String, Option<String>);
+
 /// Editorial hero headline that displays a bounded Jellyfin Clear Logo when
 /// available and falls back seamlessly to bold display typography.
-type ImageSource = (String, Option<String>);
-
 #[derive(Clone)]
 pub struct HeroTitle {
     pub widget: gtk::Stack,
     logo: AsyncImage,
     logo_frame: LogoFrame,
-    logo_source: Rc<RefCell<Option<ImageSource>>>,
     label: gtk::Label,
+    source: Rc<RefCell<Option<LogoSourceKey>>>,
 }
 
 impl HeroTitle {
@@ -709,8 +713,8 @@ impl HeroTitle {
             widget: stack,
             logo,
             logo_frame,
-            logo_source: Rc::new(RefCell::new(None)),
             label,
+            source: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -771,21 +775,23 @@ impl HeroTitle {
     }
 
     pub fn clear_logo(&self) {
-        *self.logo_source.borrow_mut() = None;
+        *self.source.borrow_mut() = None;
         self.logo.clear();
         self.widget.set_visible_child_name("text");
     }
 
     pub fn load_logo_for_item(&self, api: &Api, item: &BaseItemDto) {
-        let source = logo_source(item);
-        if *self.logo_source.borrow() == source {
+        let next = item
+            .logo_source()
+            .map(|(id, tag)| (api.generation(), id, Some(tag)));
+        if *self.source.borrow() == next {
             return;
         }
         self.clear_logo();
-        if let Some((id, tag)) = &source {
+        if let Some((_, id, tag)) = &next {
             self.logo.load_item_image(api, id, "Logo", tag.clone(), 640);
         }
-        *self.logo_source.borrow_mut() = source;
+        *self.source.borrow_mut() = next;
     }
 
     pub fn label(&self) -> &gtk::Label {
@@ -960,12 +966,52 @@ mod canvas_imp {
     pub struct EditorialCanvas {
         pub picture: OnceCell<gtk::Picture>,
         pub palette: Cell<Option<CanvasPalette>>,
+        pub pending_palette: Cell<Option<Option<CanvasPalette>>>,
         pub reveal: Cell<f64>,
         pub scroll_offset: Cell<f64>,
         pub tall_hero: Cell<bool>,
         pub reveal_animation: OnceCell<adw::TimedAnimation>,
         pub on_palette_change: RefCell<Option<PaletteCallback>>,
         pub on_viewport_resize: RefCell<Option<ResizeCallback>>,
+        #[cfg(test)]
+        pub scroll_redraw_count: Cell<u64>,
+    }
+
+    impl EditorialCanvas {
+        pub(super) fn visible_backdrop(
+            &self,
+            scroll_offset: f64,
+        ) -> Option<(gtk::gdk::Paintable, f32, f32, f32, f32)> {
+            let obj = self.obj();
+            let (width, height) = (obj.width() as f32, obj.height() as f32);
+            let reveal = (self.reveal.get() as f32).clamp(0.0, 1.0);
+            if width <= 0.0 || height <= 0.0 || reveal <= 0.001 {
+                return None;
+            }
+            let paintable = self.picture.get()?.paintable()?;
+            let (iw, ih) = (paintable.intrinsic_width(), paintable.intrinsic_height());
+            if iw <= 0 || ih <= 0 {
+                return None;
+            }
+            let aspect = iw as f32 / ih as f32;
+            let hero_height = if width <= 920.0 {
+                let min_h = (height * 0.52).clamp(240.0, 400.0);
+                (width / aspect).clamp(min_h, (height * 0.72).clamp(min_h, 560.0))
+            } else if self.tall_hero.get() {
+                (height * 0.90).clamp(320.0, 1360.0)
+            } else {
+                (height * 0.64).clamp(280.0, 920.0)
+            };
+            let parallax_y = -(scroll_offset as f32).max(0.0) * 0.45;
+            let visible_bottom = (hero_height + parallax_y).min(height);
+            (visible_bottom > 0.0).then_some((
+                paintable,
+                aspect,
+                hero_height,
+                parallax_y,
+                visible_bottom,
+            ))
+        }
     }
 
     #[glib::object_subclass]
@@ -1001,36 +1047,17 @@ mod canvas_imp {
             let reveal = (self.reveal.get() as f32).clamp(0.0, 1.0);
 
             let canvas_color = match self.palette.get() {
+                Some(pal) if reveal >= 0.999 => pal.rgba(),
                 Some(pal) => lerp_rgba(default_bg, pal.rgba(), reveal),
                 None => default_bg,
             };
             snapshot.append_color(&canvas_color, &bounds);
 
-            let Some(paintable) = self.picture.get().and_then(|picture| picture.paintable()) else {
+            let Some((paintable, aspect, hero_height, parallax_y, visible_bottom)) =
+                self.visible_backdrop(self.scroll_offset.get())
+            else {
                 return;
             };
-            let (iw, ih) = (paintable.intrinsic_width(), paintable.intrinsic_height());
-            if iw <= 0 || ih <= 0 || reveal <= 0.001 {
-                return;
-            }
-
-            let aspect = iw as f32 / ih as f32;
-            let hero_height = if width <= 920.0 {
-                let min_h = (height * 0.52).clamp(240.0, 400.0);
-                let max_h = (height * 0.72).clamp(min_h, 560.0);
-                (width / aspect).clamp(min_h, max_h)
-            } else if self.tall_hero.get() {
-                (height * 0.90).clamp(320.0, 1360.0)
-            } else {
-                (height * 0.64).clamp(280.0, 920.0)
-            };
-
-            let scroll_y = (self.scroll_offset.get() as f32).max(0.0);
-            let parallax_y = -scroll_y * 0.45;
-            let visible_bottom = (hero_height + parallax_y).min(height);
-            if visible_bottom <= 0.0 {
-                return;
-            }
 
             // Cover full-bleed on standard 16:9 / 16:10 / 21:9 displays (e.g.
             // 2560x1440 has hero_height=1296 -> max_full_bleed~3570 >= 2560),
@@ -1058,9 +1085,13 @@ mod canvas_imp {
             snapshot.push_clip(&hero_clip);
             snapshot.save();
             snapshot.translate(&gtk::graphene::Point::new(draw_x, draw_y));
-            snapshot.push_opacity(reveal as f64);
-            paintable.snapshot(snapshot, draw_w as f64, draw_h as f64);
-            snapshot.pop();
+            if reveal < 0.999 {
+                snapshot.push_opacity(reveal as f64);
+                paintable.snapshot(snapshot, draw_w as f64, draw_h as f64);
+                snapshot.pop();
+            } else {
+                paintable.snapshot(snapshot, draw_w as f64, draw_h as f64);
+            }
             snapshot.restore();
             snapshot.pop();
 
@@ -1195,10 +1226,17 @@ impl EditorialCanvas {
             let Some(widget) = weak.upgrade() else {
                 return;
             };
-            let extracted = picture
-                .paintable()
-                .and_then(|p| p.downcast::<gtk::gdk::Texture>().ok())
-                .and_then(|tex| CanvasPalette::extract_from_texture(&tex));
+            let extracted = if picture.paintable().is_none() {
+                widget.imp().pending_palette.set(None);
+                None
+            } else if let Some(precomputed) = widget.imp().pending_palette.take() {
+                precomputed
+            } else {
+                picture
+                    .paintable()
+                    .and_then(|p| p.downcast::<gtk::gdk::Texture>().ok())
+                    .and_then(|tex| CanvasPalette::extract_from_texture(&tex))
+            };
             widget.imp().palette.set(extracted);
             if let Some(cb) = widget.imp().on_palette_change.borrow().as_ref() {
                 cb(extracted);
@@ -1217,15 +1255,47 @@ impl EditorialCanvas {
             widget.queue_draw();
         });
 
+        if let Some(tex) = picture
+            .paintable()
+            .and_then(|p| p.downcast::<gtk::gdk::Texture>().ok())
+        {
+            widget
+                .imp()
+                .palette
+                .set(CanvasPalette::extract_from_texture(&tex));
+            widget.imp().reveal.set(1.0);
+        }
+
         widget
     }
 
     pub fn set_scroll_offset(&self, offset: f64) {
-        self.imp().scroll_offset.set(offset);
-        self.queue_draw();
+        let imp = self.imp();
+        let prev = imp.scroll_offset.get();
+        if (prev - offset).abs() < f64::EPSILON {
+            return;
+        }
+        let was_visible = imp.visible_backdrop(prev).is_some();
+        imp.scroll_offset.set(offset);
+        if was_visible || imp.visible_backdrop(offset).is_some() {
+            #[cfg(test)]
+            imp.scroll_redraw_count
+                .set(imp.scroll_redraw_count.get() + 1);
+            self.queue_draw();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_redraw_count(&self) -> u64 {
+        self.imp().scroll_redraw_count.get()
+    }
+
+    pub fn stage_palette(&self, palette: Option<CanvasPalette>) {
+        self.imp().pending_palette.set(Some(palette));
     }
 
     pub fn clear_palette(&self) {
+        self.imp().pending_palette.set(None);
         self.imp().palette.set(None);
         self.imp().reveal.set(0.0);
         if let Some(cb) = self.imp().on_palette_change.borrow().as_ref() {
@@ -1395,5 +1465,43 @@ mod logo_tests {
             "wide-short scrolling hero top offset too large: {hero_bounds:?}"
         );
         short_window.close();
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn editorial_canvas_skips_offscreen_scroll_redraws() {
+        adw::init().unwrap();
+        let picture = gtk::Picture::new();
+        let bytes = glib::Bytes::from_owned([42u8, 64, 118, 255].repeat(320 * 180));
+        let tex = gtk::gdk::MemoryTexture::new(
+            320,
+            180,
+            gtk::gdk::MemoryFormat::R8g8b8a8,
+            &bytes,
+            320 * 4,
+        );
+        picture.set_paintable(Some(&tex));
+        let canvas = EditorialCanvas::new(&picture, true);
+        let window = gtk::Window::builder()
+            .default_width(1280)
+            .default_height(800)
+            .child(&canvas)
+            .build();
+        window.present();
+        settle();
+        canvas.allocate(1280, 800, -1, None);
+        settle();
+
+        canvas.set_scroll_offset(200.0);
+        canvas.set_scroll_offset(400.0);
+        assert_eq!(canvas.scroll_redraw_count(), 2);
+        canvas.set_scroll_offset(2000.0);
+        for i in 1..=200 {
+            canvas.set_scroll_offset(2000.0 + i as f64 * 12.0);
+        }
+        assert_eq!(canvas.scroll_redraw_count(), 3);
+        canvas.set_scroll_offset(500.0);
+        assert_eq!(canvas.scroll_redraw_count(), 4);
+        window.close();
     }
 }

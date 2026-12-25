@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::sync::OnceLock;
 
 use adw::gtk;
@@ -45,6 +46,10 @@ const APP_CSS: &str = "\
   font-size: 0.85em;
   color: color-mix(in srgb, var(--window-fg-color) 62%, transparent);
 }
+.card-grid { background: transparent; }
+.card-grid > child { padding: 8px; background: transparent; border-radius: 0; outline: none; }
+.card-grid > child:hover, .card-grid > child:focus, .card-grid > child:active, .card-grid > child:selected { background: transparent; }
+.card-grid.card-grid-editorial { margin-left: -8px; margin-right: -8px; }
 .media-card-progress {
   min-height: 5px;
   margin: 0;
@@ -193,22 +198,12 @@ const APP_CSS: &str = "\
 }
 
 /* Clean borderless episode rows with hairline dividers and soft hover */
-.episode-list {
-  background: transparent;
-}
-.episode-list > row {
-  padding: 4px 0;
-  border-radius: 12px;
-  background: transparent;
-  border-bottom: 1px solid color-mix(in srgb, var(--window-fg-color) 7%, transparent);
-  transition: background 140ms ease;
-}
-.episode-list > row:last-child {
-  border-bottom: 0;
-}
-.episode-list > row:hover {
-  background: color-mix(in srgb, var(--window-fg-color) 5%, transparent);
-}
+.episode-list { background: transparent; transition: opacity 120ms ease; }
+.episode-list > child { padding: 0; background: transparent; border-radius: 0; outline: none; }
+.episode-list > child:hover, .episode-list > child:focus, .episode-list > child:active, .episode-list > child:selected { background: transparent; }
+.episode-list .episode-row { padding: 4px 0; border-radius: 12px; background: transparent; border-bottom: 1px solid color-mix(in srgb, var(--window-fg-color) 7%, transparent); transition: background 140ms ease; }
+.episode-list > child:last-child .episode-row { border-bottom: 0; }
+.episode-list .episode-row:hover { background: color-mix(in srgb, var(--window-fg-color) 5%, transparent); }
 .episode-row-button {
   padding: 8px 10px;
   border: 0;
@@ -544,21 +539,12 @@ const APP_CSS: &str = "\
   background: var(--canvas-pill-bg);
   color: var(--canvas-pill-fg);
 }
-.editorial-page .episode-list flowboxchild {
-  padding: 0;
-  background: transparent;
-  outline: none;
-}
-.editorial-page .episode-list .episode-row {
-  padding: 6px 0;
-  border-radius: 12px;
-  background: transparent;
-  border-bottom: 1px solid var(--canvas-rule);
-  transition: background 140ms ease;
-}
-.editorial-page .episode-list .episode-row:hover {
-  background: var(--canvas-glass);
-}
+.editorial-page .episode-list > child { padding: 2px 0; background: transparent; border-radius: 0; outline: none; }
+.editorial-page .episode-list.two-columns { margin-left: -14px; margin-right: -14px; }
+.editorial-page .episode-list.two-columns > child { padding: 2px 14px; }
+.editorial-page .episode-list .episode-row { padding: 6px 0; border-radius: 12px; background: transparent; border-bottom: 1px solid var(--canvas-rule); transition: background 140ms ease; }
+.editorial-page .episode-list > child:last-child .episode-row { border-bottom: 1px solid var(--canvas-rule); }
+.editorial-page .episode-list .episode-row:hover { background: var(--canvas-glass); }
 .editorial-page .episode-row-button {
   color: var(--canvas-fg);
 }
@@ -668,15 +654,43 @@ pub fn ensure_registered() {
     });
 }
 
+type ChromePaletteKey = (u8, u8, u8, bool);
+
+fn palette_key(p: CanvasPalette) -> ChromePaletteKey {
+    let ch = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    (ch(p.r), ch(p.g), ch(p.b), p.is_light)
+}
+
+thread_local! {
+    static CHROME_PROVIDER: OnceLock<gtk::CssProvider> = const { OnceLock::new() };
+    static LAST_CHROME_PALETTE: Cell<Option<ChromePaletteKey>> = const { Cell::new(None) };
+    #[cfg(test)]
+    static CHROME_CSS_LOAD_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(crate) fn set_css_class(widget: &impl IsA<gtk::Widget>, class: &str, active: bool) {
+    if active {
+        widget.add_css_class(class);
+    } else {
+        widget.remove_css_class(class);
+    }
+}
+
 /// Tint the bottom navigation bar and sync top-bar foreground polarity to
 /// match the currently visible editorial page's adaptive canvas color.
 pub fn set_chrome_palette(toolbar: &adw::ToolbarView, palette: Option<CanvasPalette>) {
     let Some(display) = gtk::gdk::Display::default() else {
         return;
     };
-    thread_local! {
-        static CHROME_PROVIDER: OnceLock<gtk::CssProvider> = const { OnceLock::new() };
+    set_css_class(toolbar, "chrome-light", palette.is_some_and(|p| p.is_light));
+    set_css_class(toolbar, "chrome-dark", palette.is_some_and(|p| !p.is_light));
+
+    let next_key = palette.map(palette_key);
+    if LAST_CHROME_PALETTE.with(Cell::get) == next_key {
+        return;
     }
+    LAST_CHROME_PALETTE.with(|cell| cell.set(next_key));
+
     CHROME_PROVIDER.with(|cell| {
         let provider = cell.get_or_init(|| {
             let p = gtk::CssProvider::new();
@@ -687,35 +701,21 @@ pub fn set_chrome_palette(toolbar: &adw::ToolbarView, palette: Option<CanvasPale
             );
             p
         });
-        match palette {
-            Some(p) => {
-                let bg = p.css_rgb();
-                let (fg, fg_muted, rule) = if p.is_light {
+        match next_key {
+            Some((r, g, b, is_light)) => {
+                let (fg, fg_muted, rule) = if is_light {
                     ("#131518", "rgba(19, 21, 24, 0.68)", "rgba(19, 21, 24, 0.14)")
                 } else {
-                    (
-                        "#ffffff",
-                        "rgba(255, 255, 255, 0.72)",
-                        "rgba(255, 255, 255, 0.14)",
-                    )
+                    ("#ffffff", "rgba(255, 255, 255, 0.72)", "rgba(255, 255, 255, 0.14)")
                 };
                 provider.load_from_string(&format!(
-                    ".app-chrome-bars {{ --chrome-bg: {bg}; --chrome-fg: {fg}; --chrome-fg-muted: {fg_muted}; --chrome-rule: {rule}; }}"
+                    ".app-chrome-bars {{ --chrome-bg: rgb({r}, {g}, {b}); --chrome-fg: {fg}; --chrome-fg-muted: {fg_muted}; --chrome-rule: {rule}; }}"
                 ));
-                if p.is_light {
-                    toolbar.remove_css_class("chrome-dark");
-                    toolbar.add_css_class("chrome-light");
-                } else {
-                    toolbar.remove_css_class("chrome-light");
-                    toolbar.add_css_class("chrome-dark");
-                }
             }
-            None => {
-                provider.load_from_string("");
-                toolbar.remove_css_class("chrome-light");
-                toolbar.remove_css_class("chrome-dark");
-            }
+            None => provider.load_from_string(""),
         }
+        #[cfg(test)]
+        CHROME_CSS_LOAD_COUNT.with(|c| c.set(c.get() + 1));
     });
 }
 
@@ -743,5 +743,47 @@ mod tests {
             "APP_CSS had GTK parsing errors: {:?}",
             errors.borrow()
         );
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn set_chrome_palette_memoizes_unchanged_palettes() {
+        adw::init().unwrap();
+        let (toolbar, other) = (adw::ToolbarView::new(), adw::ToolbarView::new());
+        let loads = || CHROME_CSS_LOAD_COUNT.with(Cell::get);
+        let before = loads();
+        let dark = CanvasPalette {
+            r: 0.14,
+            g: 0.18,
+            b: 0.24,
+            is_light: false,
+        };
+        let light = CanvasPalette {
+            r: 0.88,
+            g: 0.89,
+            b: 0.90,
+            is_light: true,
+        };
+
+        for _ in 0..50 {
+            set_chrome_palette(&toolbar, None);
+        }
+        assert_eq!(loads(), before);
+        for _ in 0..50 {
+            set_chrome_palette(&toolbar, Some(dark));
+        }
+        set_chrome_palette(&other, Some(dark));
+        assert_eq!(loads(), before + 1);
+        assert!(toolbar.has_css_class("chrome-dark") && other.has_css_class("chrome-dark"));
+
+        set_chrome_palette(&toolbar, Some(light));
+        set_chrome_palette(&toolbar, Some(light));
+        assert_eq!(loads(), before + 2);
+        assert!(toolbar.has_css_class("chrome-light"));
+
+        set_chrome_palette(&toolbar, None);
+        set_chrome_palette(&toolbar, None);
+        assert_eq!(loads(), before + 3);
+        assert!(!toolbar.has_css_class("chrome-light") && !toolbar.has_css_class("chrome-dark"));
     }
 }
