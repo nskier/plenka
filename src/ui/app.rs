@@ -209,6 +209,7 @@ struct App {
     suppress_tab_notify: Rc<Cell<bool>>,
     cache_debounce: Option<glib::SourceId>,
     local_content_change_until: Option<Instant>,
+    catalog_sync_slot: TaskSlot,
 }
 
 pub fn register_views(app: &adw::Application) {
@@ -286,6 +287,7 @@ fn build_views(app: &adw::Application) -> AppRef {
     window.connect_destroy(move |_| {
         if let Some(rc) = window_keep.borrow().as_ref() {
             let mut app = rc.borrow_mut();
+            app.catalog_sync_slot.cancel();
             if let Some(source) = app.cache_debounce.take() {
                 source.remove();
                 app.save_config_async(None);
@@ -589,6 +591,7 @@ fn create_app(
         suppress_tab_notify: Rc::new(Cell::new(false)),
         cache_debounce: None,
         local_content_change_until: None,
+        catalog_sync_slot: TaskSlot::new(),
     }))
 }
 
@@ -651,7 +654,17 @@ fn wire_header_controls(app: &AppRef, shell: &NavigationShell) {
         let weak = Rc::downgrade(app);
         shell.resync_button.connect_clicked(move |_| {
             if let Some(rc) = weak.upgrade() {
-                rc.borrow_mut().refresh_content(true);
+                let session = rc.borrow().api.snapshot();
+                if let Some(scope) = crate::ui::cache::CacheScope::from_session(&session) {
+                    runtime().spawn(async move {
+                        let _ = crate::ui::cache::with_store(move |s| {
+                            s.mark_libraries_need_reconcile(&scope)
+                        })
+                        .await;
+                    });
+                }
+                rc.borrow_mut()
+                    .refresh_content(true, LibraryRefresh::FullReconcile);
             }
         });
     }
@@ -720,6 +733,73 @@ fn schedule_chrome_palette_sync(weak: &AppWeak) {
     });
 }
 
+#[derive(Clone, Copy)]
+enum LibraryRefresh {
+    CacheOnly,
+    Incremental,
+    FullReconcile,
+}
+
+fn apply_library_refresh(
+    view: &LibraryView,
+    id: &str,
+    name: &str,
+    mode: LibraryRefresh,
+    was_loading: bool,
+) {
+    match mode {
+        LibraryRefresh::CacheOnly if !was_loading => view.reload_from_cache(id, name),
+        LibraryRefresh::CacheOnly | LibraryRefresh::Incremental => view.refresh(id, name),
+        LibraryRefresh::FullReconcile => view.refresh_full(id, name),
+    }
+}
+
+fn run_cache_update_and_refresh<F, Fut>(
+    app_weak: AppWeak,
+    api: Api,
+    session: crate::api::Session,
+    generation: u64,
+    refresh_open_pages: bool,
+    mode: LibraryRefresh,
+    work: F,
+) where
+    F: FnOnce(Api, crate::api::Session, u64, crate::ui::cache::CacheScope) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    glib::spawn_future_local(async move {
+        if let Some(scope) = crate::ui::cache::CacheScope::from_session(&session) {
+            let (tx, rx) = async_channel::bounded(1);
+            let (api_bg, sess_bg) = (api.clone(), session.clone());
+            runtime().spawn(async move {
+                work(api_bg, sess_bg, generation, scope).await;
+                let _ = tx.send(()).await;
+            });
+            let _ = rx.recv().await;
+        }
+        if api.generation() != generation {
+            return;
+        }
+        if let Some(rc) = app_weak.upgrade() {
+            rc.borrow_mut().refresh_content(refresh_open_pages, mode);
+        }
+    });
+}
+
+fn event_refresh_ctx(
+    rc: &AppRef,
+    expected_generation: u64,
+) -> Option<(Api, crate::api::Session, u64, bool)> {
+    let app = rc.borrow();
+    let (session, generation) = app.api.snapshot_with_generation();
+    if generation != expected_generation || !session.is_authenticated() {
+        return None;
+    }
+    let refresh_open = app
+        .local_content_change_until
+        .is_none_or(|until| Instant::now() >= until);
+    Some((app.api.clone(), session, generation, refresh_open))
+}
+
 fn spawn_event_loop(
     events_app: AppWeak,
     mut events: tokio::sync::mpsc::UnboundedReceiver<ApiEvent>,
@@ -737,23 +817,112 @@ fn spawn_event_loop(
                         a.show_login("Session expired. Please log in again.");
                     }
                 }
-                ApiEvent::ContentChanged => {
-                    let mut app = rc.borrow_mut();
-                    if !app.api.is_authenticated() {
+                ApiEvent::ContentChanged {
+                    generation: ev_gen,
+                    item_ids: dirty_ids,
+                } => {
+                    let Some((api, session, generation, refresh_open)) =
+                        event_refresh_ctx(&rc, ev_gen)
+                    else {
+                        continue;
+                    };
+                    let mode = if dirty_ids.is_empty() {
+                        LibraryRefresh::FullReconcile
+                    } else {
+                        LibraryRefresh::CacheOnly
+                    };
+                    run_cache_update_and_refresh(
+                        events_app.clone(),
+                        api,
+                        session,
+                        generation,
+                        refresh_open,
+                        mode,
+                        move |api, session, generation, scope| async move {
+                            if dirty_ids.is_empty() {
+                                let _ = crate::ui::cache::with_store(move |s| {
+                                    s.mark_libraries_need_reconcile(&scope)
+                                })
+                                .await;
+                            } else {
+                                crate::ui::cache::refresh_items_user_data(
+                                    &api, &session, generation, &scope, dirty_ids,
+                                )
+                                .await;
+                            }
+                        },
+                    );
+                }
+                ApiEvent::UserDataChanged {
+                    generation: ev_gen,
+                    user_id,
+                    updates,
+                } => {
+                    let Some((api, session, generation, refresh_open)) =
+                        event_refresh_ctx(&rc, ev_gen)
+                    else {
+                        continue;
+                    };
+                    if user_id
+                        .as_deref()
+                        .is_some_and(|uid| session.user_id.as_deref() != Some(uid))
+                    {
                         continue;
                     }
-                    let refresh_open_pages = app
-                        .local_content_change_until
-                        .is_none_or(|until| Instant::now() >= until);
-                    app.refresh_content(refresh_open_pages);
+                    run_cache_update_and_refresh(
+                        events_app.clone(),
+                        api,
+                        session,
+                        generation,
+                        refresh_open,
+                        LibraryRefresh::CacheOnly,
+                        move |api, session, generation, scope| async move {
+                            crate::ui::cache::apply_ws_user_data(
+                                &api, &session, generation, &scope, updates,
+                            )
+                            .await;
+                        },
+                    );
                 }
-                ApiEvent::LocalContentChanged => {
+                ApiEvent::LibraryChanged {
+                    generation: ev_gen,
+                    removed,
+                    has_delta,
+                } => {
+                    let Some((api, session, generation, refresh_open)) =
+                        event_refresh_ctx(&rc, ev_gen)
+                    else {
+                        continue;
+                    };
+                    let mode = if has_delta {
+                        LibraryRefresh::Incremental
+                    } else {
+                        LibraryRefresh::CacheOnly
+                    };
+                    run_cache_update_and_refresh(
+                        events_app.clone(),
+                        api,
+                        session,
+                        generation,
+                        refresh_open,
+                        mode,
+                        move |_, _, _, scope| async move {
+                            if !removed.is_empty() {
+                                let _ = crate::ui::cache::with_store(move |s| {
+                                    s.remove_items(&scope, &removed)
+                                })
+                                .await;
+                            }
+                        },
+                    );
+                }
+                ApiEvent::LocalContentChanged(generation) => {
                     let mut app = rc.borrow_mut();
-                    if !app.api.is_authenticated() {
+                    if app.api.generation() != generation || !app.api.is_authenticated() {
                         continue;
                     }
                     app.local_content_change_until = Some(Instant::now() + Duration::from_secs(2));
-                    app.refresh_content(false);
+                    app.refresh_content(false, LibraryRefresh::CacheOnly);
                 }
                 ApiEvent::WebSocketConnected => {}
             }
@@ -879,18 +1048,42 @@ impl App {
     ) {
         self.home_view.refresh();
         match preloaded_views {
-            Some(views) => self.apply_loaded_libraries(views),
+            Some(views) => {
+                if let Some(scope) =
+                    crate::ui::cache::CacheScope::from_session(&self.api.snapshot())
+                {
+                    let to_save = views.clone();
+                    runtime().spawn(async move {
+                        let _ = crate::ui::cache::with_store(move |s| {
+                            s.save_bundle(&scope, &[], &[("home:views", &to_save)])
+                        })
+                        .await;
+                    });
+                }
+                self.apply_loaded_libraries(views);
+            }
             None => self.build_topbar_libraries(self_weak),
         }
-        let api = self.api.clone();
-        runtime().spawn(async move {
-            crate::ui::series::refresh_cached_series(&api).await;
-            crate::ui::detail::refresh_cached_details(&api).await;
-        });
     }
 
-    fn refresh_content(&mut self, refresh_open_pages: bool) {
+    fn refresh_content(&mut self, refresh_open_pages: bool, library_refresh: LibraryRefresh) {
+        crate::ui::cache::invalidate_freshness();
         self.home_view.refresh();
+        let visible_root_id = self
+            .root_stack
+            .visible_child_name()
+            .map(|name| name.to_string());
+        let visible_root_loading = visible_root_id
+            .as_deref()
+            .and_then(|id| self.library_views.get(id))
+            .is_some_and(LibraryView::is_loading);
+        let visible_page = self.nav.visible_page();
+        let visible_folder_loading = visible_page.as_ref().is_some_and(|visible| {
+            self.nav_entries.iter().any(|entry| match entry {
+                NavEntry::Folder { view, .. } if entry.page() == visible => view.is_loading(),
+                _ => false,
+            })
+        });
         for view in self.library_views.values() {
             view.invalidate();
         }
@@ -899,21 +1092,17 @@ impl App {
                 view.invalidate();
             }
         }
-        if let Some(id) = self
-            .root_stack
-            .visible_child_name()
-            .map(|name| name.to_string())
-        {
+        if let Some(id) = visible_root_id {
             if let Some(name) = self.nav_targets.get(&id).cloned() {
                 if let Some(view) = self.library_views.get(&id) {
-                    view.refresh(&id, &name);
+                    apply_library_refresh(view, &id, &name, library_refresh, visible_root_loading);
                 }
             }
         }
         if !refresh_open_pages {
             return;
         }
-        let Some(visible) = self.nav.visible_page() else {
+        let Some(visible) = visible_page else {
             return;
         };
         if let Some(entry) = self
@@ -927,7 +1116,7 @@ impl App {
                     item_id,
                     item_name,
                     ..
-                } => view.load(item_id, item_name),
+                } => view.refresh(item_id, item_name),
                 NavEntry::Series {
                     view,
                     item_id,
@@ -939,18 +1128,25 @@ impl App {
                     item_id,
                     item_name,
                     ..
-                } => view.load(item_id, item_name),
+                } => view.refresh(item_id, item_name),
                 NavEntry::Folder {
                     view,
                     item_id,
                     item_name,
                     ..
-                } => view.refresh(item_id, item_name),
+                } => apply_library_refresh(
+                    view,
+                    item_id,
+                    item_name,
+                    library_refresh,
+                    visible_folder_loading,
+                ),
             }
         }
     }
 
     fn reset_topbar_libraries(&mut self) {
+        self.catalog_sync_slot.cancel();
         let _guard = SuppressTabNotify::enter(&self.suppress_tab_notify);
         for view in self.library_views.values() {
             let widget: gtk::Widget = view.widget.clone().upcast();
@@ -965,6 +1161,7 @@ impl App {
     }
 
     fn reset_authenticated_views(&mut self) {
+        self.catalog_sync_slot.cancel();
         self.home_view.clear();
         self.search_view.clear();
         self.nav_entries.clear();
@@ -1504,6 +1701,15 @@ impl App {
             })
             .collect();
         self.apply_library_preferences();
+        let visible_ids: Vec<String> = self
+            .ordered_libraries()
+            .into_iter()
+            .filter_map(|lib| {
+                let id = lib.id.filter(|id| !id.is_empty())?;
+                (!self.config.hidden_libraries.iter().any(|h| h == &id)).then_some(id)
+            })
+            .collect();
+        self.schedule_catalog_sync(visible_ids);
     }
 
     fn build_topbar_libraries(&mut self, self_weak: &AppWeak) {
@@ -1515,6 +1721,17 @@ impl App {
         let (tx, rx) = bounded(1);
         runtime().spawn(async move {
             let result = api.views_with(&session).await;
+            if let Ok(ref views) = result {
+                if api.generation() == generation {
+                    if let Some(scope) = crate::ui::cache::CacheScope::from_session(&session) {
+                        let views = views.clone();
+                        let _ = crate::ui::cache::with_store(move |s| {
+                            s.save_bundle(&scope, &[], &[("home:views", &views)])
+                        })
+                        .await;
+                    }
+                }
+            }
             let _ = tx.send(result).await;
         });
         glib::spawn_future_local(async move {
@@ -1528,6 +1745,28 @@ impl App {
                 }
             }
         });
+    }
+
+    fn schedule_catalog_sync(&self, library_ids: Vec<String>) {
+        if library_ids.is_empty() {
+            self.catalog_sync_slot.cancel();
+            return;
+        }
+        let playback = self.playback.clone();
+        self.catalog_sync_slot.spawn_with(
+            &self.api,
+            move |api, session, generation| async move {
+                crate::ui::cache::sync_catalog_background(
+                    &api,
+                    &session,
+                    generation,
+                    &library_ids,
+                    move || playback.is_active_sync(),
+                )
+                .await;
+            },
+            |_, _| {},
+        );
     }
 
     fn connect_account(&mut self, self_weak: &AppWeak, account: SavedAccount) {
@@ -2078,6 +2317,175 @@ mod ui_mode_tests {
                 _ => panic!("expected Detail nav entry after switching back"),
             }
         }
+    }
+
+    fn has_label(widget: &gtk::Widget, target: &str) -> bool {
+        if widget
+            .downcast_ref::<gtk::Label>()
+            .is_some_and(|l| l.text() == target)
+        {
+            return true;
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            if has_label(&c, target) {
+                return true;
+            }
+            child = c.next_sibling();
+        }
+        false
+    }
+
+    fn find_widget<T: IsA<gtk::Widget>>(widget: &gtk::Widget) -> Option<T> {
+        if let Ok(found) = widget.clone().downcast::<T>() {
+            return Some(found);
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            if let Some(found) = find_widget::<T>(&c) {
+                return Some(found);
+            }
+            child = c.next_sibling();
+        }
+        None
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn local_sqlite_serves_season_zero_http_and_instant_search_in_both_layouts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        if std::env::var_os("PLENKA_SQLITE_GTK_CHILD").is_none() {
+            let root =
+                std::env::temp_dir().join(format!("plenka-sqlite-gtk-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir(&root).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "ui::app::ui_mode_tests::local_sqlite_serves_season_zero_http_and_instant_search_in_both_layouts",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("PLENKA_SQLITE_GTK_CHILD", "1")
+                .env("XDG_CONFIG_HOME", &root)
+                .env("XDG_CACHE_HOME", &root)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(root);
+            assert!(
+                out.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        adw::init().unwrap();
+        let meta_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+        let hits = meta_hits.clone();
+        let base = runtime().block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let (hits, mut gate) = (hits.clone(), gate_rx.clone());
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            let Ok(b) = sock.read_u8().await else { return };
+                            buf.push(b);
+                        }
+                        let target = String::from_utf8_lossy(&buf)
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("")
+                            .to_string();
+                        if target.contains("/Images/") {
+                            let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                            return;
+                        }
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        if target.starts_with("/Search/Hints") {
+                            let _ = gate.wait_for(|open| *open).await;
+                        }
+                        let _ = sock.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    });
+                }
+            });
+            format!("http://{addr}")
+        });
+
+        let (api, _) = Api::new(crate::api::Client::new(&base, "dev".into()));
+        let mut s = api.snapshot();
+        s.user_id = Some("alice".into());
+        s.token = Some("tok".into());
+        api.set_session(s);
+        let scope = crate::ui::cache::CacheScope::from_session(&api.snapshot()).unwrap();
+        let store = crate::ui::cache::default_store().unwrap();
+        let series = crate::api::models::BaseItemDto {
+            id: Some("ser-1".into()),
+            name: Some("Andor".into()),
+            type_field: Some("Series".into()),
+            ..Default::default()
+        };
+        let season = crate::api::models::BaseItemDto {
+            id: Some("sn-1".into()),
+            name: Some("Season 1".into()),
+            type_field: Some("Season".into()),
+            series_id: Some("ser-1".into()),
+            ..Default::default()
+        };
+        let ep1 = crate::api::models::BaseItemDto {
+            id: Some("ep-1".into()),
+            name: Some("Kassa".into()),
+            type_field: Some("Episode".into()),
+            series_id: Some("ser-1".into()),
+            season_id: Some("sn-1".into()),
+            index_number: Some(1),
+            ..Default::default()
+        };
+        store
+            .save_series_bundle(&scope, "ser-1", &series, &[season], &[ep1], None)
+            .unwrap();
+
+        for editorial in [false, true] {
+            let sv = SeasonView::new(api.clone(), editorial);
+            sv.load("sn-1", "Season 1");
+            settle();
+            let root: gtk::Widget = sv.widget.clone().upcast();
+            assert!(has_label(&root, "Kassa"), "editorial={editorial}");
+            assert_eq!(meta_hits.load(Ordering::SeqCst), 0);
+        }
+
+        let search = SearchView::new(api, false);
+        let sroot: gtk::Widget = search.widget.clone().upcast();
+        let entry: gtk::SearchEntry = find_widget(&sroot).unwrap();
+        entry.set_text("Ando");
+        let deadline = Instant::now() + Duration::from_millis(120);
+        while Instant::now() < deadline && !has_label(&sroot, "Andor") {
+            while glib::MainContext::default().pending() {
+                glib::MainContext::default().iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            has_label(&sroot, "Andor"),
+            "local FTS5 must render before remote hints"
+        );
+        let _ = gate_tx.send(true);
+        settle();
+        assert!(
+            has_label(&sroot, "Andor"),
+            "remote 500 must not wipe local hits"
+        );
     }
 
     #[test]

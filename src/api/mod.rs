@@ -20,8 +20,9 @@ use self::models::*;
 use crate::config::{CLIENT_NAME, CLIENT_VERSION, DEVICE_NAME};
 
 pub const FIELD_INFO: &str = "Overview,ParentId,PrimaryImageAspectRatio";
-pub const FIELD_DETAIL: &str = "MediaSources,MediaStreams,Overview,Chapters,Trickplay,Studios,Genres,ParentId,PrimaryImageAspectRatio";
+pub const FIELD_DETAIL: &str = "MediaSources,MediaStreams,Overview,Chapters,Trickplay,Studios,Genres,ParentId,PrimaryImageAspectRatio,DateLastSaved,Etag,RecursiveItemCount";
 pub const FIELD_PLAYBACK: &str = "MediaSources,MediaStreams,Trickplay,SeriesId,SeasonId,SeriesName,IndexNumber,ParentIndexNumber";
+pub const FIELD_LIBRARY_SYNC: &str = "DateLastSaved,Etag,SortName,OriginalTitle,Overview,Genres,Studios,OfficialRating,CommunityRating,ProductionYear,PremiereDate,RunTimeTicks,Container,DateCreated,ParentId,SeriesId,SeasonId,SeriesName,SeasonName,ParentIndexNumber,IndexNumber,PrimaryImageAspectRatio,ImageTags,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ParentLogoItemId,ParentLogoImageTag,ChildCount,RecursiveItemCount";
 
 const IMAGE_TYPES_LIST: &str = "Primary,Thumb";
 const IMAGE_TYPES_HOME: &str = "Primary,Thumb,Backdrop,Logo";
@@ -29,6 +30,7 @@ const IMAGE_TYPES_HOME: &str = "Primary,Thumb,Backdrop,Logo";
 /// Query options for listing items under the active user's library.
 #[derive(Clone, Debug, Default)]
 pub struct ItemsQuery<'a> {
+    pub ids: Option<&'a str>,
     pub parent_id: Option<&'a str>,
     pub item_types: &'a [&'a str],
     pub recursive: bool,
@@ -36,7 +38,11 @@ pub struct ItemsQuery<'a> {
     pub sort_order: Option<&'a str>,
     pub filters: Option<&'a str>,
     pub search_term: Option<&'a str>,
+    pub min_date_last_saved: Option<&'a str>,
+    pub fields: Option<&'a str>,
+    pub start_index: Option<u32>,
     pub limit: Option<u32>,
+    pub enable_total_record_count: Option<bool>,
 }
 
 impl<'a> ItemsQuery<'a> {
@@ -295,8 +301,21 @@ pub struct Api {
 #[derive(Debug, Clone)]
 pub enum ApiEvent {
     AuthFailed(u64),
-    ContentChanged,
-    LocalContentChanged,
+    ContentChanged {
+        generation: u64,
+        item_ids: Vec<String>,
+    },
+    UserDataChanged {
+        generation: u64,
+        user_id: Option<String>,
+        updates: Vec<(String, UserDataDto)>,
+    },
+    LibraryChanged {
+        generation: u64,
+        removed: Vec<String>,
+        has_delta: bool,
+    },
+    LocalContentChanged(u64),
     WebSocketConnected,
 }
 
@@ -337,13 +356,56 @@ impl Api {
     }
 
     pub fn emit_content_changed_if_current(&self, generation: u64) {
+        self.emit_content_changed_for_items_if_current(generation, Vec::new());
+    }
+
+    pub fn emit_content_changed_for_items_if_current(
+        &self,
+        generation: u64,
+        item_ids: Vec<String>,
+    ) {
         if self.snapshot_with_generation().1 == generation {
-            let _ = self.events.send(ApiEvent::ContentChanged);
+            let _ = self.events.send(ApiEvent::ContentChanged {
+                generation,
+                item_ids,
+            });
+        }
+    }
+
+    pub(crate) fn emit_user_data_changed_if_current(
+        &self,
+        generation: u64,
+        user_id: Option<String>,
+        updates: Vec<(String, UserDataDto)>,
+    ) {
+        if self.snapshot_with_generation().1 == generation {
+            let _ = self.events.send(ApiEvent::UserDataChanged {
+                generation,
+                user_id,
+                updates,
+            });
+        }
+    }
+
+    pub(crate) fn emit_library_changed_if_current(
+        &self,
+        generation: u64,
+        removed: Vec<String>,
+        has_delta: bool,
+    ) {
+        if self.snapshot_with_generation().1 == generation {
+            let _ = self.events.send(ApiEvent::LibraryChanged {
+                generation,
+                removed,
+                has_delta,
+            });
         }
     }
 
     pub fn emit_local_content_changed(&self) {
-        let _ = self.events.send(ApiEvent::LocalContentChanged);
+        let _ = self
+            .events
+            .send(ApiEvent::LocalContentChanged(self.generation()));
     }
 
     pub fn is_authenticated(&self) -> bool {
@@ -670,8 +732,25 @@ impl Api {
         include_total_record_count: bool,
     ) -> Result<(Vec<BaseItemDto>, usize)> {
         let (session, generation) = self.snapshot_with_generation();
-        let user_id = encode_path_segment(require_user_id(&session)?);
+        let mut params = params.clone();
+        if params.enable_total_record_count.is_none() {
+            params.enable_total_record_count = Some(include_total_record_count);
+        }
+        self.query_items_with_session(&session, generation, &params)
+            .await
+    }
+
+    pub async fn query_items_with_session(
+        &self,
+        session: &Session,
+        generation: u64,
+        params: &ItemsQuery<'_>,
+    ) -> Result<(Vec<BaseItemDto>, usize)> {
+        let user_id = encode_path_segment(require_user_id(session)?);
         let mut query: Vec<(&str, String)> = Vec::new();
+        if let Some(ids) = params.ids {
+            query.push(("Ids", ids.to_string()));
+        }
         if let Some(p) = params.parent_id {
             query.push(("ParentId", p.to_string()));
         }
@@ -691,18 +770,25 @@ impl Api {
         if let Some(t) = params.search_term {
             query.push(("searchTerm", t.to_string()));
         }
+        if let Some(m) = params.min_date_last_saved {
+            query.push(("MinDateLastSaved", m.to_string()));
+        }
+        if let Some(f) = params.fields {
+            query.push(("Fields", f.to_string()));
+        }
+        if let Some(i) = params.start_index {
+            query.push(("StartIndex", i.to_string()));
+        }
         if let Some(l) = params.limit {
             query.push(("Limit", l.to_string()));
         }
-        query.push((
-            "EnableTotalRecordCount",
-            include_total_record_count.to_string(),
-        ));
+        let enable_total = params.enable_total_record_count.unwrap_or(false);
+        query.push(("EnableTotalRecordCount", enable_total.to_string()));
         query.push(("ImageTypeLimit", "1".to_string()));
         query.push(("EnableImageTypes", IMAGE_TYPES_LIST.to_string()));
         let r = self
             .send_authed(
-                &session,
+                session,
                 Some(generation),
                 Method::GET,
                 &format!("/Users/{user_id}/Items"),
@@ -742,6 +828,7 @@ impl Api {
             filters,
             search_term,
             limit,
+            ..Default::default()
         })
         .await
     }
@@ -767,8 +854,59 @@ impl Api {
             filters,
             search_term,
             limit,
+            ..Default::default()
         })
         .await
+    }
+
+    pub async fn search_hints(
+        &self,
+        session: &Session,
+        generation: u64,
+        query: &str,
+        limit: u32,
+    ) -> Result<(Vec<BaseItemDto>, usize)> {
+        let user_id = require_user_id(session)?;
+        let result = self
+            .send_authed(
+                session,
+                Some(generation),
+                Method::GET,
+                "/Search/Hints",
+                |req| {
+                    req.query(&[
+                        ("userId", user_id.to_string()),
+                        ("searchTerm", query.to_string()),
+                        ("limit", limit.to_string()),
+                        ("includeItemTypes", LIBRARY_BROWSE_ITEM_TYPES.join(",")),
+                        ("includeMedia", "true".to_string()),
+                        ("includePeople", "false".to_string()),
+                        ("includeGenres", "false".to_string()),
+                        ("includeStudios", "false".to_string()),
+                        ("includeArtists", "false".to_string()),
+                    ])
+                },
+                "searching hints",
+            )
+            .await?
+            .json::<SearchHintResult>()
+            .await
+            .context("parsing search hints")?;
+        let items: Vec<BaseItemDto> = result
+            .search_hints
+            .unwrap_or_default()
+            .into_iter()
+            .map(SearchHint::into_base_item_dto)
+            .filter(|item| {
+                item.id.as_deref().is_some_and(|id| !id.is_empty())
+                    && LIBRARY_BROWSE_ITEM_TYPES.contains(&item.item_type())
+            })
+            .collect();
+        let total = result
+            .total_record_count
+            .and_then(|total| usize::try_from(total).ok())
+            .unwrap_or(items.len());
+        Ok((items, total))
     }
 
     pub async fn search_items(
@@ -1353,6 +1491,7 @@ impl Api {
     pub async fn mark_watched(&self, item_id: &str, watched: bool) -> Result<()> {
         let (session, generation) = self.snapshot_with_generation();
         let user_id = encode_path_segment(require_user_id(&session)?);
+        let raw_item_id = item_id.to_string();
         let item_id = encode_path_segment(item_id);
         let path = format!("/Users/{user_id}/PlayedItems/{item_id}");
         let (method, context_msg) = if watched {
@@ -1369,7 +1508,7 @@ impl Api {
             context_msg,
         )
         .await?;
-        self.emit_content_changed_if_current(generation);
+        self.emit_content_changed_for_items_if_current(generation, vec![raw_item_id]);
         Ok(())
     }
 

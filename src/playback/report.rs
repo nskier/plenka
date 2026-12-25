@@ -943,8 +943,8 @@ pub async fn report_loop(mut ctx: ReportContext) {
         )
     });
     reporter.finish(final_stopped).await;
-    let _ = played_ids;
-    ctx.api.emit_content_changed_if_current(ctx.generation);
+    ctx.api
+        .emit_content_changed_for_items_if_current(ctx.generation, played_ids);
 
     drop(ctx.trickplay_buffers);
     drop(ctx.resources);
@@ -1260,7 +1260,7 @@ mod tests {
 
         assert!(matches!(
             api_events.try_recv(),
-            Ok(ApiEvent::ContentChanged)
+            Ok(ApiEvent::ContentChanged { .. })
         ));
     }
 

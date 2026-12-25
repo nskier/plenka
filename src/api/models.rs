@@ -60,6 +60,8 @@ pub struct BaseItemDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub original_title: Option<Box<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort_name: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub server_id: Option<Box<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -172,6 +174,126 @@ pub struct NameIdDto {
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct SearchHintResult {
+    pub search_hints: Option<Vec<SearchHint>>,
+    pub total_record_count: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct SearchHint {
+    pub item_id: Option<String>,
+    pub id: Option<String>,
+    pub name: Option<String>,
+    #[serde(rename = "Type")]
+    pub type_field: Option<String>,
+    pub production_year: Option<i64>,
+    pub primary_image_tag: Option<String>,
+    pub thumb_image_tag: Option<String>,
+    pub backdrop_image_tag: Option<String>,
+    pub backdrop_image_item_id: Option<String>,
+    pub run_time_ticks: Option<i64>,
+    pub series: Option<String>,
+    pub series_id: Option<String>,
+    pub season_id: Option<String>,
+    pub index_number: Option<i64>,
+    pub parent_index_number: Option<i64>,
+    pub primary_image_aspect_ratio: Option<f64>,
+}
+
+impl SearchHint {
+    pub fn into_base_item_dto(self) -> BaseItemDto {
+        let mut tags = HashMap::new();
+        if let Some(t) = self.primary_image_tag.filter(|t| !t.is_empty()) {
+            tags.insert("Primary".to_string(), t);
+        }
+        if let Some(t) = self.thumb_image_tag.filter(|t| !t.is_empty()) {
+            tags.insert("Thumb".to_string(), t);
+        }
+        BaseItemDto {
+            id: self
+                .item_id
+                .filter(|s| !s.is_empty())
+                .or_else(|| self.id.filter(|s| !s.is_empty())),
+            name: self.name.filter(|s| !s.is_empty()),
+            type_field: self.type_field,
+            production_year: self.production_year,
+            run_time_ticks: self.run_time_ticks,
+            series_name: self.series.filter(|s| !s.is_empty()),
+            series_id: self.series_id,
+            season_id: self.season_id,
+            index_number: self.index_number,
+            parent_index_number: self.parent_index_number,
+            primary_image_aspect_ratio: self.primary_image_aspect_ratio,
+            image_tags: (!tags.is_empty()).then_some(tags),
+            backdrop_image_tags: self
+                .backdrop_image_tag
+                .filter(|t| !t.is_empty())
+                .map(|t| vec![t]),
+            parent_backdrop_item_id: self.backdrop_image_item_id,
+            ..Default::default()
+        }
+    }
+}
+
+impl BaseItemDto {
+    pub fn content_eq(&self, other: &Self) -> bool {
+        if self.etag != other.etag || self.date_last_saved != other.date_last_saved {
+            return false;
+        }
+        match (serde_json::to_value(self), serde_json::to_value(other)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    /// Merge `incoming` onto `self` without discarding detail-only fields
+    /// (streams, chapters, trickplay, overview) when `incoming` is a shallower
+    /// summary DTO. Marks detail stale if `etag` or `date_last_saved` changed.
+    pub fn merge_with_incoming(
+        &self,
+        incoming: &Self,
+        incoming_is_detail: bool,
+        existing_is_detail: bool,
+    ) -> (Self, bool) {
+        if incoming_is_detail {
+            let mut merged = incoming.clone();
+            merged.parent_id = merged.parent_id.or_else(|| self.parent_id.clone());
+            merged.sort_name = merged.sort_name.or_else(|| self.sort_name.clone());
+            merged.original_title = merged
+                .original_title
+                .or_else(|| self.original_title.clone());
+            return (merged, true);
+        }
+
+        let metadata_changed =
+            (incoming.etag.is_some() && self.etag.is_some() && incoming.etag != self.etag)
+                || (incoming.date_last_saved.is_some()
+                    && self.date_last_saved.is_some()
+                    && incoming.date_last_saved != self.date_last_saved);
+
+        let merged = match (serde_json::to_value(self), serde_json::to_value(incoming)) {
+            (Ok(serde_json::Value::Object(mut base)), Ok(serde_json::Value::Object(delta))) => {
+                for (k, v) in delta {
+                    if !v.is_null() {
+                        base.insert(k, v);
+                    }
+                }
+                serde_json::from_value(serde_json::Value::Object(base))
+                    .unwrap_or_else(|_| incoming.clone())
+            }
+            _ => incoming.clone(),
+        };
+        (merged, existing_is_detail && !metadata_changed)
+    }
+}
+
+pub fn items_content_eq(left: &[BaseItemDto], right: &[BaseItemDto]) -> bool {
+    left.len() == right.len() && left.iter().zip(right.iter()).all(|(a, b)| a.content_eq(b))
 }
 
 impl BaseItemDto {

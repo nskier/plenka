@@ -23,6 +23,7 @@ bytes = "1"
 zune-jpeg = "0.5"
 libwebp-sys = "0.14"
 libc = "0.2"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache"] }
 mimalloc = { version = "3", features = ["no_thp"] }
 
 [profile.dev]

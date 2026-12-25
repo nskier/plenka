@@ -811,6 +811,83 @@ async fn session_pinned_methods_use_snapshot_and_mark_unwatched_reports_correct_
     server.await.unwrap();
 }
 
+#[tokio::test]
+async fn search_hints_and_delta_items_query_send_expected_params_and_auth() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let r1 = read_request(&mut s1).await;
+        let u1 = reqwest::Url::parse(&format!("http://t{}", r1.target)).unwrap();
+        assert_eq!(u1.path(), "/Search/Hints");
+        assert!(r1
+            .header("authorization")
+            .unwrap()
+            .contains("Token=\"tok-a\""));
+        assert!(!r1.target.contains("tok-a"));
+        let q1: std::collections::HashMap<_, _> = u1.query_pairs().into_owned().collect();
+        assert_eq!(q1.get("searchTerm").map(String::as_str), Some("dune"));
+        assert_eq!(q1.get("userId").map(String::as_str), Some("user-a"));
+        respond(
+            &mut s1,
+            r#"{"SearchHints":[{"Id":"m1","Name":"Dune","Type":"Movie","ProductionYear":2021,"PrimaryImageTag":"pt1"},{"Id":"p1","Name":"Denis","Type":"Person"}],"TotalRecordCount":1}"#,
+        )
+        .await;
+
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let r2 = read_request(&mut s2).await;
+        let u2 = reqwest::Url::parse(&format!("http://t{}", r2.target)).unwrap();
+        assert_eq!(u2.path(), "/Users/user-a/Items");
+        let q2: std::collections::HashMap<_, _> = u2.query_pairs().into_owned().collect();
+        assert_eq!(
+            q2.get("MinDateLastSaved").map(String::as_str),
+            Some("2025-05-01T10:00:00.0000000Z")
+        );
+        assert_eq!(q2.get("StartIndex").map(String::as_str), Some("500"));
+        assert_eq!(q2.get("Limit").map(String::as_str), Some("500"));
+        assert_eq!(
+            q2.get("EnableTotalRecordCount").map(String::as_str),
+            Some("true")
+        );
+        assert!(q2.get("Fields").unwrap().contains("DateLastSaved"));
+        respond(&mut s2, r#"{"Items":[],"TotalRecordCount":500}"#).await;
+    });
+
+    let (api, _) = Api::new(Client::new(&base, "dev".into()));
+    let mut s = api.snapshot();
+    s.user_id = Some("user-a".into());
+    s.token = Some("tok-a".into());
+    api.set_session(s);
+    let (session, gen) = api.snapshot_with_generation();
+
+    let (hints, total) = api.search_hints(&session, gen, "dune", 50).await.unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(hints.len(), 1);
+    assert_eq!(hints[0].id.as_deref(), Some("m1"));
+    assert_eq!(hints[0].image_tag("Primary").as_deref(), Some("pt1"));
+
+    let (items, total) = api
+        .query_items_with_session(
+            &session,
+            gen,
+            &ItemsQuery {
+                parent_id: Some("lib-1"),
+                item_types: LIBRARY_BROWSE_ITEM_TYPES,
+                recursive: true,
+                min_date_last_saved: Some("2025-05-01T10:00:00.0000000Z"),
+                fields: Some(FIELD_LIBRARY_SYNC),
+                start_index: Some(500),
+                limit: Some(500),
+                enable_total_record_count: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(items.is_empty() && total == 500);
+    server.await.unwrap();
+}
+
 #[cfg(unix)]
 mod tls_trust_alignment_tests {
     use super::*;
@@ -963,7 +1040,7 @@ mod tls_trust_alignment_tests {
             ));
             assert!(matches!(
                 events.recv().await,
-                Some(ApiEvent::ContentChanged)
+                Some(ApiEvent::ContentChanged { .. })
             ));
             srv.await.unwrap();
         } else {
