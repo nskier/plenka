@@ -780,3 +780,49 @@ async fn session_pinned_methods_use_snapshot_and_mark_unwatched_reports_correct_
     assert!(format!("{err:#}").contains("marking unwatched"));
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn query_items_with_total_forwards_start_index_and_limit() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let url = reqwest::Url::parse(&format!(
+            "http://test{}",
+            read_request(&mut socket).await.target
+        ))
+        .unwrap();
+        let q: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(url.path(), "/Users/user-a/Items");
+        assert_eq!(
+            (
+                q.get("ParentId").map(String::as_str),
+                q.get("StartIndex").map(String::as_str),
+                q.get("Limit").map(String::as_str)
+            ),
+            (Some("lib-1"), Some("100"), Some("100"))
+        );
+        respond(
+            &mut socket,
+            r#"{"Items":[{"Id":"m-100","Type":"Movie"}],"TotalRecordCount":350}"#,
+        )
+        .await;
+    });
+    let (api, _) = Api::new(Client::new(&base, "device".into()));
+    let mut s = api.snapshot();
+    (s.user_id, s.token) = (Some("user-a".into()), Some("tok".into()));
+    api.set_session(s);
+    let (items, total) = api
+        .query_items_with_total(&ItemsQuery {
+            parent_id: Some("lib-1"),
+            item_types: LIBRARY_BROWSE_ITEM_TYPES,
+            recursive: true,
+            start_index: Some(100),
+            limit: Some(100),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!((items.len(), total), (1, 350));
+    server.await.unwrap();
+}

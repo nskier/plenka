@@ -29,6 +29,7 @@ pub struct ItemsQuery<'a> {
     pub sort_order: Option<&'a str>,
     pub filters: Option<&'a str>,
     pub search_term: Option<&'a str>,
+    pub start_index: Option<u32>,
     pub limit: Option<u32>,
 }
 
@@ -507,6 +508,9 @@ impl Api {
         if let Some(t) = params.search_term {
             query.push(("searchTerm", t.to_string()));
         }
+        if let Some(start) = params.start_index {
+            query.push(("StartIndex", start.to_string()));
+        }
         if let Some(l) = params.limit {
             query.push(("Limit", l.to_string()));
         }
@@ -551,6 +555,7 @@ impl Api {
             sort_order,
             filters,
             search_term,
+            start_index: None,
             limit,
         })
         .await
@@ -576,6 +581,7 @@ impl Api {
             sort_order,
             filters,
             search_term,
+            start_index: None,
             limit,
         })
         .await

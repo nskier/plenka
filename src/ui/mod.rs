@@ -16,11 +16,11 @@ pub mod season;
 pub mod series;
 pub mod style;
 pub mod task;
+pub mod virtual_list;
 
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use adw::gio::prelude::*;
 use adw::gtk;
 use adw::gtk::prelude::*;
 
@@ -80,14 +80,11 @@ pub fn order_by_saved<T>(
 
 /// Snapshot the current children of a widget as owned `gtk::Widget`s.
 pub fn children(w: &impl IsA<gtk::Widget>) -> Vec<gtk::Widget> {
-    let model = w.observe_children();
-    let mut out = Vec::with_capacity(model.n_items() as usize);
-    for i in 0..model.n_items() {
-        if let Some(obj) = model.item(i) {
-            if let Ok(widget) = obj.downcast::<gtk::Widget>() {
-                out.push(widget);
-            }
-        }
+    let mut out = Vec::new();
+    let mut child = w.first_child();
+    while let Some(widget) = child {
+        child = widget.next_sibling();
+        out.push(widget);
     }
     out
 }

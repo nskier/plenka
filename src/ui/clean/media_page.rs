@@ -10,6 +10,7 @@ use gtk::subclass::prelude::*;
 
 use crate::api::{models::BaseItemDto, Api};
 use crate::ui::async_image::AsyncImage;
+use crate::ui::virtual_list::HeaderListScrollable;
 
 pub enum PageLayout {
     Text,
@@ -88,6 +89,24 @@ impl Drop for PageState {
 
 impl MediaPage {
     pub fn new(heading: &gtk::Box, body: &gtk::Box, layout: PageLayout) -> Self {
+        Self::build(heading, body, None::<&gtk::GridView>, layout)
+    }
+
+    pub fn new_with_virtual_list(
+        heading: &gtk::Box,
+        body: &gtk::Box,
+        list: &(impl IsA<gtk::Widget> + IsA<gtk::Scrollable>),
+        layout: PageLayout,
+    ) -> Self {
+        Self::build(heading, body, Some(list), layout)
+    }
+
+    fn build(
+        heading: &gtk::Box,
+        body: &gtk::Box,
+        list: Option<&(impl IsA<gtk::Widget> + IsA<gtk::Scrollable>)>,
+        layout: PageLayout,
+    ) -> Self {
         crate::ui::style::ensure_registered();
         heading.add_css_class("media-page-lead");
         heading.set_valign(gtk::Align::Start);
@@ -96,25 +115,37 @@ impl MediaPage {
         let document = gtk::Box::new(gtk::Orientation::Vertical, 20);
         document.set_valign(gtk::Align::Start);
         document.set_margin_top(28);
-        document.set_margin_bottom(40);
         document.set_margin_start(20);
         document.set_margin_end(20);
         document.append(heading);
         document.append(body);
-        let clamp = adw::Clamp::new();
+
         let width = match &layout {
             PageLayout::Text => 920,
             PageLayout::Illustrated(_) => 1120,
         };
-        clamp.set_maximum_size(width);
-        clamp.set_tightening_threshold(width);
-        clamp.set_child(Some(&document));
         let scroll = gtk::ScrolledWindow::new();
         scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
         scroll.set_hexpand(true);
         scroll.set_vexpand(true);
         scroll.add_css_class("media-page-scroll");
-        scroll.set_child(Some(&clamp));
+
+        if let Some(list) = list {
+            let container = HeaderListScrollable::new(&document, list);
+            container.set_bottom_margin(40);
+            let clamp = adw::ClampScrollable::new();
+            clamp.set_maximum_size(width);
+            clamp.set_tightening_threshold(width);
+            clamp.set_child(Some(&container));
+            scroll.set_child(Some(&clamp));
+        } else {
+            document.set_margin_bottom(40);
+            let clamp = adw::Clamp::new();
+            clamp.set_maximum_size(width);
+            clamp.set_tightening_threshold(width);
+            clamp.set_child(Some(&document));
+            scroll.set_child(Some(&clamp));
+        }
 
         let image = AsyncImage::new();
         let background = PageBackground::new(&image.picture);

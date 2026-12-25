@@ -1,175 +1,303 @@
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
-use adw::gtk;
-use adw::gtk::prelude::*;
+use adw::{gio, glib, gtk, gtk::prelude::*};
 
 use crate::api::models::BaseItemDto;
-use crate::api::Api;
+use crate::api::{Api, ItemsQuery};
 use crate::ui::cache::{self, CacheScope};
+use crate::ui::card::PortraitCardCell;
 use crate::ui::task::TaskSlot;
+use crate::ui::virtual_list::make_virtual_grid;
 use crate::ui::{card, runtime, Navigate, Play};
+
+const LIBRARY_PAGE_SIZE: u32 = 100;
+const NEAR_END_THRESHOLD_PX: f64 = 480.0;
+
+struct LazyCardGridInner {
+    scroller: gtk::ScrolledWindow,
+    store: gio::ListStore,
+    navigate: Rc<RefCell<Option<Navigate>>>,
+    play: Rc<RefCell<Option<Play>>>,
+    on_near_end: RefCell<Option<Rc<dyn Fn()>>>,
+}
 
 #[derive(Clone)]
 pub(crate) struct LazyCardGrid {
-    pub flow: gtk::FlowBox,
     pub scroller: gtk::ScrolledWindow,
-    api: Api,
-    all_items: Rc<RefCell<Vec<BaseItemDto>>>,
-    shown_items: Rc<Cell<usize>>,
-    navigate: Rc<RefCell<Option<Navigate>>>,
-    play: Rc<RefCell<Option<Play>>>,
+    inner: Rc<LazyCardGridInner>,
+}
+
+#[derive(Clone)]
+pub(crate) struct WeakLazyCardGrid(Weak<LazyCardGridInner>);
+
+impl WeakLazyCardGrid {
+    pub fn upgrade(&self) -> Option<LazyCardGrid> {
+        let inner = self.0.upgrade()?;
+        Some(LazyCardGrid {
+            scroller: inner.scroller.clone(),
+            inner,
+        })
+    }
 }
 
 impl LazyCardGrid {
     pub fn new(api: Api, editorial: bool) -> Self {
-        let flow = gtk::FlowBox::new();
-        // GTK treats zero as its default rather than as an unlimited value.
-        flow.set_max_children_per_line(1000);
-        flow.set_min_children_per_line(1);
-        flow.set_homogeneous(false);
-        flow.set_row_spacing(16);
-        flow.set_column_spacing(16);
-        flow.set_selection_mode(gtk::SelectionMode::None);
-        flow.set_hexpand(true);
-        flow.set_halign(if editorial {
-            gtk::Align::Fill
-        } else {
-            gtk::Align::Center
-        });
-        flow.set_valign(gtk::Align::Start);
+        let navigate: Rc<RefCell<Option<Navigate>>> = Default::default();
+        let play: Rc<RefCell<Option<Play>>> = Default::default();
+
+        let (grid, store, _) = make_virtual_grid::<Arc<BaseItemDto>, PortraitCardCell>(
+            {
+                let (navigate, play) = (navigate.clone(), play.clone());
+                move || {
+                    let cell = PortraitCardCell::new(
+                        card::CARD_WIDTH,
+                        editorial,
+                        navigate.clone(),
+                        play.clone(),
+                    );
+                    (cell.widget().clone().upcast(), cell)
+                }
+            },
+            {
+                let (navigate, play) = (navigate.clone(), play.clone());
+                move |cell, item| {
+                    cell.bind(
+                        &api,
+                        item.as_ref(),
+                        card::CARD_WIDTH,
+                        navigate.borrow().is_some(),
+                        play.borrow().is_some(),
+                    );
+                }
+            },
+            PortraitCardCell::unbind,
+        );
+        grid.set_max_columns(4);
+        grid.set_hexpand(true);
+        grid.set_vexpand(true);
+        grid.add_css_class("card-grid");
+        if editorial {
+            grid.add_css_class("card-grid-editorial");
+        }
 
         let scroller = gtk::ScrolledWindow::new();
-        scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
-        scroller.set_child(Some(&flow));
+        scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scroller.set_child(Some(&grid));
+        scroller.set_hexpand(true);
         scroller.set_vexpand(true);
 
-        let all_items = Rc::new(RefCell::new(Vec::new()));
-        let shown_items = Rc::new(Cell::new(0));
-        let navigate = Rc::new(RefCell::new(None::<Navigate>));
-        let play = Rc::new(RefCell::new(None::<Play>));
-
-        let grid = Self {
-            flow,
-            scroller,
-            api,
-            all_items,
-            shown_items,
-            navigate,
-            play,
-        };
-
-        let weak = grid.downgrade();
-        grid.scroller
-            .vadjustment()
-            .connect_value_changed(move |adjustment| {
-                if adjustment.value() + adjustment.page_size() + 240.0 >= adjustment.upper() {
-                    if let Some(grid) = weak.upgrade() {
-                        grid.append_next_batch();
+        // Keep `max_columns` synced to viewport width so GTK4's cell pool stays
+        // proportional to visible columns rather than an arbitrary upper cap.
+        let grid_w = grid.downgrade();
+        scroller
+            .hadjustment()
+            .connect_page_size_notify(move |hadj| {
+                let width = hadj.page_size().round() as i32;
+                if width > 0 {
+                    if let Some(grid) = grid_w.upgrade() {
+                        let cols = (width / (card::CARD_WIDTH + 16)).clamp(1, 20) as u32;
+                        if grid.max_columns() != cols {
+                            grid.set_max_columns(cols);
+                        }
                     }
                 }
             });
 
-        grid
+        let inner = Rc::new(LazyCardGridInner {
+            scroller: scroller.clone(),
+            store,
+            navigate,
+            play,
+            on_near_end: RefCell::new(None),
+        });
+        let weak = Rc::downgrade(&inner);
+        scroller.vadjustment().connect_value_changed(move |adj| {
+            if adj.upper() > 0.0
+                && adj.value() + adj.page_size() + NEAR_END_THRESHOLD_PX >= adj.upper()
+            {
+                if let Some(inner) = weak.upgrade().filter(|i| i.store.n_items() > 0) {
+                    let cb = inner.on_near_end.borrow().clone();
+                    if let Some(cb) = cb {
+                        cb();
+                    }
+                }
+            }
+        });
+        Self { scroller, inner }
     }
 
     pub(crate) fn downgrade(&self) -> WeakLazyCardGrid {
-        WeakLazyCardGrid {
-            flow: self.flow.downgrade(),
-            scroller: self.scroller.downgrade(),
-            api: self.api.clone(),
-            all_items: Rc::downgrade(&self.all_items),
-            shown_items: Rc::downgrade(&self.shown_items),
-            navigate: Rc::downgrade(&self.navigate),
-            play: Rc::downgrade(&self.play),
-        }
+        WeakLazyCardGrid(Rc::downgrade(&self.inner))
     }
-
     pub fn set_open_item(&self, cb: Navigate) {
-        *self.navigate.borrow_mut() = Some(cb);
+        *self.inner.navigate.borrow_mut() = Some(cb);
     }
-
     pub fn set_play_item(&self, cb: Play) {
-        *self.play.borrow_mut() = Some(cb);
+        *self.inner.play.borrow_mut() = Some(cb);
     }
-
+    pub fn set_on_near_end(&self, cb: Rc<dyn Fn()>) {
+        *self.inner.on_near_end.borrow_mut() = Some(cb);
+    }
+    pub fn is_near_end(&self) -> bool {
+        let adj = self.scroller.vadjustment();
+        adj.upper() <= 0.0 || adj.value() + adj.page_size() + NEAR_END_THRESHOLD_PX >= adj.upper()
+    }
     pub fn clear(&self) {
-        for child in crate::ui::children(&self.flow) {
-            self.flow.remove(&child);
-        }
-        self.all_items.borrow_mut().clear();
-        self.shown_items.set(0);
+        self.inner.store.remove_all();
+        self.scroller.vadjustment().set_value(0.0);
     }
-
     pub fn set_items(&self, items: Vec<BaseItemDto>) {
-        self.clear();
-        *self.all_items.borrow_mut() = items;
-        self.append_next_batch();
+        let objects = wrap_card_items(items);
+        self.inner
+            .store
+            .splice(0, self.inner.store.n_items(), &objects);
     }
-
-    pub fn append_next_batch(&self) {
-        let start = self.shown_items.get();
-        let items = self.all_items.borrow();
-        if start >= items.len() {
-            return;
+    pub fn append_items(&self, items: Vec<BaseItemDto>) {
+        let objects = wrap_card_items(items);
+        if !objects.is_empty() {
+            self.inner
+                .store
+                .splice(self.inner.store.n_items(), 0, &objects);
         }
-        let columns = if self.flow.width() > 0 {
-            ((self.flow.width() + 16) / (card::CARD_WIDTH + 16)).max(1) as usize
-        } else {
-            4
-        };
-        let end = (start + columns * 8).min(items.len());
-        let batch = items[start..end].to_vec();
-        drop(items);
+    }
+}
 
-        let navigate = self.navigate.borrow().clone();
-        let play = self.play.borrow().clone();
-        for item in batch {
-            if item.id.is_none()
-                || !matches!(
-                    item.item_type(),
+fn wrap_card_items(items: Vec<BaseItemDto>) -> Vec<glib::BoxedAnyObject> {
+    items
+        .into_iter()
+        .filter(|i| {
+            i.id.is_some()
+                && matches!(
+                    i.item_type(),
                     "Movie" | "Series" | "Video" | "MusicVideo" | "BoxSet"
                 )
-            {
-                continue;
-            }
-            let card = card::build(
-                &self.api,
-                &item,
-                card::CARD_WIDTH,
-                false,
-                navigate.clone(),
-                play.clone(),
-            );
-            self.flow.append(&card);
-        }
-        self.shown_items.set(end);
-    }
+        })
+        .map(|i| glib::BoxedAnyObject::new(Arc::new(i)))
+        .collect()
+}
+
+#[derive(Default)]
+struct PaginationState {
+    parent_id: Option<String>,
+    session_gen: u64,
+    next_start: u32,
+    has_more: bool,
+    loading_more: bool,
 }
 
 #[derive(Clone)]
-pub(crate) struct WeakLazyCardGrid {
-    flow: adw::glib::WeakRef<gtk::FlowBox>,
-    scroller: adw::glib::WeakRef<gtk::ScrolledWindow>,
+struct LibraryPager {
     api: Api,
-    all_items: std::rc::Weak<RefCell<Vec<BaseItemDto>>>,
-    shown_items: std::rc::Weak<Cell<usize>>,
-    navigate: std::rc::Weak<RefCell<Option<Navigate>>>,
-    play: std::rc::Weak<RefCell<Option<Play>>>,
+    grid: WeakLazyCardGrid,
+    count: glib::WeakRef<gtk::Label>,
+    page_slot: Weak<TaskSlot>,
+    state: Weak<RefCell<PaginationState>>,
 }
 
-impl WeakLazyCardGrid {
-    pub fn upgrade(&self) -> Option<LazyCardGrid> {
-        Some(LazyCardGrid {
-            flow: self.flow.upgrade()?,
-            scroller: self.scroller.upgrade()?,
-            api: self.api.clone(),
-            all_items: self.all_items.upgrade()?,
-            shown_items: self.shown_items.upgrade()?,
-            navigate: self.navigate.upgrade()?,
-            play: self.play.upgrade()?,
-        })
+impl LibraryPager {
+    fn apply_page(
+        &self,
+        is_first: bool,
+        parent_id: &str,
+        session_gen: u64,
+        items: Vec<BaseItemDto>,
+        total: usize,
+    ) {
+        let raw_count = items.len();
+        let has_more = {
+            let Some(state) = self.state.upgrade() else {
+                return;
+            };
+            let mut s = state.borrow_mut();
+            if is_first {
+                *s = PaginationState {
+                    parent_id: Some(parent_id.to_string()),
+                    session_gen,
+                    next_start: raw_count as u32,
+                    has_more: raw_count > 0 && raw_count < total,
+                    loading_more: false,
+                };
+            } else {
+                s.loading_more = false;
+                if s.session_gen != session_gen || s.parent_id.as_deref() != Some(parent_id) {
+                    return;
+                }
+                s.next_start = s.next_start.saturating_add(raw_count as u32);
+                s.has_more = raw_count > 0 && (s.next_start as usize) < total;
+            }
+            s.has_more
+        };
+        if let Some(count) = self.count.upgrade() {
+            count.set_text(&format!("{total} items"));
+        }
+        if let Some(grid) = self.grid.upgrade() {
+            if is_first {
+                grid.set_items(items);
+            } else {
+                grid.append_items(items);
+            }
+        }
+        if has_more {
+            let pager = self.clone();
+            glib::idle_add_local_once(move || {
+                if pager.grid.upgrade().is_some_and(|g| g.is_near_end()) {
+                    pager.load_next();
+                }
+            });
+        }
     }
+
+    fn load_next(&self) {
+        let (Some(slot), Some(state)) = (self.page_slot.upgrade(), self.state.upgrade()) else {
+            return;
+        };
+        let (parent_id, start_index) = {
+            let mut s = state.borrow_mut();
+            if !s.has_more || s.loading_more || s.session_gen != self.api.generation() {
+                return;
+            }
+            let Some(id) = s.parent_id.clone() else {
+                return;
+            };
+            s.loading_more = true;
+            (id, s.next_start)
+        };
+        let (fetch_id, pager) = (parent_id.clone(), self.clone());
+        slot.spawn_with(
+            &self.api,
+            move |api, _, _| async move { fetch_library_page(&api, &fetch_id, start_index).await },
+            move |guard, result| match result {
+                Ok((items, total)) => {
+                    pager.apply_page(false, &parent_id, guard.session_generation(), items, total);
+                }
+                Err(_) => {
+                    if let Some(state) = pager.state.upgrade() {
+                        state.borrow_mut().loading_more = false;
+                    }
+                }
+            },
+        );
+    }
+}
+
+async fn fetch_library_page(
+    api: &Api,
+    parent_id: &str,
+    start_index: u32,
+) -> anyhow::Result<(Vec<BaseItemDto>, usize)> {
+    api.query_items_with_total(&ItemsQuery {
+        parent_id: Some(parent_id),
+        item_types: crate::api::models::LIBRARY_BROWSE_ITEM_TYPES,
+        recursive: true,
+        sort_by: Some("SortName"),
+        sort_order: Some("Ascending"),
+        start_index: Some(start_index),
+        limit: Some(LIBRARY_PAGE_SIZE),
+        ..Default::default()
+    })
+    .await
 }
 
 pub struct LibraryView {
@@ -181,6 +309,9 @@ pub struct LibraryView {
     count: gtk::Label,
     cache_slot: Rc<TaskSlot>,
     load_slot: TaskSlot,
+    page_slot: Rc<TaskSlot>,
+    pagination: Rc<RefCell<PaginationState>>,
+    pager: LibraryPager,
     loaded_target: Rc<RefCell<Option<(u64, String)>>>,
     in_flight_target: Rc<RefCell<Option<(u64, String)>>>,
     active_parent: Rc<RefCell<Option<String>>>,
@@ -244,6 +375,20 @@ impl LibraryView {
             widget.append(&clamp);
         }
 
+        let page_slot = Rc::new(TaskSlot::new());
+        let pagination = Rc::new(RefCell::new(PaginationState::default()));
+        let pager = LibraryPager {
+            api: api.clone(),
+            grid: grid.downgrade(),
+            count: count.downgrade(),
+            page_slot: Rc::downgrade(&page_slot),
+            state: Rc::downgrade(&pagination),
+        };
+        grid.set_on_near_end({
+            let pager = pager.clone();
+            Rc::new(move || pager.load_next())
+        });
+
         LibraryView {
             widget,
             api,
@@ -253,23 +398,24 @@ impl LibraryView {
             count,
             cache_slot: Rc::new(TaskSlot::new()),
             load_slot: TaskSlot::new(),
-            loaded_target: Rc::new(RefCell::new(None)),
-            in_flight_target: Rc::new(RefCell::new(None)),
-            active_parent: Rc::new(RefCell::new(None)),
+            page_slot,
+            pagination,
+            pager,
+            loaded_target: Default::default(),
+            in_flight_target: Default::default(),
+            active_parent: Default::default(),
         }
     }
 
     pub fn set_open_item(&self, cb: Navigate) {
         self.grid.set_open_item(cb);
     }
-
     pub fn set_play_item(&self, cb: Play) {
         self.grid.set_play_item(cb);
     }
 
     pub fn load(&self, parent_id: &str, title: &str) {
-        let session_gen = self.api.generation();
-        let target = (session_gen, parent_id.to_string());
+        let target = (self.api.generation(), parent_id.to_string());
         if self.loaded_target.borrow().as_ref() == Some(&target)
             || self.in_flight_target.borrow().as_ref() == Some(&target)
         {
@@ -287,8 +433,7 @@ impl LibraryView {
         }
 
         let parent_for_cache = parent_id.to_string();
-        let grid_weak = self.grid.downgrade();
-        let count_weak = self.count.downgrade();
+        let pager = self.pager.clone();
         self.cache_slot.spawn_with(
             &self.api,
             move |_, session, _| async move {
@@ -297,22 +442,18 @@ impl LibraryView {
                     .await
             },
             move |_, cached| {
-                let Some(items) = cached else {
-                    return;
-                };
-                if let Some(count) = count_weak.upgrade() {
+                let Some(items) = cached else { return };
+                if let Some(count) = pager.count.upgrade() {
                     count.set_text(&format!("{} items", items.len()));
                 }
-                if let Some(grid) = grid_weak.upgrade() {
+                if let Some(grid) = pager.grid.upgrade() {
                     grid.set_items(items);
                 }
             },
         );
-
         self.load_items(parent_id, title, true);
     }
 
-    /// Refresh an already cached library after Jellyfin reports content changes.
     pub fn refresh(&self, parent_id: &str, title: &str) {
         *self.loaded_target.borrow_mut() = None;
         let same_parent = self.active_parent.borrow().as_deref() == Some(parent_id);
@@ -320,17 +461,20 @@ impl LibraryView {
         self.load_items(parent_id, title, same_parent);
     }
 
-    /// Mark cached data stale without removing the cards currently on screen.
     pub fn invalidate(&self) {
         *self.loaded_target.borrow_mut() = None;
         *self.in_flight_target.borrow_mut() = None;
+        *self.pagination.borrow_mut() = PaginationState::default();
         self.cache_slot.cancel();
         self.load_slot.cancel();
+        self.page_slot.cancel();
         self.spinner.stop();
     }
 
     fn load_items(&self, parent_id: &str, title: &str, keep_existing: bool) {
         self.title.set_text(title);
+        self.page_slot.cancel();
+        *self.pagination.borrow_mut() = PaginationState::default();
         if !keep_existing {
             self.grid.clear();
             self.count.set_text("");
@@ -340,60 +484,150 @@ impl LibraryView {
         *self.in_flight_target.borrow_mut() = Some((self.api.generation(), parent_id.to_string()));
 
         let parent_id = parent_id.to_string();
-        let grid_weak = self.grid.downgrade();
-        let spinner_weak = self.spinner.downgrade();
-        let count_weak = self.count.downgrade();
-        let cache_slot_weak = Rc::downgrade(&self.cache_slot);
-        let loaded_target_weak = Rc::downgrade(&self.loaded_target);
-        let in_flight_target_weak = Rc::downgrade(&self.in_flight_target);
+        let pager = self.pager.clone();
+        let spinner_w = self.spinner.downgrade();
+        let cache_slot_w = Rc::downgrade(&self.cache_slot);
+        let loaded_w = Rc::downgrade(&self.loaded_target);
+        let in_flight_w = Rc::downgrade(&self.in_flight_target);
+        let fetch_id = parent_id.clone();
 
-        let fetch_parent_id = parent_id.clone();
         self.load_slot.spawn_with(
             &self.api,
-            move |api, _, _| async move {
-                api.items_with_total(
-                    Some(&fetch_parent_id),
-                    crate::api::models::LIBRARY_BROWSE_ITEM_TYPES,
-                    true,
-                    Some("SortName"),
-                    Some("Ascending"),
-                    None,
-                    None,
-                    Some(200),
-                )
-                .await
-            },
+            move |api, _, _| async move { fetch_library_page(&api, &fetch_id, 0).await },
             move |guard, result| {
-                if let Some(in_flight) = in_flight_target_weak.upgrade() {
-                    *in_flight.borrow_mut() = None;
+                if let Some(slot) = in_flight_w.upgrade() {
+                    *slot.borrow_mut() = None;
                 }
-                if let Some(spinner) = spinner_weak.upgrade() {
+                if let Some(spinner) = spinner_w.upgrade() {
                     spinner.stop();
                 }
-                let Ok((items, total)) = result else {
-                    return;
-                };
-                if let Some(cache_slot) = cache_slot_weak.upgrade() {
-                    cache_slot.cancel();
-                }
-                if let Some(count) = count_weak.upgrade() {
-                    count.set_text(&format!("{total} items"));
+                let Ok((items, total)) = result else { return };
+                if let Some(slot) = cache_slot_w.upgrade() {
+                    slot.cancel();
                 }
                 if let Some(scope) = CacheScope::from_session(guard.session()) {
-                    let cached_items = items.clone();
-                    let cache_parent_id = parent_id.clone();
+                    let (cached, cache_id) = (items.clone(), parent_id.clone());
                     runtime().spawn(async move {
-                        cache::write_json(&scope, "libraries", &[&cache_parent_id], cached_items)
-                            .await;
+                        cache::write_json(&scope, "libraries", &[&cache_id], cached).await;
                     });
                 }
-                if let Some(grid) = grid_weak.upgrade() {
-                    grid.set_items(items);
-                }
-                if let Some(loaded) = loaded_target_weak.upgrade() {
+                pager.apply_page(true, &parent_id, guard.session_generation(), items, total);
+                if let Some(loaded) = loaded_w.upgrade() {
                     *loaded.borrow_mut() = Some((guard.session_generation(), parent_id));
                 }
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use crate::api::session_contract_tests::{read_request, respond};
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    fn settle(ms: u64) {
+        let ctx = glib::MainContext::default();
+        let until = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < until {
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn library_view_virtualizes_cards_and_paginates_across_start_index() {
+        adw::init().unwrap();
+        let listener = runtime()
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen_starts: Arc<std::sync::Mutex<Vec<u32>>> = Default::default();
+        let server = runtime().spawn({
+            let seen = seen_starts.clone();
+            async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let seen = seen.clone();
+                    runtime().spawn(async move {
+                        let req = read_request(&mut socket).await;
+                        let url =
+                            reqwest::Url::parse(&format!("http://test{}", req.target)).unwrap();
+                        if url.path() != "/Users/user-1/Items" {
+                            respond(&mut socket, "{}").await;
+                            return;
+                        }
+                        let q: HashMap<_, _> = url.query_pairs().into_owned().collect();
+                        let start: u32 = q
+                            .get("StartIndex")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        let limit: u32 = q.get("Limit").and_then(|s| s.parse().ok()).unwrap_or(100);
+                        seen.lock().unwrap().push(start);
+                        let items: Vec<_> = (start..(start + limit).min(350))
+                            .map(|i| serde_json::json!({
+                                "Id": format!("m-{i}"),
+                                "Name": format!("Long Movie Title #{i} That Must Not Widen Card"),
+                                "Type": "Movie",
+                                "ProductionYear": 2024
+                            }))
+                            .collect();
+                        respond(
+                            &mut socket,
+                            &serde_json::json!({"Items": items, "TotalRecordCount": 350})
+                                .to_string(),
+                        )
+                        .await;
+                    });
+                }
+            }
+        });
+
+        let (api, _) = Api::new(crate::api::Client::new(&base, "test".into()));
+        let mut s = api.snapshot();
+        (s.user_id, s.token) = (Some("user-1".into()), Some("tok-1".into()));
+        api.set_session(s);
+
+        let view = LibraryView::new(api, false);
+        let window = gtk::Window::builder()
+            .default_width(1280)
+            .default_height(800)
+            .child(&view.widget)
+            .build();
+        window.present();
+        settle(60);
+        window.allocate(1280, 800, -1, None);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        view.load("movies-lib", "Movies");
+        while (view.grid.inner.store.n_items() as usize) < 350 && Instant::now() < deadline {
+            window.allocate(1280, 800, -1, None);
+            let vadj = view.grid.scroller.vadjustment();
+            vadj.set_value((vadj.upper() - vadj.page_size()).max(0.0));
+            settle(25);
+        }
+        window.allocate(1280, 800, -1, None);
+        settle(80);
+
+        assert_eq!(view.grid.inner.store.n_items(), 350);
+        assert_eq!(view.count.text(), "350 items");
+        assert_eq!(*seen_starts.lock().unwrap(), vec![0, 100, 200, 300]);
+
+        let grid_view = view.grid.scroller.child().unwrap();
+        let cards: Vec<_> = crate::ui::children(&grid_view)
+            .into_iter()
+            .filter_map(|c| c.first_child())
+            .collect();
+        assert!(cards.len() <= 220, "realized cards: {}", cards.len());
+        let visible: Vec<_> = cards.iter().filter(|c| c.width() > 0).collect();
+        assert!(visible.len() >= 6);
+        assert!(visible.iter().all(|c| c.width() == card::CARD_WIDTH));
+
+        server.abort();
+        window.close();
     }
 }
