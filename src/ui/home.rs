@@ -327,6 +327,7 @@ pub(crate) fn populate_landscape_shelf(
             title: &title,
             subtitle: &subtitle,
             show_progress: is_continue,
+            track_watched: false,
             navigate: navigate.clone(),
             play: play.clone(),
             image_source: CardImageSource::Landscape { use_episode_images },
@@ -374,7 +375,14 @@ pub(crate) fn library_item_types(collection_type: Option<&str>) -> &'static [&'s
     }
 }
 
-pub(crate) type OnFirstItem = Rc<dyn Fn(&Api, &BaseItemDto)>;
+pub(crate) type OnViewsSettled = Rc<dyn Fn(&Api, HashSet<String>)>;
+pub(crate) type OnLatestShelfEvent = Rc<dyn Fn(&Api, &str, Option<&BaseItemDto>, bool)>;
+
+#[derive(Clone)]
+pub(crate) struct LatestSpotlight {
+    pub on_views_settled: OnViewsSettled,
+    pub on_shelf_event: OnLatestShelfEvent,
+}
 
 pub(crate) fn refresh_latest_shelves(
     slot: &TaskSlot,
@@ -382,14 +390,20 @@ pub(crate) fn refresh_latest_shelves(
     api: &Api,
     layout: &HomeLayoutState,
     (poster_width, min_height): (i32, i32),
-    on_first: Option<OnFirstItem>,
+    spotlight: Option<LatestSpotlight>,
     known_views: Option<Vec<BaseItemDto>>,
 ) {
     let spawned: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
     let apply = {
-        let (api_card, layout, shelf_tasks) = (api.clone(), layout.clone(), shelf_tasks.clone());
+        let (api_card, layout, shelf_tasks, spotlight) = (
+            api.clone(),
+            layout.clone(),
+            shelf_tasks.clone(),
+            spotlight.clone(),
+        );
         move |views: Vec<BaseItemDto>, is_fresh: bool| {
             let mut keep = HashSet::new();
+            let mut expected_ids = HashSet::new();
             for view in views {
                 if !is_movie_or_show_library(&view) {
                     continue;
@@ -401,6 +415,7 @@ pub(crate) fn refresh_latest_shelves(
                 if view_id.is_empty() {
                     continue;
                 }
+                expected_ids.insert(view_id.clone());
                 let key = format!("latest:{view_id}");
                 keep.insert(key.clone());
                 if !spawned.borrow_mut().insert(view_id.clone()) {
@@ -409,10 +424,11 @@ pub(crate) fn refresh_latest_shelves(
                 let handles =
                     layout.ensure_latest_shelf(&key, &format!("Latest {name}"), min_height);
                 handles.start_loading();
-                let (api_s, layout_s, on_first_s) =
-                    (api_card.clone(), layout.clone(), on_first.clone());
+                let (api_s, layout_s, spotlight_s) =
+                    (api_card.clone(), layout.clone(), spotlight.clone());
                 let item_types = library_item_types(view.collection_type.as_deref());
                 let lid = view_id.clone();
+                let shelf_view_id = view_id.clone();
                 spawn_group_collection(
                     &shelf_tasks,
                     &api_card,
@@ -431,6 +447,22 @@ pub(crate) fn refresh_latest_shelves(
                         .await
                     },
                     move |event| {
+                        let is_fresh_event = matches!(event, HomeItemsEvent::Fresh(_));
+                        let first_item = match &event {
+                            HomeItemsEvent::Cached(items) => items.first().cloned(),
+                            HomeItemsEvent::Fresh(Ok(items)) => items.first().cloned(),
+                            HomeItemsEvent::Fresh(Err(_)) => None,
+                        };
+                        if let Some(sp) = &spotlight_s {
+                            if is_fresh_event || first_item.is_some() {
+                                (sp.on_shelf_event)(
+                                    &api_s,
+                                    &shelf_view_id,
+                                    first_item.as_ref(),
+                                    is_fresh_event,
+                                );
+                            }
+                        }
                         let items = match resolve_shelf_update(
                             event,
                             &handles.key,
@@ -448,9 +480,6 @@ pub(crate) fn refresh_latest_shelves(
                                 return;
                             }
                         };
-                        if let (Some(cb), Some(first)) = (&on_first_s, items.first()) {
-                            cb(&api_s, first);
-                        }
                         let (navigate, play) = (
                             layout_s.navigate.borrow().clone(),
                             layout_s.play.borrow().clone(),
@@ -470,6 +499,9 @@ pub(crate) fn refresh_latest_shelves(
                 );
             }
             if is_fresh {
+                if let Some(sp) = &spotlight {
+                    (sp.on_views_settled)(&api_card, expected_ids);
+                }
                 layout.prune_latest_except(&keep);
                 layout.apply();
             }
@@ -480,6 +512,7 @@ pub(crate) fn refresh_latest_shelves(
         apply(views, true);
         return;
     }
+    let api_err = api.clone();
     spawn_slot_collection(
         slot,
         api,
@@ -489,7 +522,12 @@ pub(crate) fn refresh_latest_shelves(
             let (views, is_fresh) = match event {
                 HomeItemsEvent::Cached(v) => (v, false),
                 HomeItemsEvent::Fresh(Ok(v)) => (v, true),
-                HomeItemsEvent::Fresh(Err(_)) => return,
+                HomeItemsEvent::Fresh(Err(_)) => {
+                    if let Some(sp) = &spotlight {
+                        (sp.on_views_settled)(&api_err, HashSet::new());
+                    }
+                    return;
+                }
             };
             apply(views, is_fresh);
         },

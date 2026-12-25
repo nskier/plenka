@@ -40,65 +40,29 @@ struct PlayState {
     item: Option<BaseItemDto>,
 }
 
-#[derive(Clone)]
-struct DetailPoster {
-    frame: gtk::Stack,
-    wide: ArtworkFrame,
-    narrow: ArtworkFrame,
-}
-
-impl DetailPoster {
-    fn new(picture: &gtk::Picture) -> Self {
-        let wide = ArtworkFrame::new(picture);
-        let narrow_picture = gtk::Picture::new();
-        picture
-            .bind_property("paintable", &narrow_picture, "paintable")
-            .sync_create()
-            .build();
-        let narrow = ArtworkFrame::new(&narrow_picture);
-        narrow.set_shape(180, 2.0 / 3.0);
-        let frame = gtk::Stack::new();
-        frame.set_hhomogeneous(false);
-        frame.set_vhomogeneous(false);
-        frame.set_halign(gtk::Align::Start);
-        frame.set_valign(gtk::Align::Center);
-        frame.add_named(&wide, Some("wide"));
-        frame.add_named(&narrow, Some("narrow"));
-        frame.set_visible_child_name("wide");
-        Self {
-            frame,
-            wide,
-            narrow,
-        }
-    }
-
-    fn set_item(&self, item: &BaseItemDto) {
-        let episode = item.item_type() == "Episode";
-        let ratio = if episode {
-            16.0 / 9.0
-        } else {
-            item.primary_image_aspect_ratio
-                .filter(|ratio| ratio.is_finite() && *ratio > 0.0 && *ratio < 1.0)
-                .unwrap_or(2.0 / 3.0)
-        };
-        for (frame, mut width, max_height, min_width) in if episode {
-            [(&self.wide, 400, 360.0, 300), (&self.narrow, 320, 270.0, 0)]
-        } else {
-            [(&self.wide, 240, 360.0, 240), (&self.narrow, 180, 270.0, 0)]
-        } {
-            if !episode {
-                width = width.min((max_height * ratio).round().max(1.0) as i32);
-            }
-            frame.set_shape(width, ratio);
-            frame.set_min_width(min_width.min(width));
-        }
-    }
+fn update_poster_shape(frame: &ArtworkFrame, item: &BaseItemDto) {
+    let episode = item.item_type() == "Episode";
+    let ratio = if episode {
+        16.0 / 9.0
+    } else {
+        item.primary_image_aspect_ratio
+            .filter(|r| r.is_finite() && *r > 0.0 && *r < 1.0)
+            .unwrap_or(2.0 / 3.0)
+    };
+    let (wide, min_w, narrow) = if episode {
+        (400, 300, 320)
+    } else {
+        let w = 240.min((360.0 * ratio).round().max(1.0) as i32);
+        let n = 180.min((270.0 * ratio).round().max(1.0) as i32);
+        (w, w, n)
+    };
+    frame.set_responsive_shape(wide, min_w, narrow, ratio);
 }
 
 struct DetailInner {
     page: MediaPage,
     poster: AsyncImage,
-    poster_layout: DetailPoster,
+    poster_frame: ArtworkFrame,
     series_breadcrumb: gtk::Button,
     breadcrumb_label: gtk::Label,
     kicker_label: gtk::Label,
@@ -173,7 +137,7 @@ impl DetailInner {
         true
     }
     fn populate(&mut self, api: &Api, item: &BaseItemDto, play_state: &Rc<RefCell<PlayState>>) {
-        self.poster_layout.set_item(item);
+        update_poster_shape(&self.poster_frame, item);
         self.page.set_item(api, item);
 
         let is_episode = item.item_type() == "Episode";
@@ -404,7 +368,9 @@ impl DetailInner {
             }
             if let Some(id) = episode.id {
                 self.season_cards.insert(id.clone(), card.widget.clone());
-                self.season_indicators.insert(id, card.watched);
+                if let Some(watched) = card.watched {
+                    self.season_indicators.insert(id, watched);
+                }
             }
             self.season_strip.append(&card.widget);
         }
@@ -553,7 +519,7 @@ pub struct DetailView {
 struct HeaderWidgets {
     header: gtk::Box,
     poster: AsyncImage,
-    poster_layout: DetailPoster,
+    poster_frame: ArtworkFrame,
     series_breadcrumb: gtk::Button,
     breadcrumb_label: gtk::Label,
     kicker_label: gtk::Label,
@@ -592,7 +558,7 @@ impl DetailView {
         let page = MediaPage::new(
             &header_widgets.header,
             &body_widgets.body,
-            PageLayout::Illustrated(header_widgets.poster_layout.frame.clone()),
+            PageLayout::Illustrated(header_widgets.poster_frame.clone()),
         );
         {
             let track_grid = body_widgets.track_grid.clone();
@@ -619,7 +585,7 @@ impl DetailView {
         let inner = Rc::new(RefCell::new(DetailInner {
             page: page.clone(),
             poster: header_widgets.poster,
-            poster_layout: header_widgets.poster_layout,
+            poster_frame: header_widgets.poster_frame,
             series_breadcrumb: header_widgets.series_breadcrumb,
             breadcrumb_label: header_widgets.breadcrumb_label,
             kicker_label: header_widgets.kicker_label,
@@ -931,7 +897,8 @@ fn video_quality_badge(item: &BaseItemDto) -> Option<String> {
 
 fn build_detail_header() -> HeaderWidgets {
     let poster = AsyncImage::new();
-    let poster_layout = DetailPoster::new(&poster.picture);
+    let poster_frame = ArtworkFrame::new(&poster.picture);
+    poster_frame.set_responsive_shape(240, 240, 180, 2.0 / 3.0);
 
     let breadcrumb_icon = gtk::Image::from_icon_name("go-previous-symbolic");
     breadcrumb_icon.set_pixel_size(14);
@@ -1013,13 +980,13 @@ fn build_detail_header() -> HeaderWidgets {
 
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 28);
     header.set_hexpand(true);
-    header.append(&poster_layout.frame);
+    header.append(&poster_frame);
     header.append(&info);
 
     HeaderWidgets {
         header,
         poster,
-        poster_layout,
+        poster_frame,
         series_breadcrumb,
         breadcrumb_label,
         kicker_label,
@@ -1475,12 +1442,11 @@ fn section(text: &str) -> gtk::Label {
 mod artwork_layout_tests {
     use super::*;
 
-    fn allocate_artwork(poster: &gtk::Stack) {
-        // Resolve the selected artwork layout without needing a Broadway browser
+    fn allocate_artwork(poster: &ArtworkFrame) {
+        // Resolve the artwork layout without needing a Broadway browser
         // to drive another paint/layout frame.
-        let child = poster.visible_child().unwrap();
-        let width = child.measure(gtk::Orientation::Horizontal, -1).1;
-        let height = child.measure(gtk::Orientation::Vertical, width).1;
+        let width = poster.measure(gtk::Orientation::Horizontal, -1).1;
+        let height = poster.measure(gtk::Orientation::Vertical, width).1;
         poster.allocate(width, height, -1, None);
     }
 
@@ -1510,7 +1476,7 @@ mod artwork_layout_tests {
         view.inner
             .borrow_mut()
             .populate(&api, &movie, &view.play_state);
-        let poster = view.inner.borrow().poster_layout.frame.clone();
+        let poster = view.inner.borrow().poster_frame.clone();
         let artwork = glib::Bytes::from_owned(vec![255u8; 600 * 900 * 4]);
         let texture = gtk::gdk::MemoryTexture::new(
             600,
@@ -1548,7 +1514,7 @@ mod artwork_layout_tests {
             "the foreground header must allocate space for the poster"
         );
         let wide_width = poster.width();
-        let was_wide = poster.visible_child_name().as_deref() == Some("wide");
+        let was_wide = !poster.narrow();
         window.set_child(gtk::Widget::NONE);
         let narrow = adw::Clamp::new();
         narrow.set_maximum_size(700);
@@ -1572,7 +1538,7 @@ mod artwork_layout_tests {
             poster.width_request(),
             poster.height_request(),
             view.widget.width(),
-            poster.visible_child_name().as_deref() == Some("narrow")
+            poster.narrow()
         );
         assert!(
             poster.height() > poster.width(),

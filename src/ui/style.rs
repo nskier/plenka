@@ -10,17 +10,42 @@ const APP_CSS: &str = "\
 /* =========================================================================
  * Clean Canvas UI (default)
  * ========================================================================= */
-.media-card-frame { border-radius: 10px; box-shadow: 0 2px 10px alpha(black, 0.20); }
-.media-card-image { border-radius: 10px; }
-.media-card-image-button { padding: 0; border: 0; border-radius: 10px; }
-.media-card-hover-shade { background-color: alpha(black, 0.48); opacity: 0; transition: opacity 150ms ease; }
-.media-card-image-button:hover .media-card-hover-shade { opacity: 1; }
-.media-card-play { opacity: 0; min-width: 48px; min-height: 48px; padding: 12px; transition: opacity 150ms ease; }
-.media-card-image-button:hover .media-card-play,
-.media-card-image-button:focus-within .media-card-play { opacity: 1; }
+.media-card-frame {
+  outline: 1px solid color-mix(in srgb, var(--window-fg-color) 10%, transparent);
+  outline-offset: 0;
+}
+.media-card-image-button {
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  box-shadow: none;
+  transition: box-shadow 150ms ease;
+}
+.media-card-image-button:hover,
+.media-card-image-button:active {
+  background: transparent;
+}
+.media-card-image-button:hover,
+.media-card-image-button:focus-visible {
+  box-shadow: 0 4px 14px alpha(black, 0.24);
+}
+.media-card-hover-shade { background-color: alpha(black, 0.48); }
+.media-card-play {
+  min-width: 48px;
+  min-height: 48px;
+  border-radius: 999px;
+  background: alpha(black, 0.55);
+  color: #ffffff;
+}
 .media-card-title { padding: 0; border: 0; background: transparent; box-shadow: none; }
 .media-card-title:hover, .media-card-title:active, .media-card-title:checked { background: transparent; box-shadow: none; }
-.media-card-subtitle { font-size: 0.85em; }
+.media-card-subtitle {
+  font-size: 0.85em;
+  color: color-mix(in srgb, var(--window-fg-color) 62%, transparent);
+}
 .card-grid { background: transparent; }
 .card-grid > child { padding: 8px; background: transparent; border-radius: 0; outline: none; }
 .card-grid > child:hover, .card-grid > child:focus, .card-grid > child:active, .card-grid > child:selected { background: transparent; }
@@ -50,7 +75,7 @@ const APP_CSS: &str = "\
 }
 .series-episode-overview { font-size: 0.92em; }
 .media-image-frame { border-radius: 10px; background: color-mix(in srgb, var(--window-fg-color) 7%, transparent); }
-.watched-indicator { min-width: 14px; min-height: 14px; border: 1.5px solid rgba(0, 0, 0, 0.55); border-radius: 999px; background: var(--accent-bg-color); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45); }
+.watched-indicator { min-width: 14px; min-height: 14px; border: 1.5px solid rgba(0, 0, 0, 0.55); border-radius: 999px; background: var(--accent-bg-color); }
 .watched-indicator.season-watched-indicator { min-width: 8px; min-height: 8px; border: 1.5px solid var(--window-bg-color); box-shadow: none; }
 
 /* Media page open canvas (no nested outer boxes) */
@@ -548,11 +573,15 @@ const APP_CSS: &str = "\
 }
 .editorial-page .media-card-frame {
   border-radius: 12px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
+  outline: 1px solid var(--canvas-rule);
+  outline-offset: 0;
 }
-.editorial-page .media-card-image,
 .editorial-page .media-card-image-button {
   border-radius: 12px;
+}
+.editorial-page .media-card-image-button:hover,
+.editorial-page .media-card-image-button:focus-visible {
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.30);
 }
 .editorial-page .media-card-hover-shade {
   background-color: rgba(0, 0, 0, 0.44);
@@ -579,7 +608,8 @@ const APP_CSS: &str = "\
   font-weight: 800;
 }
 .editorial-page .trickplay-tile {
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
+  outline: 1px solid var(--canvas-rule);
+  outline-offset: 0;
 }
 
 /* Home shelves & editorial utility classes */

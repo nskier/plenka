@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use adw::gtk;
@@ -10,7 +11,7 @@ use crate::api::Api;
 use crate::ui::card;
 use crate::ui::home::{
     populate_landscape_shelf, refresh_latest_shelves, scroll_step, spawn_slot_collection,
-    HomeItemsEvent, HomeLayoutState, Shelf, CONTINUE_SECTION, NEXT_SECTION,
+    HomeItemsEvent, HomeLayoutState, LatestSpotlight, Shelf, CONTINUE_SECTION, NEXT_SECTION,
 };
 use crate::ui::task::{TaskGroup, TaskSlot};
 use crate::ui::{set_play_button_content, Navigate, Play};
@@ -31,7 +32,32 @@ pub struct HomeView {
     shelf_tasks: TaskGroup,
 }
 
-type SpotlightEntry = Option<(String, BaseItemDto)>;
+type SpotlightEntry = Option<(&'static str, BaseItemDto)>;
+
+#[derive(Default)]
+struct SpotlightState {
+    settled_mask: u8, // bit 0: Continue Watching, bit 1: Next Up
+    latest_known: bool,
+    latest_expected: HashSet<String>,
+    latest_settled: HashSet<String>,
+    latest_order: Vec<(String, BaseItemDto)>,
+    slots: [SpotlightEntry; 3],
+    rendered: SpotlightEntry,
+}
+
+impl SpotlightState {
+    fn latest_all_settled(&self) -> bool {
+        self.latest_known && self.latest_expected.is_subset(&self.latest_settled)
+    }
+
+    fn reset_latest(&mut self) {
+        self.latest_known = false;
+        self.latest_expected.clear();
+        self.latest_settled.clear();
+        self.latest_order.clear();
+        self.slots[2] = None;
+    }
+}
 
 #[derive(Clone)]
 struct HeroSpotlight {
@@ -41,8 +67,7 @@ struct HeroSpotlight {
     title: HeroTitle,
     subtitle: gtk::Label,
     play_button: gtk::Button,
-    slots: Rc<RefCell<[SpotlightEntry; 3]>>,
-    rendered: Rc<RefCell<SpotlightEntry>>,
+    state: Rc<RefCell<SpotlightState>>,
     target: Rc<RefCell<Option<(String, String, String)>>>,
 }
 
@@ -62,53 +87,144 @@ impl HeroSpotlight {
             title,
             subtitle,
             play_button,
-            slots: Rc::new(RefCell::new([None, None, None])),
-            rendered: Rc::new(RefCell::new(None)),
+            state: Rc::new(RefCell::new(SpotlightState::default())),
             target: Rc::new(RefCell::new(None)),
         }
     }
 
-    fn reset(&self) {
-        *self.slots.borrow_mut() = [None, None, None];
-        *self.rendered.borrow_mut() = None;
+    fn begin_refresh(&self) {
+        let mut s = self.state.borrow_mut();
+        s.settled_mask = 0;
+        s.slots = [None, None, None];
+        s.reset_latest();
+    }
+
+    fn begin_user_data_refresh(&self) {
+        let mut s = self.state.borrow_mut();
+        s.settled_mask = 0;
+        s.slots[0] = None;
+        s.slots[1] = None;
+    }
+
+    fn begin_latest_refresh(&self) {
+        self.state.borrow_mut().reset_latest();
+    }
+
+    fn clear_display(&self) {
         *self.target.borrow_mut() = None;
         self.container.set_visible(false);
         self.title.clear_logo();
         self.page.clear_backdrop();
     }
 
-    fn set_slot(&self, api: &Api, priority: usize, kicker: &str, item: Option<&BaseItemDto>) {
-        if priority >= 3 {
+    fn reset(&self) {
+        *self.state.borrow_mut() = SpotlightState::default();
+        self.clear_display();
+    }
+
+    fn set_expected_latest(&self, api: &Api, expected: HashSet<String>) {
+        {
+            let mut s = self.state.borrow_mut();
+            s.latest_known = true;
+            s.latest_expected = expected;
+        }
+        self.commit_if_ready(api);
+    }
+
+    fn settle_priority(
+        &self,
+        api: &Api,
+        priority: usize,
+        kicker: &'static str,
+        item: Option<&BaseItemDto>,
+        is_fresh: bool,
+    ) {
+        if priority >= 2 {
             return;
         }
         {
-            let mut slots = self.slots.borrow_mut();
-            slots[priority] = item
+            let mut s = self.state.borrow_mut();
+            let valid = item
                 .filter(|i| i.id.as_deref().is_some_and(|id| !id.is_empty()))
-                .map(|i| (kicker.to_string(), i.clone()));
+                .map(|i| (kicker, i.clone()));
+            if is_fresh {
+                s.settled_mask |= 1 << priority;
+                s.slots[priority] = valid;
+            } else if valid.is_some() {
+                s.slots[priority] = valid;
+            }
         }
-        let chosen = self.slots.borrow().iter().find_map(|slot| slot.clone());
-        match chosen {
-            None => {
-                if self.rendered.borrow_mut().take().is_some() {
-                    *self.target.borrow_mut() = None;
-                    self.container.set_visible(false);
-                    self.title.clear_logo();
-                    self.page.clear_backdrop();
-                }
+        self.commit_if_ready(api);
+    }
+
+    fn settle_latest(&self, api: &Api, view_id: &str, item: Option<&BaseItemDto>, is_fresh: bool) {
+        {
+            let mut s = self.state.borrow_mut();
+            if is_fresh {
+                s.latest_settled.insert(view_id.to_string());
             }
-            Some((kicker, item)) => {
-                if self
-                    .rendered
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|(k, cur)| k == &kicker && cur.content_eq(&item))
-                {
-                    return;
+            let valid = item
+                .filter(|i| i.id.as_deref().is_some_and(|id| !id.is_empty()))
+                .cloned();
+            if let Some(pos) = s.latest_order.iter().position(|(id, _)| id == view_id) {
+                if let Some(next) = valid {
+                    s.latest_order[pos].1 = next;
+                } else if is_fresh {
+                    s.latest_order.remove(pos);
                 }
-                *self.rendered.borrow_mut() = Some((kicker.clone(), item.clone()));
-                self.render(api, &kicker, &item);
+            } else if let Some(next) = valid {
+                s.latest_order.push((view_id.to_string(), next));
             }
+            s.slots[2] = s
+                .latest_order
+                .first()
+                .map(|(_, item)| ("RECENTLY ADDED", item.clone()));
+        }
+        self.commit_if_ready(api);
+    }
+
+    fn commit_if_ready(&self, api: &Api) {
+        enum Action {
+            Render(&'static str, Box<BaseItemDto>),
+            Clear,
+            Wait,
+        }
+        let action = {
+            let mut s = self.state.borrow_mut();
+            if let Some((priority, (kicker, item))) = s
+                .slots
+                .iter()
+                .enumerate()
+                .find_map(|(p, slot)| slot.clone().map(|v| (p, v)))
+            {
+                let needed = (1u8 << priority) - 1;
+                if (s.settled_mask & needed) == needed {
+                    if s.rendered
+                        .as_ref()
+                        .is_some_and(|(k, cur)| *k == kicker && cur.content_eq(&item))
+                    {
+                        Action::Wait
+                    } else {
+                        s.rendered = Some((kicker, item.clone()));
+                        Action::Render(kicker, Box::new(item))
+                    }
+                } else {
+                    Action::Wait
+                }
+            } else if s.settled_mask == 0b11 && s.latest_all_settled() {
+                if s.rendered.take().is_some() {
+                    Action::Clear
+                } else {
+                    Action::Wait
+                }
+            } else {
+                Action::Wait
+            }
+        };
+        match action {
+            Action::Render(kicker, item) => self.render(api, kicker, &item),
+            Action::Clear => self.clear_display(),
+            Action::Wait => {}
         }
     }
 
@@ -347,28 +463,41 @@ impl HomeView {
     }
 
     pub fn refresh_user_data_shelves(&self) {
+        self.spotlight.begin_user_data_refresh();
         self.refresh_continue_watching();
         self.refresh_next_up();
     }
 
     pub fn refresh_with_views(&self, views: Option<Vec<BaseItemDto>>) {
         self.shelf_tasks.clear();
+        self.spotlight.begin_refresh();
         self.refresh_continue_watching();
         self.refresh_next_up();
-        self.refresh_latest_shelves(views);
+        self.refresh_latest_shelves_inner(views);
     }
 
     pub fn refresh_latest_shelves(&self, views: Option<Vec<BaseItemDto>>) {
-        let spotlight = self.spotlight.clone();
+        self.spotlight.begin_latest_refresh();
+        self.refresh_latest_shelves_inner(views);
+    }
+
+    fn refresh_latest_shelves_inner(&self, views: Option<Vec<BaseItemDto>>) {
+        let spotlight_views = self.spotlight.clone();
+        let spotlight_shelf = self.spotlight.clone();
         refresh_latest_shelves(
             &self.libraries_slot,
             &self.shelf_tasks.downgrade(),
             &self.api,
             &self.layout,
             (POSTER_WIDTH, 326),
-            Some(Rc::new(move |api, first| {
-                spotlight.set_slot(api, 2, "RECENTLY ADDED", Some(first));
-            })),
+            Some(LatestSpotlight {
+                on_views_settled: Rc::new(move |api, expected| {
+                    spotlight_views.set_expected_latest(api, expected);
+                }),
+                on_shelf_event: Rc::new(move |api, view_id, first, is_fresh| {
+                    spotlight_shelf.settle_latest(api, view_id, first, is_fresh);
+                }),
+            }),
             views,
         );
     }
@@ -386,11 +515,17 @@ impl HomeView {
             |api, _, _| async move { api.continue_watching(15).await },
             move |event| {
                 match &event {
-                    HomeItemsEvent::Cached(items) if !items.is_empty() => {
-                        spotlight.set_slot(&api_card, 0, "CONTINUE WATCHING", items.first())
-                    }
-                    HomeItemsEvent::Fresh(Ok(items)) => {
-                        spotlight.set_slot(&api_card, 0, "CONTINUE WATCHING", items.first())
+                    HomeItemsEvent::Cached(items) if !items.is_empty() => spotlight
+                        .settle_priority(&api_card, 0, "CONTINUE WATCHING", items.first(), false),
+                    HomeItemsEvent::Fresh(Ok(items)) => spotlight.settle_priority(
+                        &api_card,
+                        0,
+                        "CONTINUE WATCHING",
+                        items.first(),
+                        true,
+                    ),
+                    HomeItemsEvent::Fresh(Err(_)) => {
+                        spotlight.settle_priority(&api_card, 0, "CONTINUE WATCHING", None, true)
                     }
                     _ => {}
                 }
@@ -421,10 +556,13 @@ impl HomeView {
             move |event| {
                 match &event {
                     HomeItemsEvent::Cached(items) if !items.is_empty() => {
-                        spotlight.set_slot(&api_card, 1, "NEXT UP", items.first())
+                        spotlight.settle_priority(&api_card, 1, "NEXT UP", items.first(), false)
                     }
                     HomeItemsEvent::Fresh(Ok(items)) => {
-                        spotlight.set_slot(&api_card, 1, "NEXT UP", items.first())
+                        spotlight.settle_priority(&api_card, 1, "NEXT UP", items.first(), true)
+                    }
+                    HomeItemsEvent::Fresh(Err(_)) => {
+                        spotlight.settle_priority(&api_card, 1, "NEXT UP", None, true)
                     }
                     _ => {}
                 }
@@ -508,5 +646,130 @@ fn make_shelf(
         cards,
         spinner,
         key: key.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod spotlight_tests {
+    use super::*;
+    use crate::api::session_contract_tests::{read_request, respond};
+    use crate::ui::runtime;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncWriteExt;
+    use tokio::sync::watch;
+
+    const PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+        0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    fn pump_until(timeout: Duration, cond: impl Fn() -> bool) {
+        let ctx = adw::glib::MainContext::default();
+        let end = Instant::now() + timeout;
+        while Instant::now() < end && !cond() {
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(cond(), "timed out waiting for GTK condition");
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn hero_spotlight_waits_for_higher_priority_shelves_before_downloading_artwork() {
+        let tmp = std::env::temp_dir().join(format!("plenka-hero-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::env::set_var("XDG_CACHE_HOME", &tmp);
+        adw::init().unwrap();
+        let listener = runtime()
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (rel_tx, rel_rx) = watch::channel(false);
+        let (latest_hit, empty_hi) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let imgs = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let (lh, eh, im) = (latest_hit.clone(), empty_hi.clone(), imgs.clone());
+        let server = runtime().spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let (mut rel, lh, eh, im) = (rel_rx.clone(), lh.clone(), eh.clone(), im.clone());
+                runtime().spawn(async move {
+                    let t = read_request(&mut s).await.target;
+                    if t.contains("/Images/") {
+                        if t.contains("/Backdrop") || t.contains("/Logo") {
+                            im.lock().unwrap().push(t);
+                        }
+                        let h = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", PNG.len());
+                        let _ = s.write_all(h.as_bytes()).await;
+                        let _ = s.write_all(PNG).await;
+                        return;
+                    }
+                    let body = if t.contains("/Views") {
+                        r#"{"Items":[{"Id":"lib-m","Name":"Movies","Type":"CollectionFolder","CollectionType":"movies"}]}"#
+                    } else if t.contains("ParentId=lib-m") {
+                        lh.store(true, Ordering::SeqCst);
+                        r#"{"Items":[{"Id":"latest-1","Name":"Latest","Type":"Movie","BackdropImageTags":["b1"],"ImageTags":{"Primary":"p1","Logo":"l1"}}]}"#
+                    } else if t.contains("/Items/Resume") || t.contains("Filters=IsResumable") {
+                        let _ = rel.wait_for(|v| *v).await;
+                        if eh.load(Ordering::SeqCst) {
+                            r#"{"Items":[]}"#
+                        } else {
+                            r#"{"Items":[{"Id":"cw-1","Name":"CW","Type":"Movie","BackdropImageTags":["b2"],"ImageTags":{"Primary":"p2","Logo":"l2"}}]}"#
+                        }
+                    } else if t.contains("/Shows/NextUp") {
+                        let _ = rel.wait_for(|v| *v).await;
+                        r#"{"Items":[]}"#
+                    } else {
+                        r#"{"Items":[]}"#
+                    };
+                    respond(&mut s, body).await;
+                });
+            }
+        });
+
+        let (api, _) = Api::new(crate::api::Client::new(&base, "test".into()));
+        let mut s = api.snapshot();
+        (s.user_id, s.token) = (Some("u1".into()), Some("t1".into()));
+        api.set_session(s);
+        let home = HomeView::new(api);
+
+        home.refresh();
+        pump_until(Duration::from_secs(5), || latest_hit.load(Ordering::SeqCst));
+        let wait = Instant::now() + Duration::from_millis(100);
+        pump_until(Duration::from_secs(1), || Instant::now() >= wait);
+        assert!(imgs.lock().unwrap().is_empty());
+
+        let _ = rel_tx.send(true);
+        pump_until(Duration::from_secs(5), || imgs.lock().unwrap().len() == 2);
+        assert!(imgs
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|p| p.contains("/Items/cw-1/")));
+
+        imgs.lock().unwrap().clear();
+        let _ = rel_tx.send(false);
+        latest_hit.store(false, Ordering::SeqCst);
+        empty_hi.store(true, Ordering::SeqCst);
+        home.refresh();
+        pump_until(Duration::from_secs(5), || latest_hit.load(Ordering::SeqCst));
+        let _ = rel_tx.send(true);
+        pump_until(Duration::from_secs(5), || imgs.lock().unwrap().len() == 2);
+        assert!(imgs
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|p| p.contains("/Items/latest-1/")));
+        server.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

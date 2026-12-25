@@ -65,7 +65,7 @@ impl LazyCardGrid {
                 move |cell, item| {
                     cell.bind(
                         &api,
-                        item.as_ref(),
+                        item,
                         card::CARD_WIDTH,
                         navigate.borrow().is_some(),
                         play.borrow().is_some(),

@@ -1,3 +1,5 @@
+use std::borrow::Borrow;
+
 use adw::{gtk, prelude::*};
 
 use crate::api::models::BaseItemDto;
@@ -14,7 +16,6 @@ pub fn rounded_image_frame(picture: &gtk::Picture, width: i32, height: i32) -> g
     frame.set_halign(gtk::Align::Start);
     frame.set_valign(gtk::Align::Center);
     frame.set_overflow(gtk::Overflow::Hidden);
-    frame.set_child(Some(&gtk::Box::new(gtk::Orientation::Vertical, 0)));
     frame.add_overlay(picture);
     frame.set_measure_overlay(picture, false);
     frame.set_clip_overlay(picture, true);
@@ -80,12 +81,13 @@ pub fn fully_watched(item: &BaseItemDto) -> bool {
     data.played.unwrap_or(false)
 }
 
-pub fn season_fully_watched(season: &BaseItemDto, episodes: &[BaseItemDto]) -> bool {
+pub fn season_fully_watched<T: Borrow<BaseItemDto>>(season: &BaseItemDto, episodes: &[T]) -> bool {
     let Some(id) = season.id.as_deref() else {
         return fully_watched(season);
     };
     let matching = episodes
         .iter()
+        .map(Borrow::borrow)
         .filter(|episode| {
             episode
                 .season_id
@@ -148,7 +150,7 @@ mod watched_contract_tests {
             "a partial episode list must not mark the season complete"
         );
         assert!(
-            !season_fully_watched(&season, &[]),
+            !season_fully_watched::<BaseItemDto>(&season, &[]),
             "an unknown/empty season must not count as watched"
         );
         let mut metadata_season = season;
@@ -157,13 +159,13 @@ mod watched_contract_tests {
             unplayed_item_count: Some(0),
             ..Default::default()
         });
-        assert!(season_fully_watched(&metadata_season, &[]));
+        assert!(season_fully_watched::<BaseItemDto>(&metadata_season, &[]));
         metadata_season
             .user_data
             .as_mut()
             .unwrap()
             .unplayed_item_count = Some(2);
-        assert!(!season_fully_watched(&metadata_season, &[]));
+        assert!(!season_fully_watched::<BaseItemDto>(&metadata_season, &[]));
     }
 
     #[test]

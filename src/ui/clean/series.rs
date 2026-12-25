@@ -159,25 +159,8 @@ impl SeriesView {
         crate::ui::style::ensure_registered();
 
         let poster = AsyncImage::new();
-        let wide_poster = ArtworkFrame::new(&poster.picture);
-        wide_poster.set_shape(200, 2.0 / 3.0);
-        wide_poster.set_min_width(200);
-        let narrow_picture = gtk::Picture::new();
-        poster
-            .picture
-            .bind_property("paintable", &narrow_picture, "paintable")
-            .sync_create()
-            .build();
-        let narrow_poster = ArtworkFrame::new(&narrow_picture);
-        narrow_poster.set_shape(160, 2.0 / 3.0);
-        let poster_stack = gtk::Stack::new();
-        poster_stack.set_hhomogeneous(false);
-        poster_stack.set_vhomogeneous(false);
-        poster_stack.set_halign(gtk::Align::Start);
-        poster_stack.set_valign(gtk::Align::Center);
-        poster_stack.add_named(&wide_poster, Some("wide"));
-        poster_stack.add_named(&narrow_poster, Some("narrow"));
-        poster_stack.set_visible_child_name("wide");
+        let poster_frame = ArtworkFrame::new(&poster.picture);
+        poster_frame.set_responsive_shape(200, 200, 160, 2.0 / 3.0);
 
         let title = gtk::Label::new(None);
         title.set_xalign(0.0);
@@ -237,7 +220,7 @@ impl SeriesView {
 
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 28);
         header.set_hexpand(true);
-        header.append(&poster_stack);
+        header.append(&poster_frame);
         header.append(&info);
 
         let seasons = adw::WrapBox::new();
@@ -277,7 +260,7 @@ impl SeriesView {
             &header,
             &content,
             &episodes.grid,
-            PageLayout::Illustrated(poster_stack),
+            PageLayout::Illustrated(poster_frame),
         );
         page.connect_compact({
             let episodes = episodes.clone();
@@ -541,30 +524,35 @@ mod layout_tests {
         narrow.allocate(700, 900, -1, None);
         settle();
 
-        let poster_stack = view
+        let poster_frame = view
             .inner
             .poster
             .picture
             .parent()
             .unwrap()
-            .parent()
-            .unwrap()
-            .downcast::<gtk::Stack>()
+            .downcast::<ArtworkFrame>()
             .unwrap();
-        assert_eq!(
-            poster_stack.visible_child_name().as_deref(),
-            Some("narrow"),
-            "at 700px series page should switch to top-stacked narrow poster"
-        );
-        let poster_stacked = poster_stack.compute_bounds(&view.widget).unwrap();
+        let poster_stacked = poster_frame.compute_bounds(&view.widget).unwrap();
         let title_stacked = view.inner.title.compute_bounds(&view.widget).unwrap();
         assert!(
-            poster_stacked.width() >= 159.0,
-            "stacked poster should keep a comfortable width: poster={poster_stacked:?}"
+            (159.0..=161.0).contains(&poster_stacked.width()),
+            "at 700px single ArtworkFrame should resize to narrow 160px: poster={poster_stacked:?}"
         );
         assert!(
             title_stacked.y() >= poster_stacked.y() + poster_stacked.height(),
             "at 700px title should sit below the stacked poster: poster={poster_stacked:?}, title={title_stacked:?}"
+        );
+        fn count_pictures(w: &gtk::Widget) -> usize {
+            let mut n = usize::from(w.is::<gtk::Picture>());
+            for child in crate::ui::children(w) {
+                n += count_pictures(&child);
+            }
+            n
+        }
+        assert_eq!(
+            count_pictures(view.widget.upcast_ref()),
+            1,
+            "SeriesView must share a single poster gtk::Picture across wide<->narrow breakpoints"
         );
         window.close();
     }

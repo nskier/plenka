@@ -38,25 +38,8 @@ impl SeasonView {
         crate::ui::style::ensure_registered();
 
         let poster = AsyncImage::new();
-        let wide_poster = ArtworkFrame::new(&poster.picture);
-        wide_poster.set_shape(180, 2.0 / 3.0);
-        wide_poster.set_min_width(180);
-        let narrow_picture = gtk::Picture::new();
-        poster
-            .picture
-            .bind_property("paintable", &narrow_picture, "paintable")
-            .sync_create()
-            .build();
-        let narrow_poster = ArtworkFrame::new(&narrow_picture);
-        narrow_poster.set_shape(150, 2.0 / 3.0);
-        let poster_stack = gtk::Stack::new();
-        poster_stack.set_hhomogeneous(false);
-        poster_stack.set_vhomogeneous(false);
-        poster_stack.set_halign(gtk::Align::Start);
-        poster_stack.set_valign(gtk::Align::Center);
-        poster_stack.add_named(&wide_poster, Some("wide"));
-        poster_stack.add_named(&narrow_poster, Some("narrow"));
-        poster_stack.set_visible_child_name("wide");
+        let poster_frame = ArtworkFrame::new(&poster.picture);
+        poster_frame.set_responsive_shape(180, 180, 150, 2.0 / 3.0);
 
         let crumb_icon = gtk::Image::from_icon_name("go-previous-symbolic");
         crumb_icon.set_pixel_size(14);
@@ -132,7 +115,7 @@ impl SeasonView {
 
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 24);
         header.set_hexpand(true);
-        header.append(&poster_stack);
+        header.append(&poster_frame);
         header.append(&info);
 
         let body = gtk::Box::new(gtk::Orientation::Vertical, 16);
@@ -143,7 +126,7 @@ impl SeasonView {
             &header,
             &body,
             &episodes.grid,
-            PageLayout::Illustrated(poster_stack),
+            PageLayout::Illustrated(poster_frame),
         );
         page.connect_compact({
             let episodes = episodes.clone();

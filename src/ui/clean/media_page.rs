@@ -14,7 +14,7 @@ use crate::ui::virtual_list::HeaderListScrollable;
 
 pub enum PageLayout {
     Text,
-    Illustrated(gtk::Stack),
+    Illustrated(ArtworkFrame),
 }
 
 #[derive(Clone)]
@@ -174,7 +174,7 @@ impl MediaPage {
                 Some(&gtk::Orientation::Vertical.to_value()),
             );
             compact.add_setter(heading, "spacing", Some(&18i32.to_value()));
-            compact.add_setter(artwork, "visible-child-name", Some(&"narrow".to_value()));
+            compact.add_setter(artwork, "narrow", Some(&true.to_value()));
             widget.add_breakpoint(compact);
         }
         let small =
@@ -199,7 +199,7 @@ impl MediaPage {
                 Some(&gtk::Orientation::Vertical.to_value()),
             );
             small.add_setter(heading, "spacing", Some(&16i32.to_value()));
-            small.add_setter(artwork, "visible-child-name", Some(&"narrow".to_value()));
+            small.add_setter(artwork, "narrow", Some(&true.to_value()));
         }
         widget.add_breakpoint(small.clone());
         Self {
@@ -446,11 +446,23 @@ impl PageBackground {
 
 mod artwork_imp {
     use super::*;
+    #[derive(glib::Properties)]
+    #[properties(wrapper_type = super::ArtworkFrame)]
     pub struct ArtworkFrame {
         pub picture: OnceCell<gtk::Picture>,
         pub ratio: Cell<f64>,
         pub preferred_width: Cell<i32>,
+        pub narrow_width: Cell<i32>,
         pub min_width: Cell<i32>,
+        #[property(get, set = Self::set_narrow)]
+        pub narrow: Cell<bool>,
+    }
+    impl ArtworkFrame {
+        fn set_narrow(&self, value: bool) {
+            if self.narrow.replace(value) != value {
+                self.obj().queue_resize();
+            }
+        }
     }
     impl Default for ArtworkFrame {
         fn default() -> Self {
@@ -458,7 +470,9 @@ mod artwork_imp {
                 picture: OnceCell::new(),
                 ratio: Cell::new(2.0 / 3.0),
                 preferred_width: Cell::new(240),
+                narrow_width: Cell::new(180),
                 min_width: Cell::new(0),
+                narrow: Cell::new(false),
             }
         }
     }
@@ -468,6 +482,7 @@ mod artwork_imp {
         type Type = super::ArtworkFrame;
         type ParentType = gtk::Widget;
     }
+    #[glib::derived_properties]
     impl ObjectImpl for ArtworkFrame {
         fn dispose(&self) {
             if let Some(picture) = self.picture.get() {
@@ -482,8 +497,12 @@ mod artwork_imp {
             gtk::SizeRequestMode::HeightForWidth
         }
         fn measure(&self, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
-            let preferred = self.preferred_width.get();
-            let min_width = self.min_width.get().clamp(0, preferred);
+            let (preferred, min_width) = if self.narrow.get() {
+                (self.narrow_width.get(), 0)
+            } else {
+                let p = self.preferred_width.get();
+                (p, self.min_width.get().clamp(0, p))
+            };
             let ratio = self.ratio.get();
             if orientation == gtk::Orientation::Horizontal {
                 (min_width, preferred, -1, -1)
@@ -505,11 +524,7 @@ mod artwork_imp {
         }
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
             let obj = self.obj();
-            let bounds =
-                gtk::graphene::Rect::new(0.0, 0.0, obj.width() as f32, obj.height() as f32);
-            snapshot.push_rounded_clip(&gtk::gsk::RoundedRect::from_rect(bounds, 12.0));
             obj.snapshot_child(self.picture.get().unwrap(), snapshot);
-            snapshot.pop();
         }
     }
 }
@@ -533,18 +548,22 @@ impl ArtworkFrame {
         widget
     }
 
-    pub fn set_shape(&self, width: i32, ratio: f64) {
-        self.imp().preferred_width.set(width.max(1));
-        self.imp().ratio.set(if ratio.is_finite() && ratio > 0.0 {
+    pub fn set_responsive_shape(
+        &self,
+        wide_width: i32,
+        wide_min: i32,
+        narrow_width: i32,
+        ratio: f64,
+    ) {
+        let imp = self.imp();
+        imp.preferred_width.set(wide_width.max(1));
+        imp.narrow_width.set(narrow_width.max(1));
+        imp.min_width.set(wide_min.clamp(0, wide_width.max(1)));
+        imp.ratio.set(if ratio.is_finite() && ratio > 0.0 {
             ratio
         } else {
             2.0 / 3.0
         });
-        self.queue_resize();
-    }
-
-    pub fn set_min_width(&self, min_width: i32) {
-        self.imp().min_width.set(min_width.max(0));
         self.queue_resize();
     }
 }

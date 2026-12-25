@@ -217,6 +217,10 @@ struct App {
 }
 
 pub fn register_views(app: &adw::Application) {
+    if let Some(window) = app.active_window() {
+        window.present();
+        return;
+    }
     build_views(app);
 }
 
@@ -2807,5 +2811,55 @@ mod ui_mode_tests {
             assert_eq!(seen.lock().unwrap().len(), rtts);
         }
         server.abort();
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn repeated_activate_presents_existing_window_without_spawning_duplicates() {
+        if std::env::var_os("PLENKA_SINGLE_INSTANCE_CHILD").is_none() {
+            let root = std::env::temp_dir().join(format!("plenka-ui-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir(&root).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "ui::app::ui_mode_tests::repeated_activate_presents_existing_window_without_spawning_duplicates",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("PLENKA_SINGLE_INSTANCE_CHILD", "1")
+                .env("XDG_CONFIG_HOME", &root)
+                .env("XDG_CACHE_HOME", &root)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(root);
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .application_id("org.example.plenka.single_instance_test")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.connect_activate(register_views);
+        app.register(None::<&gio::Cancellable>).unwrap();
+
+        app.activate();
+        settle();
+        assert_eq!(app.windows().len(), 1);
+        let first_window = app.active_window().unwrap();
+
+        app.activate();
+        app.activate();
+        settle();
+        assert_eq!(app.windows().len(), 1);
+        assert_eq!(app.active_window().unwrap(), first_window);
+        first_window.close();
     }
 }

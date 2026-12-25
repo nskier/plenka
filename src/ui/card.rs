@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 
 #[cfg(test)]
 use adw::glib;
@@ -33,7 +34,7 @@ fn card_text_xalign() -> f32 {
 
 pub struct MediaCard {
     pub widget: gtk::Box,
-    pub watched: WatchedIndicator,
+    pub watched: Option<WatchedIndicator>,
 }
 
 #[derive(Clone, Copy)]
@@ -56,6 +57,7 @@ pub struct CardOptions<'a> {
     pub title: &'a str,
     pub subtitle: &'a str,
     pub show_progress: bool,
+    pub track_watched: bool,
     pub navigate: Option<Navigate>,
     pub play: Option<Play>,
     pub image_source: CardImageSource,
@@ -117,6 +119,7 @@ pub fn build(
         title,
         subtitle: &subtitle,
         show_progress,
+        track_watched: false,
         navigate,
         play,
         image_source: CardImageSource::Primary,
@@ -145,6 +148,7 @@ pub fn build_landscape(
         title: title_text,
         subtitle: subtitle_text,
         show_progress,
+        track_watched: true,
         navigate,
         play,
         image_source: CardImageSource::Landscape {
@@ -153,55 +157,98 @@ pub fn build_landscape(
     })
 }
 
+fn attach_lazy_hover(
+    button: &gtk::Button,
+    can_play: Rc<Cell<bool>>,
+) -> Rc<RefCell<Option<gtk::Box>>> {
+    let shade: Rc<RefCell<Option<gtk::Box>>> = Rc::new(RefCell::new(None));
+    let shade_cb = shade.clone();
+    button.connect_state_flags_changed(move |button, _| {
+        let Some(frame) = button.child().and_downcast::<gtk::Overlay>() else {
+            return;
+        };
+        let active = can_play.get()
+            && button
+                .state_flags()
+                .intersects(gtk::StateFlags::PRELIGHT | gtk::StateFlags::FOCUS_VISIBLE);
+        if active {
+            if shade_cb.borrow().is_some() {
+                return;
+            }
+            let icon = gtk::Image::from_icon_name("media-playback-start-symbolic");
+            icon.set_pixel_size(20);
+            icon.add_css_class("media-card-play");
+            icon.set_halign(gtk::Align::Center);
+            icon.set_valign(gtk::Align::Center);
+            icon.set_hexpand(true);
+            icon.set_vexpand(true);
+            icon.set_can_target(false);
+
+            let box_ = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            box_.add_css_class("media-card-hover-shade");
+            box_.set_hexpand(true);
+            box_.set_vexpand(true);
+            box_.set_can_target(false);
+            box_.append(&icon);
+            *shade_cb.borrow_mut() = Some(box_.clone());
+            frame.add_overlay(&box_);
+            frame.set_measure_overlay(&box_, false);
+        } else if let Some(existing) = shade_cb.borrow_mut().take() {
+            frame.remove_overlay(&existing);
+        }
+    });
+    shade
+}
+
 struct CardShell {
     root: gtk::Box,
     frame: gtk::Overlay,
+    image_button: Option<gtk::Button>,
+    can_play: Rc<Cell<bool>>,
+    hover_shade: Rc<RefCell<Option<gtk::Box>>>,
     image: AsyncImage,
-    hover_shade: gtk::Box,
-    play_button: gtk::Button,
-    watched: WatchedIndicator,
+    watched: RefCell<Option<WatchedIndicator>>,
     title: gtk::Label,
     title_button: gtk::Button,
-    subtitle: gtk::Label,
+    subtitle: Option<gtk::Label>,
 }
 
 impl CardShell {
-    fn new(width: i32, height: i32, box_spacing: i32) -> Self {
+    fn new(
+        width: i32,
+        height: i32,
+        box_spacing: i32,
+        with_play_button: bool,
+        with_subtitle: bool,
+    ) -> Self {
         style::ensure_registered();
 
         let image = AsyncImage::new();
-        let p = &image.picture;
-        p.set_content_fit(gtk::ContentFit::Cover);
-        p.set_halign(gtk::Align::Fill);
-        p.set_valign(gtk::Align::Fill);
-        p.set_hexpand(false);
-        p.add_css_class("media-card-image");
+        image.picture.set_hexpand(false);
 
-        let frame = rounded_image_frame(p, width, height);
+        let frame = rounded_image_frame(&image.picture, width, height);
         frame.add_css_class("media-card-frame");
-        frame.set_overflow(gtk::Overflow::Hidden);
-        frame.set_size_request(width, height);
-        frame.set_halign(gtk::Align::Start);
         frame.set_hexpand(false);
 
-        let hover_shade = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        hover_shade.add_css_class("media-card-hover-shade");
-        hover_shade.set_hexpand(true);
-        hover_shade.set_vexpand(true);
-        hover_shade.set_can_target(false);
-        hover_shade.set_visible(false);
-        frame.add_overlay(&hover_shade);
+        let can_play = Rc::new(Cell::new(with_play_button));
+        let (image_button, hover_shade) = if with_play_button {
+            let button = gtk::Button::new();
+            button.set_has_frame(false);
+            button.add_css_class("flat");
+            button.add_css_class("media-card-image-button");
+            button.set_halign(gtk::Align::Start);
+            button.set_hexpand(false);
+            button.set_focus_on_click(false);
+            button.set_cursor_from_name(Some("pointer"));
+            button.set_tooltip_text(Some("Play"));
+            button.update_property(&[gtk::accessible::Property::Label("Play")]);
+            button.set_child(Some(&frame));
+            let shade = attach_lazy_hover(&button, can_play.clone());
+            (Some(button), shade)
+        } else {
+            (None, Rc::new(RefCell::new(None)))
+        };
 
-        let play_button = gtk::Button::from_icon_name("media-playback-start-symbolic");
-        play_button.add_css_class("media-card-play");
-        play_button.add_css_class("circular");
-        play_button.set_halign(gtk::Align::Center);
-        play_button.set_valign(gtk::Align::Center);
-        play_button.set_tooltip_text(Some("Play"));
-        play_button.set_visible(false);
-        frame.add_overlay(&play_button);
-
-        let watched = WatchedIndicator::add_to(&frame, false);
         let xalign = card_text_xalign();
         let make_label = |extra: &[&str]| {
             let l = gtk::Label::new(None);
@@ -226,52 +273,67 @@ impl CardShell {
         title_button.set_hexpand(true);
         title_button.set_halign(gtk::Align::Fill);
         title_button.set_child(Some(&title));
-        let subtitle = make_label(&["dim-label", "media-card-subtitle"]);
-        subtitle.set_visible(false);
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, box_spacing);
         root.set_size_request(width, -1);
         root.set_halign(gtk::Align::Start);
         root.set_valign(gtk::Align::Start);
         root.set_hexpand(false);
-        root.append(&frame);
+        if let Some(button) = &image_button {
+            root.append(button);
+        } else {
+            root.append(&frame);
+        }
         root.append(&title_button);
-        root.append(&subtitle);
+
+        let subtitle = if with_subtitle {
+            let label = make_label(&["media-card-subtitle"]);
+            label.set_visible(false);
+            root.append(&label);
+            Some(label)
+        } else {
+            None
+        };
 
         Self {
             root,
             frame,
-            image,
+            image_button,
+            can_play,
             hover_shade,
-            play_button,
-            watched,
+            image,
+            watched: RefCell::new(None),
             title,
             title_button,
             subtitle,
         }
     }
 
-    fn connect_actions(&self, on_play: impl Fn() + Clone + 'static, on_nav: impl Fn() + 'static) {
-        let play_btn_cb = on_play.clone();
-        self.play_button.connect_clicked(move |_| play_btn_cb());
-        self.title_button.connect_clicked(move |_| on_nav());
+    fn clear_hover_shade(&self) {
+        if let Some(existing) = self.hover_shade.borrow_mut().take() {
+            self.frame.remove_overlay(&existing);
+        }
+    }
 
-        let click = gtk::GestureClick::new();
-        click.set_button(gtk::gdk::BUTTON_PRIMARY);
-        let (frame_w, play_w) = (self.frame.downgrade(), self.play_button.downgrade());
-        click.connect_released(move |gesture, _, x, y| {
-            if let (Some(frame), Some(btn)) = (frame_w.upgrade(), play_w.upgrade()) {
-                if frame
-                    .pick(x, y, gtk::PickFlags::DEFAULT)
-                    .is_some_and(|t| t == btn || t.is_ancestor(&btn))
-                {
-                    return;
+    fn set_watched(&self, watched: bool, force_create: bool) {
+        let mut slot = self.watched.borrow_mut();
+        if let Some(indicator) = slot.as_ref() {
+            indicator.set_watched(watched);
+        } else if watched || force_create {
+            *slot = Some(WatchedIndicator::add_to(&self.frame, watched));
+        }
+    }
+
+    fn connect_actions(&self, on_play: impl Fn() + 'static, on_nav: impl Fn() + 'static) {
+        if let Some(button) = &self.image_button {
+            let can_play = self.can_play.clone();
+            button.connect_clicked(move |_| {
+                if can_play.get() {
+                    on_play();
                 }
-            }
-            gesture.set_state(gtk::EventSequenceState::Claimed);
-            on_play();
-        });
-        self.frame.add_controller(click);
+            });
+        }
+        self.title_button.connect_clicked(move |_| on_nav());
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -285,6 +347,7 @@ impl CardShell {
         subtitle: &str,
         has_navigate: bool,
         has_play: bool,
+        track_watched: bool,
         image_source: CardImageSource,
     ) {
         let xalign = card_text_xalign();
@@ -294,16 +357,21 @@ impl CardShell {
         self.title_button
             .set_cursor_from_name(has_navigate.then_some("pointer"));
 
-        self.subtitle.set_xalign(xalign);
-        self.subtitle.set_text(subtitle);
-        self.subtitle.set_visible(!subtitle.is_empty());
+        if let Some(sub) = &self.subtitle {
+            sub.set_xalign(xalign);
+            sub.set_text(subtitle);
+            sub.set_visible(!subtitle.is_empty());
+        }
 
-        self.hover_shade.set_visible(has_play);
-        self.play_button.set_visible(has_play);
-        style::set_css_class(&self.frame, "media-card-image-button", has_play);
-        self.frame
-            .set_cursor_from_name(has_play.then_some("pointer"));
-        self.watched.set_watched(fully_watched(item));
+        self.can_play.set(has_play);
+        if !has_play {
+            self.clear_hover_shade();
+        }
+        if let Some(button) = &self.image_button {
+            button.set_cursor_from_name(has_play.then_some("pointer"));
+            button.set_tooltip_text(has_play.then_some("Play"));
+        }
+        self.set_watched(fully_watched(item), track_watched);
 
         if let Some((image_id, kind, tag)) = resolve_image_target(item, image_source) {
             let max_width = card_image_max_width(width, &self.image.picture);
@@ -320,7 +388,14 @@ pub fn build_card(options: CardOptions<'_>) -> MediaCard {
         CardAspect::Portrait => (options.width * 3 / 2, 5, options.item.name.as_deref()),
         CardAspect::Landscape => ((options.width as f32 * 9.0 / 16.0) as i32, 4, None),
     };
-    let shell = CardShell::new(options.width, height, box_spacing);
+    let (has_nav, has_play) = (options.navigate.is_some(), options.play.is_some());
+    let shell = CardShell::new(
+        options.width,
+        height,
+        box_spacing,
+        has_play,
+        !options.subtitle.is_empty(),
+    );
     if let Some(pct) = options
         .show_progress
         .then(|| options.item.user_data.as_ref()?.played_percentage)
@@ -330,7 +405,6 @@ pub fn build_card(options: CardOptions<'_>) -> MediaCard {
         add_progress_overlay(&shell.frame, pct);
     }
 
-    let (has_nav, has_play) = (options.navigate.is_some(), options.play.is_some());
     if has_nav || has_play {
         let play_item = options.item.clone();
         let nav_target = (
@@ -364,11 +438,12 @@ pub fn build_card(options: CardOptions<'_>) -> MediaCard {
         options.subtitle,
         has_nav,
         has_play,
+        options.track_watched,
         options.image_source,
     );
     MediaCard {
         widget: shell.root,
-        watched: shell.watched,
+        watched: shell.watched.into_inner(),
     }
 }
 
@@ -485,7 +560,7 @@ fn add_progress_overlay(frame: &gtk::Overlay, pct: f64) {
 /// Recyclable portrait card cell for virtualized `gtk::GridView` grids.
 pub(crate) struct PortraitCardCell {
     shell: CardShell,
-    bound: Rc<RefCell<Option<BaseItemDto>>>,
+    bound: Rc<RefCell<Option<Arc<BaseItemDto>>>>,
 }
 
 impl PortraitCardCell {
@@ -495,18 +570,18 @@ impl PortraitCardCell {
         navigate: Rc<RefCell<Option<Navigate>>>,
         play: Rc<RefCell<Option<Play>>>,
     ) -> Self {
-        let shell = CardShell::new(width, width * 3 / 2, 5);
+        let shell = CardShell::new(width, width * 3 / 2, 5, true, true);
         shell.root.set_halign(if editorial {
             gtk::Align::Start
         } else {
             gtk::Align::Center
         });
-        let bound: Rc<RefCell<Option<BaseItemDto>>> = Default::default();
+        let bound: Rc<RefCell<Option<Arc<BaseItemDto>>>> = Default::default();
         let (play_b, nav_b) = (bound.clone(), bound.clone());
         shell.connect_actions(
             move || {
                 if let (Some(cb), Some(item)) = (play.borrow().clone(), play_b.borrow().clone()) {
-                    cb(item);
+                    cb((*item).clone());
                 }
             },
             move || {
@@ -529,23 +604,25 @@ impl PortraitCardCell {
     pub(crate) fn bind(
         &self,
         api: &Api,
-        item: &BaseItemDto,
+        item: &Arc<BaseItemDto>,
         width: i32,
         has_navigate: bool,
         has_play: bool,
     ) {
-        let name = item.name.clone().unwrap_or_default();
-        *self.bound.borrow_mut() = Some(item.clone());
+        let name = item.name.as_deref().unwrap_or("");
+        *self.bound.borrow_mut() = Some(Arc::clone(item));
         self.shell.image.clear();
+        self.shell.clear_hover_shade();
         self.shell.bind_content(
             api,
             item,
             width,
-            &name,
+            name,
             item.name.as_deref(),
             &subtitle_for(item),
             has_navigate,
             has_play,
+            false,
             CardImageSource::Primary,
         );
     }
@@ -553,8 +630,10 @@ impl PortraitCardCell {
     pub(crate) fn unbind(&self) {
         *self.bound.borrow_mut() = None;
         self.shell.image.clear();
+        self.shell.can_play.set(false);
+        self.shell.clear_hover_shade();
         self.shell.title_button.set_tooltip_text(None);
-        self.shell.watched.set_watched(false);
+        self.shell.set_watched(false, false);
     }
 }
 
@@ -842,5 +921,135 @@ mod layout_tests {
             "unfilled trough bottom row leaked photo underneath: rgb=({tr},{tg},{tb})"
         );
         window.close();
+    }
+
+    fn count_widgets(root: &impl IsA<gtk::Widget>) -> usize {
+        1 + crate::ui::children(root)
+            .iter()
+            .map(count_widgets)
+            .sum::<usize>()
+    }
+
+    fn inspect_gsk(node: &gtk::gsk::RenderNode, depth: usize, stats: &mut (usize, usize, usize)) {
+        use gtk::gsk::{self, RenderNodeType as T};
+        stats.0 += 1;
+        if matches!(
+            node.node_type(),
+            T::OutsetShadowNode | T::BlurNode | T::OpacityNode
+        ) {
+            stats.1 += 1;
+        }
+        let next = if node.is::<gsk::RoundedClipNode>() {
+            stats.2 = stats.2.max(depth + 1);
+            depth + 1
+        } else {
+            depth
+        };
+        if let Some(c) = node.downcast_ref::<gsk::ContainerNode>() {
+            for i in 0..c.n_children() {
+                inspect_gsk(&c.child(i), next, stats);
+            }
+        } else if let Some(ch) = node
+            .downcast_ref::<gsk::ClipNode>()
+            .map(|n| n.child())
+            .or_else(|| {
+                node.downcast_ref::<gsk::RoundedClipNode>()
+                    .map(|n| n.child())
+            })
+            .or_else(|| node.downcast_ref::<gsk::TransformNode>().map(|n| n.child()))
+            .or_else(|| node.downcast_ref::<gsk::OpacityNode>().map(|n| n.child()))
+            .or_else(|| node.downcast_ref::<gsk::ShadowNode>().map(|n| n.child()))
+            .or_else(|| node.downcast_ref::<gsk::BlurNode>().map(|n| n.child()))
+        {
+            inspect_gsk(&ch, next, stats);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn lean_idle_media_cards_avoid_dummy_box_blur_shadows_and_eager_hover_widgets() {
+        adw::init().unwrap();
+        let (api, _) = Api::new(crate::api::Client::new("http://127.0.0.1:1", "test".into()));
+        let played = Rc::new(Cell::new(0u32));
+        let played_cb = played.clone();
+        let nav: Navigate = Rc::new(|_, _, _| {});
+        let play: Play = Rc::new(move |_| played_cb.set(played_cb.get() + 1));
+        let item = BaseItemDto {
+            id: Some("movie-1".into()),
+            name: Some("Dune: Part Two".into()),
+            type_field: Some("Movie".into()),
+            production_year: Some(2024),
+            ..Default::default()
+        };
+        let tex = gtk::gdk::MemoryTexture::new(
+            180,
+            270,
+            gtk::gdk::MemoryFormat::R8g8b8a8,
+            &glib::Bytes::from_owned(vec![128u8; 180 * 270 * 4]),
+            180 * 4,
+        );
+        let ctx = glib::MainContext::default();
+        for editorial in [false, true] {
+            let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            if editorial {
+                root.add_css_class("editorial-page");
+                root.add_css_class("canvas-dark");
+            }
+            let c = build(
+                &api,
+                &item,
+                CARD_WIDTH,
+                false,
+                Some(nav.clone()),
+                Some(play.clone()),
+            );
+            let btn = c.first_child().unwrap().downcast::<gtk::Button>().unwrap();
+            let frame = btn.child().unwrap().downcast::<gtk::Overlay>().unwrap();
+            assert_eq!(btn.accessible_role(), gtk::AccessibleRole::Button);
+            assert!(frame.child().is_none() && count_widgets(&c) <= 7);
+            crate::ui::children(&frame)[0]
+                .clone()
+                .downcast::<gtk::Picture>()
+                .unwrap()
+                .set_paintable(Some(&tex));
+            root.append(&c);
+            let win = gtk::Window::builder()
+                .default_width(400)
+                .default_height(400)
+                .child(&root)
+                .build();
+            win.present();
+            gtk::prelude::GtkWindowExt::set_focus(&win, gtk::Widget::NONE);
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            root.allocate(400, 400, -1, None);
+            c.allocate(CARD_WIDTH, 320, -1, None);
+            let snap = gtk::Snapshot::new();
+            root.snapshot_child(&c, &snap);
+            let mut stats = (0, 0, 0);
+            inspect_gsk(&snap.to_node().unwrap(), 0, &mut stats);
+            assert_eq!(
+                stats.1, 0,
+                "idle blur/shadow/opacity (editorial={editorial})"
+            );
+            assert!(stats.2 <= 1 && stats.0 <= 12, "gsk stats={stats:?}");
+            if !editorial {
+                btn.set_state_flags(gtk::StateFlags::PRELIGHT, false);
+                assert_eq!(crate::ui::children(&frame).len(), 2);
+                btn.unset_state_flags(gtk::StateFlags::PRELIGHT);
+                assert_eq!(crate::ui::children(&frame).len(), 1);
+                assert!(btn.activate());
+                let end = std::time::Instant::now() + std::time::Duration::from_millis(600);
+                while played.get() == 0 && std::time::Instant::now() < end {
+                    while ctx.pending() {
+                        ctx.iteration(false);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert_eq!(played.get(), 1);
+            }
+            win.close();
+        }
     }
 }

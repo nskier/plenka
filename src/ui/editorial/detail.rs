@@ -350,7 +350,9 @@ impl DetailInner {
             }
             if let Some(id) = episode.id {
                 self.season_cards.insert(id.clone(), card.widget.clone());
-                self.season_indicators.insert(id, card.watched);
+                if let Some(watched) = card.watched {
+                    self.season_indicators.insert(id, watched);
+                }
             }
             self.season_strip.append(&card.widget);
         }
