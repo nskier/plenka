@@ -131,15 +131,28 @@ pub fn register_views(app: &adw::Application) {
 }
 
 fn build_views(app: &adw::Application) -> AppRef {
+    let config = StoredConfig::load();
+    let (api, events) = init_api(&config);
+    let boot_generation = api.generation();
+
+    // Overlap stored-token I/O, HTTP client / OS CA bundle initialization, and
+    // auto-login validation on Tokio with GTK CSS/icon/window construction.
+    let pending_auto_login = if let Some((server, account)) = auto_login_target(&config) {
+        let rx = spawn_account_connect(api.clone(), &config, &server, &account);
+        Some((server, account, rx))
+    } else {
+        let warm_api = api.clone();
+        runtime().spawn(async move {
+            warm_api.warm_http_client().await;
+        });
+        None
+    };
+
     crate::ui::style::ensure_registered();
     gtk::Window::set_default_icon_name("com.nskier.plenka");
-    let config = StoredConfig::load();
     crate::ui::card::set_editorial_mode(config.immersive_ui);
     crate::ui::cache::schedule_cache_eviction(config.cache_size_mb);
     apply_theme(&config.theme);
-
-    let (api, events) = init_api(&config);
-    let boot_generation = api.generation();
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
@@ -193,15 +206,50 @@ fn build_views(app: &adw::Application) -> AppRef {
     wire_app(&app_ref);
     wire_header_controls(&app_ref, &shell);
 
-    window.present();
-
     spawn_event_loop(Rc::downgrade(&app_ref), events);
     runtime().spawn(async move {
         api.websocket_sync_loop().await;
     });
-    schedule_auto_login(Rc::downgrade(&app_ref), boot_generation);
+    if let Some((server, account, rx)) = pending_auto_login {
+        let weak = Rc::downgrade(&app_ref);
+        if let Ok(result) = rx.try_recv() {
+            app_ref.borrow_mut().finish_account_connect(
+                &weak,
+                boot_generation,
+                server,
+                account,
+                true,
+                Ok(result),
+            );
+        } else {
+            app_ref.borrow_mut().show_login("Reconnecting…");
+            glib::spawn_future_local(async move {
+                let result = rx.recv().await;
+                if let Some(rc) = weak.upgrade() {
+                    rc.borrow_mut().finish_account_connect(
+                        &weak,
+                        boot_generation,
+                        server,
+                        account,
+                        true,
+                        result,
+                    );
+                }
+            });
+        }
+    }
+
+    window.present();
 
     app_ref
+}
+
+fn auto_login_target(config: &StoredConfig) -> Option<(SavedServer, SavedAccount)> {
+    let url = config.server_url.as_deref()?.trim_end_matches('/');
+    let uid = config.user_id.as_deref()?;
+    let server = config.servers.iter().find(|s| s.url == url)?.clone();
+    let account = server.accounts.iter().find(|a| a.user_id == uid)?.clone();
+    Some((server, account))
 }
 
 fn init_api(config: &StoredConfig) -> (Api, tokio::sync::mpsc::UnboundedReceiver<ApiEvent>) {
@@ -612,18 +660,6 @@ fn spawn_event_loop(
     });
 }
 
-fn schedule_auto_login(boot_app: AppWeak, boot_generation: u64) {
-    glib::idle_add_local(move || {
-        if let Some(rc) = boot_app.upgrade() {
-            let mut app = rc.borrow_mut();
-            if app.api.generation() == boot_generation {
-                app.attempt_auto_login(&boot_app);
-            }
-        }
-        glib::ControlFlow::Break
-    });
-}
-
 fn update_back_tooltip(navigation: &adw::NavigationView, back_button: &gtk::Button) {
     let tooltip = navigation
         .visible_page()
@@ -729,9 +765,16 @@ impl App {
         self.stack.set_visible_child_name("main");
     }
 
-    fn refresh_after_login(&mut self, self_weak: &AppWeak) {
+    fn refresh_after_login(
+        &mut self,
+        self_weak: &AppWeak,
+        preloaded_views: Option<Vec<crate::api::models::BaseItemDto>>,
+    ) {
         self.home_view.refresh();
-        self.build_topbar_libraries(self_weak);
+        match preloaded_views {
+            Some(views) => self.apply_loaded_libraries(views),
+            None => self.build_topbar_libraries(self_weak),
+        }
         let api = self.api.clone();
         runtime().spawn(async move {
             crate::ui::series::refresh_cached_series(&api).await;
@@ -824,9 +867,15 @@ impl App {
         crate::ui::schedule_heap_trim();
     }
 
-    fn install_authenticated_session(&mut self, session: Session, username: String) {
+    fn install_authenticated_session(
+        &mut self,
+        session: Session,
+        username: String,
+        persist_token: bool,
+    ) {
         self.stop_playback();
         self.reset_authenticated_views();
+        let previous_config = self.config.clone();
         self.config.server_url = Some(session.base_url.clone());
         self.config.server_name = session.server_name.clone();
         self.config.server_id = session.server_id.clone();
@@ -847,26 +896,30 @@ impl App {
         });
         self.selected_server = Some(session.base_url.trim_end_matches('/').to_string());
 
-        if let Some(token) = session.token.as_deref() {
-            let config_for_token = self.config.clone();
-            let token = token.to_string();
-            let (tx, rx) = bounded(1);
-            runtime().spawn_blocking(move || {
-                let res = config_for_token.store_token(&token, false);
-                let _ = tx.send_blocking(res);
-            });
-            let toast_weak = self.toast.downgrade();
-            glib::spawn_future_local(async move {
-                if let Ok(Err(e)) = rx.recv().await {
-                    if let Some(toast) = toast_weak.upgrade() {
-                        toast.add_toast(adw::Toast::new(&format!("Token storage failed: {e}")));
+        if persist_token {
+            if let Some(token) = session.token.as_deref() {
+                let config_for_token = self.config.clone();
+                let token = token.to_string();
+                let (tx, rx) = bounded(1);
+                runtime().spawn_blocking(move || {
+                    let res = config_for_token.store_token(&token, false);
+                    let _ = tx.send_blocking(res);
+                });
+                let toast_weak = self.toast.downgrade();
+                glib::spawn_future_local(async move {
+                    if let Ok(Err(e)) = rx.recv().await {
+                        if let Some(toast) = toast_weak.upgrade() {
+                            toast.add_toast(adw::Toast::new(&format!("Token storage failed: {e}")));
+                        }
                     }
-                }
-            });
+                });
+            }
         }
-        if let Err(e) = self.config.save() {
-            self.toast
-                .add_toast(adw::Toast::new(&format!("Config save failed: {e}")));
+        if self.config != previous_config {
+            if let Err(e) = self.config.save() {
+                self.toast
+                    .add_toast(adw::Toast::new(&format!("Config save failed: {e}")));
+            }
         }
         self.api.set_session(session);
     }
@@ -1315,6 +1368,17 @@ impl App {
         self.show_login("");
     }
 
+    fn apply_loaded_libraries(&mut self, views: Vec<crate::api::models::BaseItemDto>) {
+        self.reset_topbar_libraries();
+        self.libraries = views
+            .into_iter()
+            .filter(|view| {
+                view.is_video_library() && view.id.as_deref().is_some_and(|id| !id.is_empty())
+            })
+            .collect();
+        self.apply_library_preferences();
+    }
+
     fn build_topbar_libraries(&mut self, self_weak: &AppWeak) {
         self.reset_topbar_libraries();
         let api = self.api.clone();
@@ -1333,115 +1397,127 @@ impl App {
                 };
                 let mut a = rc.borrow_mut();
                 if a.api.generation() == generation {
-                    a.libraries = views
-                        .into_iter()
-                        .filter(|view| {
-                            view.is_video_library()
-                                && view.id.as_deref().is_some_and(|id| !id.is_empty())
-                        })
-                        .collect();
-                    a.apply_library_preferences();
+                    a.apply_loaded_libraries(views);
                 }
             }
         });
     }
 
-    fn attempt_auto_login(&mut self, self_weak: &AppWeak) {
-        let Some(server) = self.selected_server() else {
-            return;
-        };
-        let Some(account) = server
-            .accounts
-            .iter()
-            .find(|account| Some(&account.user_id) == self.config.user_id.as_ref())
-            .cloned()
-        else {
-            return;
-        };
-        self.connect_account(self_weak, account, true);
-    }
-
-    fn connect_account(&mut self, self_weak: &AppWeak, account: SavedAccount, automatic: bool) {
+    fn connect_account(&mut self, self_weak: &AppWeak, account: SavedAccount) {
         let Some(server) = self.selected_server() else {
             return;
         };
         self.disconnect_session();
         let generation = self.api.generation();
-        let config = self.config.account_config(&server, &account);
-        let mut candidate = Session {
-            base_url: server.url.clone(),
-            server_name: Some(server.name.clone()),
-            server_id: server.id.clone(),
-            user_id: Some(account.user_id.clone()),
-            token: None,
-            device_id: self.config.device_id(),
-        };
         self.show_login("Reconnecting…");
-        let api = self.api.clone();
+        let rx = spawn_account_connect(self.api.clone(), &self.config, &server, &account);
         let weak = self_weak.clone();
-        let (tx, rx) = bounded(1);
-        runtime().spawn(async move {
-            let result = async {
-                let token = tokio::task::spawn_blocking(move || config.load_token(false)).await?;
-                let Some(token) = token else {
-                    return Ok(None);
-                };
-                candidate.token = Some(token);
-                api.views_with(&candidate).await?;
-                Ok::<_, anyhow::Error>(Some(candidate))
-            }
-            .await;
-            let _ = tx.send(result).await;
-        });
         glib::spawn_future_local(async move {
             let result = rx.recv().await;
             let Some(rc) = weak.upgrade() else {
                 return;
             };
-            let mut a = rc.borrow_mut();
-            if a.api.generation() != generation {
-                return;
-            }
-            match result {
-                Ok(Ok(Some(session))) => {
-                    a.install_authenticated_session(session, account.username);
-                    a.refresh_after_login(&weak);
-                    a.show_main();
-                }
-                Ok(Ok(None)) => {
-                    a.show_login("Select an account to sign in.");
-                    if !automatic {
-                        a.login_page.add_account(server, Some(account.username));
-                    }
-                }
-                Ok(Err(error)) => {
-                    let invalid_token = error
-                        .chain()
-                        .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
-                        .any(|cause| {
-                            matches!(
-                                cause.status(),
-                                Some(
-                                    reqwest::StatusCode::UNAUTHORIZED
-                                        | reqwest::StatusCode::FORBIDDEN
-                                )
-                            )
-                        });
-                    if invalid_token {
-                        a.show_login("This account needs to sign in again.");
-                        if !automatic {
-                            a.login_page.add_account(server, Some(account.username));
-                        }
-                    } else {
-                        a.show_login("Could not reconnect. Check the server connection, then select the account to retry.");
-                    }
-                }
-                Err(_) => {
-                    a.show_login("Connection task ended unexpectedly. Select an account to retry.")
-                }
-            }
+            rc.borrow_mut()
+                .finish_account_connect(&weak, generation, server, account, false, result);
         });
     }
+
+    fn finish_account_connect(
+        &mut self,
+        weak: &AppWeak,
+        generation: u64,
+        server: SavedServer,
+        account: SavedAccount,
+        automatic: bool,
+        result: Result<ConnectResult, async_channel::RecvError>,
+    ) {
+        if self.api.generation() != generation {
+            return;
+        }
+        match result {
+            Ok(Ok(Some((session, views, origin)))) => {
+                self.install_authenticated_session(
+                    session,
+                    account.username,
+                    origin == crate::config::TokenOrigin::NeedsPersist,
+                );
+                self.refresh_after_login(weak, Some(views));
+                self.show_main();
+            }
+            Ok(Ok(None)) => {
+                self.show_login("Select an account to sign in.");
+                if !automatic {
+                    self.login_page.add_account(server, Some(account.username));
+                }
+            }
+            Ok(Err(error)) => {
+                let invalid_token = error
+                    .chain()
+                    .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
+                    .any(|cause| {
+                        matches!(
+                            cause.status(),
+                            Some(
+                                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+                            )
+                        )
+                    });
+                if invalid_token {
+                    self.show_login("This account needs to sign in again.");
+                    if !automatic {
+                        self.login_page.add_account(server, Some(account.username));
+                    }
+                } else {
+                    self.show_login("Could not reconnect. Check the server connection, then select the account to retry.");
+                }
+            }
+            Err(_) => {
+                self.show_login("Connection task ended unexpectedly. Select an account to retry.")
+            }
+        }
+    }
+}
+
+type ConnectResult = anyhow::Result<
+    Option<(
+        Session,
+        Vec<crate::api::models::BaseItemDto>,
+        crate::config::TokenOrigin,
+    )>,
+>;
+
+fn spawn_account_connect(
+    api: Api,
+    config: &StoredConfig,
+    server: &SavedServer,
+    account: &SavedAccount,
+) -> async_channel::Receiver<ConnectResult> {
+    let account_config = config.account_config(server, account);
+    let mut candidate = Session {
+        base_url: server.url.clone(),
+        server_name: Some(server.name.clone()),
+        server_id: server.id.clone(),
+        user_id: Some(account.user_id.clone()),
+        token: None,
+        device_id: config.device_id(),
+    };
+    let (tx, rx) = bounded(1);
+    runtime().spawn(async move {
+        let result = async {
+            let token_task =
+                tokio::task::spawn_blocking(move || account_config.load_token_with_origin(false));
+            let (token_res, ()) = tokio::join!(token_task, api.warm_http_client());
+            let Some((token, origin)) = token_res? else {
+                return Ok(None);
+            };
+            candidate.token = Some(token);
+            let views = api.views_with(&candidate).await?;
+            Ok(Some((candidate, views, origin)))
+        }
+        .await;
+        let _ = tx.send(result).await;
+    });
+    rx
 }
 
 fn apply_theme(theme: &str) {
@@ -1726,10 +1802,10 @@ fn wire_app(app: &AppRef) {
                     a.selected_server = Some(url);
                     a.open_accounts();
                 }
-                LoginAction::AccountSelected(account) => a.connect_account(&weak, account, false),
+                LoginAction::AccountSelected(account) => a.connect_account(&weak, account),
                 LoginAction::Connected(session, username) => {
-                    a.install_authenticated_session(session, username);
-                    a.refresh_after_login(&weak);
+                    a.install_authenticated_session(session, username, true);
+                    a.refresh_after_login(&weak, None);
                     a.show_main();
                 }
             }

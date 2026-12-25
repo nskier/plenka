@@ -107,7 +107,17 @@ impl Api {
             Err(_) => return WsOutcome::Disconnected(DisconnectKind::BeforeConnect),
         };
 
-        let connect_fut = tokio_tungstenite::connect_async(request);
+        let is_tls = request.uri().scheme_str() == Some("wss");
+        let connect_fut = async move {
+            let connector = if is_tls {
+                Some(tokio_tungstenite::Connector::Rustls(
+                    super::shared_tls_config_async().await,
+                ))
+            } else {
+                Some(tokio_tungstenite::Connector::Plain)
+            };
+            tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector).await
+        };
         tokio::pin!(connect_fut);
         let connect_timeout = tokio::time::sleep(CONNECT_TIMEOUT);
         tokio::pin!(connect_timeout);
