@@ -1,11 +1,17 @@
 use std::collections::VecDeque;
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
+use bytes::Bytes;
 use futures_util::{stream, StreamExt};
-use gdk_pixbuf::prelude::*;
 use tokio::sync::mpsc;
+use zune_jpeg::zune_core::bytestream::ZCursor;
+use zune_jpeg::zune_core::colorspace::ColorSpace;
+use zune_jpeg::zune_core::options::DecoderOptions;
+use zune_jpeg::JpegDecoder;
 
 use crate::api::{models::TrickplayInfo, Api, Session};
 
@@ -13,12 +19,24 @@ use super::ipc;
 
 pub const TRICKPLAY_WINDOW_BYTES: usize = 50 * 1024 * 1024;
 pub const TRICKPLAY_MICROBATCHES: i64 = 10;
-pub const TRICKPLAY_TILE_CACHE_SIZE: usize = 4;
+pub const TRICKPLAY_TILE_CACHE_SIZE: usize = 16;
 pub const TRICKPLAY_TILE_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const TRICKPLAY_FETCH_CONCURRENCY: usize = 4;
+
+#[derive(Clone, Debug)]
+pub enum TrickplayWindowData {
+    Owned(Arc<Vec<u8>>),
+    #[cfg(target_os = "linux")]
+    Memfd {
+        slot: usize,
+        epoch: u64,
+        len: usize,
+    },
+}
 
 #[derive(Clone, Debug)]
 pub struct TrickplayWindow {
-    pub data: Arc<Vec<u8>>,
+    pub data: TrickplayWindowData,
     pub first: i64,
     pub count: i64,
     pub total: i64,
@@ -38,11 +56,11 @@ pub struct TrickplayTarget {
 
 #[derive(Default)]
 pub struct TrickplayTileCache {
-    entries: VecDeque<(i64, Arc<Vec<u8>>)>,
+    entries: VecDeque<(i64, Bytes)>,
 }
 
 impl TrickplayTileCache {
-    pub fn get(&mut self, index: i64) -> Option<Arc<Vec<u8>>> {
+    pub fn get(&mut self, index: i64) -> Option<Bytes> {
         let position = self
             .entries
             .iter()
@@ -53,9 +71,12 @@ impl TrickplayTileCache {
         Some(data)
     }
 
-    pub fn insert(&mut self, index: i64, data: Arc<Vec<u8>>) {
+    pub fn insert(&mut self, index: i64, data: Bytes) {
         if data.len() > TRICKPLAY_TILE_CACHE_BYTES {
             return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(cached, _)| *cached == index) {
+            self.entries.remove(pos);
         }
         while self.entries.len() >= TRICKPLAY_TILE_CACHE_SIZE
             || self
@@ -92,6 +113,7 @@ pub struct TrickplayWindowPlan {
     pub count: i64,
     pub first_tile: i64,
     pub last_tile: i64,
+    pub center_tile: i64,
     pub microbatch_frames: i64,
     pub focus_microbatch: i64,
 }
@@ -158,6 +180,7 @@ pub fn trickplay_window_plan(geometry: TrickplayGeometry, seconds: f64) -> Trick
         count,
         first_tile: first / geometry.frames_per_tile,
         last_tile: (first + count - 1) / geometry.frames_per_tile,
+        center_tile: center / geometry.frames_per_tile,
         microbatch_frames,
         focus_microbatch,
     }
@@ -166,44 +189,180 @@ pub fn trickplay_window_plan(geometry: TrickplayGeometry, seconds: f64) -> Trick
 #[cfg(target_os = "linux")]
 mod platform {
     use std::ffi::CString;
-    use std::io::{Seek, SeekFrom, Write};
+    use std::ops::Range;
     use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+    use std::ptr::NonNull;
+    use std::sync::Arc;
 
     use anyhow::{anyhow, Context, Result};
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, RwLock};
 
-    use super::{ipc, TrickplayWindow};
+    use super::{ipc, TrickplayWindow, TrickplayWindowData};
+
+    pub(crate) struct MemfdSlot {
+        file: std::fs::File,
+        ptr: Option<NonNull<u8>>,
+        mapped_len: usize,
+        valid_len: usize,
+    }
+
+    // SAFETY: `MemfdSlot` uniquely owns its `MAP_SHARED` mapping and is only
+    // accessed behind its `RwLock` (shared reads or exclusive writes).
+    unsafe impl Send for MemfdSlot {}
+    unsafe impl Sync for MemfdSlot {}
+
+    impl Drop for MemfdSlot {
+        fn drop(&mut self) {
+            self.unmap();
+        }
+    }
+
+    impl MemfdSlot {
+        fn new(file: std::fs::File) -> Self {
+            Self {
+                file,
+                ptr: None,
+                mapped_len: 0,
+                valid_len: 0,
+            }
+        }
+
+        fn unmap(&mut self) {
+            if let Some(ptr) = self.ptr.take() {
+                unsafe {
+                    let _ = libc::munmap(ptr.as_ptr().cast::<libc::c_void>(), self.mapped_len);
+                }
+            }
+            self.mapped_len = 0;
+        }
+
+        pub(crate) fn ensure_mut_slice(&mut self, needed: usize) -> std::io::Result<&mut [u8]> {
+            if needed == 0 {
+                self.valid_len = 0;
+                return Ok(&mut []);
+            }
+            if needed > self.mapped_len {
+                self.unmap();
+                self.file.set_len(needed as u64)?;
+                let raw = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        needed,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_SHARED,
+                        self.file.as_raw_fd(),
+                        0,
+                    )
+                };
+                if raw == libc::MAP_FAILED {
+                    return Err(std::io::Error::last_os_error());
+                }
+                self.ptr = Some(
+                    NonNull::new(raw.cast::<u8>())
+                        .ok_or_else(|| std::io::Error::other("mmap returned null"))?,
+                );
+                self.mapped_len = needed;
+            }
+            self.valid_len = needed;
+            let ptr = self.ptr.expect("mapped above");
+            // SAFETY: `needed <= self.mapped_len` and `&mut self` grants exclusive access.
+            Ok(unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), needed) })
+        }
+
+        pub(crate) fn release(&mut self) {
+            // Unmap before truncating so no mapping ever spans truncated pages.
+            self.unmap();
+            self.valid_len = 0;
+            let _ = self.file.set_len(0);
+        }
+
+        pub(crate) fn read_range(&self, range: Range<usize>) -> Option<&[u8]> {
+            let ptr = self.ptr?;
+            // SAFETY: `self.valid_len <= self.mapped_len` is maintained by `ensure_mut_slice`.
+            unsafe { std::slice::from_raw_parts(ptr.as_ptr(), self.valid_len) }.get(range)
+        }
+    }
+
+    #[derive(Clone)]
+    pub struct DirectMemfdTarget {
+        pub(crate) write_target: Option<(usize, u64, Arc<RwLock<MemfdSlot>>)>,
+        pub(crate) previous_slot: Option<(usize, Arc<RwLock<MemfdSlot>>)>,
+    }
 
     pub struct TrickplayBuffers {
-        pub(crate) files: [std::fs::File; 2],
+        pub(crate) slots: [Arc<RwLock<MemfdSlot>>; 2],
+        pub(crate) raw_fds: [RawFd; 2],
         pub(crate) active: Option<usize>,
         pub(crate) awaiting_ack_fd: Option<i32>,
+        pub(crate) epoch: u64,
         pub(crate) queued: Option<TrickplayWindow>,
     }
 
     impl TrickplayBuffers {
         pub fn raw_fds(&self) -> [RawFd; 2] {
-            [self.files[0].as_raw_fd(), self.files[1].as_raw_fd()]
+            self.raw_fds
+        }
+
+        /// Snapshot direct-to-`memfd` handles. Direct writes into the inactive
+        /// `memfd` are permitted ONLY when no previous window awaits ack.
+        pub fn prepare_target(&self) -> DirectMemfdTarget {
+            let write_target = self.awaiting_ack_fd.is_none().then(|| {
+                let index = self.active.map_or(0, |active| 1 - active);
+                (index, self.epoch, Arc::clone(&self.slots[index]))
+            });
+            let previous_slot = self
+                .active
+                .map(|active| (active, Arc::clone(&self.slots[active])));
+            DirectMemfdTarget {
+                write_target,
+                previous_slot,
+            }
         }
 
         pub fn clear_queued(&mut self) {
             self.queued = None;
+            self.epoch = self.epoch.wrapping_add(1);
+            if self.awaiting_ack_fd.is_none() {
+                match self.active {
+                    Some(active) => {
+                        if let Ok(mut guard) = self.slots[1 - active].try_write() {
+                            guard.release();
+                        }
+                    }
+                    None => {
+                        for slot in &self.slots {
+                            if let Ok(mut guard) = slot.try_write() {
+                                guard.release();
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         #[cfg(test)]
-        pub fn is_awaiting_ack(&self) -> bool {
-            self.awaiting_ack_fd.is_some()
+        pub(crate) async fn slot_file_len(&self, index: usize) -> u64 {
+            self.slots[index]
+                .read()
+                .await
+                .file
+                .metadata()
+                .map(|m| m.len())
+                .unwrap_or(0)
         }
 
         #[cfg(test)]
-        pub fn has_queued(&self) -> bool {
-            self.queued.is_some()
+        pub(crate) async fn slot_bytes(&self, index: usize, len: usize) -> Vec<u8> {
+            self.slots[index]
+                .read()
+                .await
+                .read_range(0..len)
+                .unwrap_or_default()
+                .to_vec()
         }
 
         /// Publish a trickplay window into the inactive `memfd`, or queue it if
         /// the previous window has not yet been acknowledged by Lua.
-        ///
-        /// Returns `Ok(true)` when published immediately, `Ok(false)` when queued.
         pub async fn publish_or_queue(
             &mut self,
             commands: &mpsc::Sender<ipc::MpvCommand>,
@@ -214,23 +373,30 @@ mod platform {
                 return Ok(false);
             }
             let index = self.active.map_or(0, |active| 1 - active);
-            let mut file = self.files[index]
-                .try_clone()
-                .context("cloning trickplay buffer handle")?;
-            let target_fd = self.files[index].as_raw_fd();
-            let data = window.data.clone();
-            tokio::task::spawn_blocking(move || {
-                file.set_len(data.len() as u64)?;
-                file.seek(SeekFrom::Start(0))?;
-                file.write_all(&data)?;
-                Ok::<(), std::io::Error>(())
-            })
-            .await
-            .context("joining trickplay buffer writer")?
-            .context("writing trickplay buffer")?;
+            let target_fd = self.raw_fds[index];
+
+            match &window.data {
+                TrickplayWindowData::Memfd { slot, epoch, .. } => {
+                    if *slot != index || *epoch != self.epoch {
+                        return Err(anyhow!("stale direct trickplay memfd target"));
+                    }
+                }
+                TrickplayWindowData::Owned(data) => {
+                    let mut guard = Arc::clone(&self.slots[index]).write_owned().await;
+                    let data = Arc::clone(data);
+                    tokio::task::spawn_blocking(move || {
+                        guard.ensure_mut_slice(data.len())?.copy_from_slice(&data);
+                        Ok::<(), std::io::Error>(())
+                    })
+                    .await
+                    .context("joining trickplay buffer writer")?
+                    .context("writing trickplay buffer")?;
+                }
+            }
 
             self.active = Some(index);
             self.awaiting_ack_fd = Some(target_fd);
+            self.epoch = self.epoch.wrapping_add(1);
 
             let command = ipc::MpvCommand::ScriptMessageTo {
                 target: "thumbfast".into(),
@@ -254,21 +420,16 @@ mod platform {
             Ok(true)
         }
 
-        /// Acknowledge `jellyfin-trickplay-ready` for `active_fd`, release the
-        /// inactive buffer, and return any queued window waiting for publication.
+        /// Acknowledge `jellyfin-trickplay-ready` for `active_fd`, unlocking
+        /// the inactive buffer for zero-page-fault reuse and returning any
+        /// queued window waiting for publication.
         pub async fn acknowledge(&mut self, active_fd: i32) -> Option<TrickplayWindow> {
             let active = self.active?;
-            if self.files[active].as_raw_fd() != active_fd {
+            if self.raw_fds[active] != active_fd {
                 return None;
             }
             if self.awaiting_ack_fd == Some(active_fd) {
                 self.awaiting_ack_fd = None;
-            }
-            if let Ok(other) = self.files[1 - active].try_clone() {
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = other.set_len(0);
-                })
-                .await;
             }
             self.queued.take()
         }
@@ -287,13 +448,18 @@ mod platform {
             Ok(unsafe { std::fs::File::from_raw_fd(fd) })
         }
 
+        let file_a = create("jellyfin-trickplay-a")?;
+        let file_b = create("jellyfin-trickplay-b")?;
+        let raw_fds = [file_a.as_raw_fd(), file_b.as_raw_fd()];
         Ok(Some(TrickplayBuffers {
-            files: [
-                create("jellyfin-trickplay-a")?,
-                create("jellyfin-trickplay-b")?,
+            slots: [
+                Arc::new(RwLock::new(MemfdSlot::new(file_a))),
+                Arc::new(RwLock::new(MemfdSlot::new(file_b))),
             ],
+            raw_fds,
             active: None,
             awaiting_ack_fd: None,
+            epoch: 0,
             queued: None,
         }))
     }
@@ -306,9 +472,16 @@ mod platform {
 
     use super::{ipc, TrickplayWindow};
 
+    #[derive(Clone, Default)]
+    pub struct DirectMemfdTarget;
+
     pub struct TrickplayBuffers;
 
     impl TrickplayBuffers {
+        pub fn prepare_target(&self) -> DirectMemfdTarget {
+            DirectMemfdTarget
+        }
+
         pub fn clear_queued(&mut self) {}
 
         pub async fn publish_or_queue(
@@ -329,7 +502,7 @@ mod platform {
     }
 }
 
-pub use platform::{create_trickplay_buffers, TrickplayBuffers};
+pub use platform::{create_trickplay_buffers, DirectMemfdTarget, TrickplayBuffers};
 
 pub async fn send_trickplay_clear(commands: &mpsc::Sender<ipc::MpvCommand>) {
     let _ = commands
@@ -340,6 +513,38 @@ pub async fn send_trickplay_clear(commands: &mpsc::Sender<ipc::MpvCommand>) {
         .await;
 }
 
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+enum OverlapSource {
+    Owned(Arc<Vec<u8>>),
+    #[cfg(target_os = "linux")]
+    Memfd(tokio::sync::OwnedRwLockReadGuard<platform::MemfdSlot>),
+}
+
+impl OverlapSource {
+    fn slice(&self, range: Range<usize>) -> Option<&[u8]> {
+        match self {
+            Self::Owned(data) => data.get(range),
+            #[cfg(target_os = "linux")]
+            Self::Memfd(guard) => guard.read_range(range),
+        }
+    }
+}
+
+struct DecodedTile {
+    tile_index: i64,
+    pixels: Vec<u8>,
+    is_bgra: bool,
+    stride: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn build_trickplay_window(
     api: &Api,
     session: &Session,
@@ -348,24 +553,25 @@ pub async fn build_trickplay_window(
     seconds: f64,
     previous: Option<&TrickplayWindow>,
     tile_cache: &Arc<tokio::sync::Mutex<TrickplayTileCache>>,
+    memfd_target: Option<DirectMemfdTarget>,
 ) -> Result<TrickplayWindow> {
     let geometry = trickplay_geometry(&target.info)?;
     let plan = trickplay_window_plan(geometry, seconds);
     let TrickplayGeometry {
         width,
         height,
-        tile_width: _,
-        tile_height: _,
         interval,
         total,
         frame_bytes,
         frames_per_tile,
+        ..
     } = geometry;
     let TrickplayWindowPlan {
         first,
         count,
         first_tile,
         last_tile,
+        center_tile,
         microbatch_frames,
         focus_microbatch,
     } = plan;
@@ -373,85 +579,170 @@ pub async fn build_trickplay_window(
         .ok()
         .and_then(|c| c.checked_mul(frame_bytes))
         .context("trickplay window buffer overflow")?;
-    let mut output = vec![0_u8; output_bytes];
-    let overlap = previous.and_then(|previous| {
-        let start = first.max(previous.first);
-        let end = (first + count).min(previous.first + previous.count);
-        (start < end).then_some((start, end, previous))
-    });
-    if let Some((start, end, previous)) = overlap {
-        if previous.frame_bytes_matches(frame_bytes) {
-            let source_start = (start - previous.first) as usize * frame_bytes;
-            let source_end = (end - previous.first) as usize * frame_bytes;
-            let target_start = (start - first) as usize * frame_bytes;
-            if source_end <= previous.data.len()
-                && target_start + (source_end - source_start) <= output.len()
-            {
-                output[target_start..target_start + source_end - source_start]
-                    .copy_from_slice(&previous.data[source_start..source_end]);
-            }
+
+    // Acquire active-slot read lock BEFORE inactive-slot write lock so lock
+    // order is fixed.
+    let mut overlap_copy = None;
+    if let Some(prev) = previous.filter(|p| p.frame_bytes_matches(frame_bytes)) {
+        let ov_start = first.max(prev.first);
+        let ov_end = (first + count).min(prev.first + prev.count);
+        if ov_start < ov_end {
+            let src_start = (ov_start - prev.first) as usize * frame_bytes;
+            let src_end = (ov_end - prev.first) as usize * frame_bytes;
+            let source = match &prev.data {
+                TrickplayWindowData::Owned(bytes) if src_end <= bytes.len() => {
+                    Some(OverlapSource::Owned(Arc::clone(bytes)))
+                }
+                #[cfg(target_os = "linux")]
+                TrickplayWindowData::Memfd { slot, len, .. } if src_end <= *len => {
+                    match memfd_target.as_ref().and_then(|t| t.previous_slot.as_ref()) {
+                        Some((prev_idx, prev_arc)) if prev_idx == slot => Some(
+                            OverlapSource::Memfd(Arc::clone(prev_arc).read_owned().await),
+                        ),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            overlap_copy = source.map(|src| (ov_start, ov_end, src_start..src_end, src));
         }
     }
-    let row_bytes = usize::try_from(width)
-        .ok()
-        .and_then(|w| w.checked_mul(4))
-        .context("trickplay row size overflow")?;
-    let mut row_data = vec![0_u8; row_bytes];
-    let needed_tiles = (first_tile..=last_tile).filter(|tile_index| {
-        let tile_start = tile_index * frames_per_tile;
-        let tile_end = tile_start + frames_per_tile;
-        overlap.is_none_or(|(start, end, _)| tile_start < start || tile_end > end)
+
+    let overlap_bounds = overlap_copy.as_ref().map(|(s, e, _, _)| (*s, *e));
+    let mut needed_tiles: Vec<i64> = (first_tile..=last_tile)
+        .filter(|&tile_index| {
+            let s = (tile_index * frames_per_tile).max(first);
+            let e = ((tile_index + 1) * frames_per_tile).min(first + count);
+            s < e && overlap_bounds.is_none_or(|(ov_s, ov_e)| s < ov_s || e > ov_e)
+        })
+        .collect();
+    needed_tiles.sort_by_key(|&tile_index| ((tile_index - center_tile).abs(), tile_index));
+
+    #[cfg(target_os = "linux")]
+    let target_slot = match memfd_target.and_then(|t| t.write_target) {
+        Some((slot, epoch, arc)) => Some((slot, epoch, arc.write_owned().await)),
+        None => None,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let _ = memfd_target;
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancel));
+
+    // One blocking writer owns the target buffer exclusively (`MAP_SHARED` memfd
+    // write guard or `Vec<u8>`), copies overlap immediately, and scatters each
+    // decoded tile directly into the output as parallel decoders complete.
+    let (tile_tx, mut tile_rx) = mpsc::channel::<DecodedTile>(TRICKPLAY_FETCH_CONCURRENCY);
+    let writer_cancel = Arc::clone(&cancel);
+    let writer_handle = tokio::task::spawn_blocking(move || -> Result<TrickplayWindowData> {
+        #[cfg(target_os = "linux")]
+        let mut memfd_guard = target_slot;
+        let mut owned_buf = Vec::new();
+        let out: &mut [u8] = {
+            #[cfg(target_os = "linux")]
+            if let Some((_, _, guard)) = memfd_guard.as_mut() {
+                guard
+                    .ensure_mut_slice(output_bytes)
+                    .context("mapping trickplay memfd")?
+            } else {
+                owned_buf.resize(output_bytes, 0);
+                &mut owned_buf
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                owned_buf.resize(output_bytes, 0);
+                &mut owned_buf
+            }
+        };
+
+        if let Some((ov_start, ov_end, src_range, src)) = overlap_copy {
+            let dst_start = (ov_start - first) as usize * frame_bytes;
+            let dst_end = (ov_end - first) as usize * frame_bytes;
+            let bytes = src
+                .slice(src_range)
+                .context("trickplay overlap source out of bounds")?;
+            out[dst_start..dst_end].copy_from_slice(bytes);
+        }
+
+        while let Some(tile) = tile_rx.blocking_recv() {
+            if writer_cancel.load(Ordering::Relaxed) {
+                return Err(anyhow!("trickplay window build cancelled"));
+            }
+            copy_pixels_to_bgra(
+                &tile.pixels,
+                tile.is_bgra,
+                tile.stride,
+                geometry,
+                tile.tile_index,
+                first,
+                count,
+                overlap_bounds,
+                out,
+            )?;
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some((slot, epoch, guard)) = memfd_guard {
+            drop(guard);
+            return Ok(TrickplayWindowData::Memfd {
+                slot,
+                epoch,
+                len: output_bytes,
+            });
+        }
+        Ok(TrickplayWindowData::Owned(Arc::new(owned_buf)))
     });
+
+    // Bound concurrent fetch + decode + send to `TRICKPLAY_FETCH_CONCURRENCY`
+    // so small tile grids cannot enqueue unbounded blocking workers or buffers.
     let item_id = &target.item_id;
     let media_source_id = &target.media_source_id;
-    let mut tiles = stream::iter(needed_tiles)
+    let mut pipeline = stream::iter(needed_tiles)
         .map(|tile_index| {
-            let tile_cache = tile_cache.clone();
+            let tile_cache = Arc::clone(tile_cache);
+            let tx = tile_tx.clone();
+            let cancel_flag = Arc::clone(&cancel);
             let path = format!(
                 "/Videos/{item_id}/Trickplay/{width}/{tile_index}.jpg?MediaSourceId={media_source_id}"
             );
             async move {
-                if let Some(tile) = tile_cache.lock().await.get(tile_index) {
-                    return Ok((tile_index, tile));
-                }
-                let bytes = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    api.get_bytes_with(session, session_generation, &path),
-                )
+                let cached = tile_cache.lock().await.get(tile_index);
+                let tile = match cached {
+                    Some(tile) => tile,
+                    None => {
+                        let bytes = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            api.get_bytes_with(session, session_generation, &path),
+                        )
+                        .await
+                        .context("timed out fetching trickplay tile")?
+                        .context("fetching trickplay tile")?;
+                        tile_cache.lock().await.insert(tile_index, bytes.clone());
+                        bytes
+                    }
+                };
+                let decoded = tokio::task::spawn_blocking(move || {
+                    decode_jpeg_mosaic(&tile, tile_index, geometry, Some(cancel_flag))
+                })
                 .await
-                .context("timed out fetching trickplay tile")?
-                .context("fetching trickplay tile")?;
-                let tile = Arc::new(bytes);
-                tile_cache.lock().await.insert(tile_index, tile.clone());
-                Ok::<_, anyhow::Error>((tile_index, tile))
+                .context("joining trickplay decoder")??;
+                tx.send(decoded)
+                    .await
+                    .map_err(|_| anyhow!("trickplay writer closed"))
             }
         })
-        .buffered(2);
+        .buffer_unordered(TRICKPLAY_FETCH_CONCURRENCY);
 
-    let mut downloaded = Vec::new();
-    while let Some(tile) = tiles.next().await {
-        downloaded.push(tile?);
+    while let Some(res) = pipeline.next().await {
+        res?;
     }
-    let overlap = overlap.map(|(start, end, _)| (start, end));
-    output = tokio::task::spawn_blocking(move || {
-        for (tile_index, tile) in downloaded {
-            decode_trickplay_tile(
-                &tile,
-                tile_index,
-                geometry,
-                first,
-                count,
-                overlap,
-                &mut row_data,
-                &mut output,
-            )?;
-        }
-        Ok::<_, anyhow::Error>(output)
-    })
-    .await
-    .context("joining trickplay decoder")??;
+    drop(pipeline);
+    drop(tile_tx);
+
+    let data = writer_handle.await.context("joining trickplay writer")??;
+
     Ok(TrickplayWindow {
-        data: Arc::new(output),
+        data,
         first,
         count,
         total,
@@ -477,145 +768,115 @@ impl TrickplayWindow {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn decode_trickplay_tile(
+fn decode_jpeg_mosaic(
     tile: &[u8],
     tile_index: i64,
     geometry: TrickplayGeometry,
-    first: i64,
-    count: i64,
-    overlap: Option<(i64, i64)>,
-    row_data: &mut [u8],
-    output: &mut [u8],
-) -> Result<()> {
-    let loader = gdk_pixbuf::PixbufLoader::new();
-    loader.write(tile).context("decoding trickplay tile")?;
-    loader.close().context("finishing trickplay tile decode")?;
-    let pixbuf = loader.pixbuf().context("decoded trickplay tile is empty")?;
-    pixbuf_to_bgra(
-        &pixbuf, tile_index, geometry, first, count, overlap, row_data, output,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn pixbuf_to_bgra(
-    pixbuf: &gdk_pixbuf::Pixbuf,
-    tile_index: i64,
-    geometry: TrickplayGeometry,
-    first: i64,
-    count: i64,
-    overlap: Option<(i64, i64)>,
-    row_data: &mut [u8],
-    output: &mut [u8],
-) -> Result<()> {
-    let expected_w = i32::try_from(geometry.width)
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<DecodedTile> {
+    let expected_w = usize::try_from(geometry.width)
         .ok()
-        .and_then(|w| i32::try_from(geometry.tile_width).ok()?.checked_mul(w))
+        .and_then(|w| usize::try_from(geometry.tile_width).ok()?.checked_mul(w))
         .context("trickplay mosaic width overflow")?;
-    let expected_h = i32::try_from(geometry.height)
+    let expected_h = usize::try_from(geometry.height)
         .ok()
-        .and_then(|h| i32::try_from(geometry.tile_height).ok()?.checked_mul(h))
+        .and_then(|h| usize::try_from(geometry.tile_height).ok()?.checked_mul(h))
         .context("trickplay mosaic height overflow")?;
-    if pixbuf.width() != expected_w || pixbuf.height() != expected_h {
+
+    let base_options = DecoderOptions::default()
+        .set_max_width(expected_w.max(1))
+        .set_max_height(expected_h.max(1));
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(tile), base_options);
+    if let Some(flag) = cancel {
+        decoder.set_cancel(move || flag.load(Ordering::Relaxed));
+    }
+    decoder
+        .decode_headers()
+        .context("decoding trickplay tile headers")?;
+    let info = decoder
+        .info()
+        .context("decoded trickplay tile header is empty")?;
+    if usize::from(info.width) != expected_w || usize::from(info.height) != expected_h {
         return Err(anyhow!("trickplay tile dimensions do not match manifest"));
     }
-    let channels = usize::try_from(pixbuf.n_channels())
-        .ok()
-        .filter(|&c| c > 0)
-        .context("unsupported trickplay channel count")?;
-    let stride = usize::try_from(pixbuf.rowstride()).context("invalid trickplay rowstride")?;
-    let pixels = pixbuf.read_pixel_bytes();
-    let pixels = pixels.as_ref();
-    let frame_w = geometry.width as usize;
-    let row_src_len = frame_w
-        .checked_mul(channels)
-        .context("trickplay row source overflow")?;
-    let row_dst_len = frame_w
-        .checked_mul(4)
-        .context("trickplay row target overflow")?;
-    copy_pixels_to_bgra(
-        pixels,
-        channels,
-        stride,
-        geometry,
+
+    // YCbCr decodes straight to BGRA via SIMD; Luma decodes to RGBA ([Y,Y,Y,255] == BGRA).
+    let (out_cs, is_bgra) = match decoder.input_colorspace() {
+        Some(ColorSpace::YCbCr) => (ColorSpace::BGRA, true),
+        Some(ColorSpace::Luma) => (ColorSpace::RGBA, true),
+        _ => (ColorSpace::RGB, false),
+    };
+    decoder.set_options(base_options.jpeg_set_out_colorspace(out_cs));
+    let pixels = decoder.decode().context("decoding trickplay tile")?;
+    let stride = expected_w
+        .checked_mul(if is_bgra { 4 } else { 3 })
+        .context("trickplay mosaic stride overflow")?;
+    Ok(DecodedTile {
         tile_index,
-        first,
-        count,
-        overlap,
-        row_data,
-        output,
-        row_src_len,
-        row_dst_len,
-    )
+        pixels,
+        is_bgra,
+        stride,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn copy_pixels_to_bgra(
     pixels: &[u8],
-    channels: usize,
+    is_bgra: bool,
     stride: usize,
     geometry: TrickplayGeometry,
     tile_index: i64,
     first: i64,
     count: i64,
     overlap: Option<(i64, i64)>,
-    row_data: &mut [u8],
     output: &mut [u8],
-    row_src_len: usize,
-    row_dst_len: usize,
 ) -> Result<()> {
-    if channels == 0 {
-        return Err(anyhow!("unsupported trickplay channel count"));
-    }
+    let frame_w = geometry.width as usize;
     let frame_h = geometry.height as usize;
-    if row_data.len() != row_dst_len {
-        return Err(anyhow!("trickplay row buffer size mismatch"));
-    }
+    let row_src_len = frame_w
+        .checked_mul(if is_bgra { 4 } else { 3 })
+        .context("trickplay row source overflow")?;
+    let row_dst_len = frame_w
+        .checked_mul(4)
+        .context("trickplay row target overflow")?;
 
     for tile_y in 0..geometry.tile_height {
         for tile_x in 0..geometry.tile_width {
             let absolute =
                 tile_index * geometry.frames_per_tile + tile_y * geometry.tile_width + tile_x;
-            if absolute < first || absolute >= first + count {
-                continue;
-            }
-            if overlap.is_some_and(|(start, end)| absolute >= start && absolute < end) {
+            if absolute < first
+                || absolute >= first + count
+                || overlap.is_some_and(|(s, e)| absolute >= s && absolute < e)
+            {
                 continue;
             }
             let frame_offset = (absolute - first) as usize * geometry.frame_bytes;
+            let x_bytes = tile_x as usize * row_src_len;
             for row_index in 0..frame_h {
                 let y = tile_y as usize * frame_h + row_index;
-                let x_bytes = tile_x as usize * row_src_len;
                 let start = y
                     .checked_mul(stride)
                     .and_then(|row_off| row_off.checked_add(x_bytes))
                     .context("trickplay pixel offset overflow")?;
-                let end = start
-                    .checked_add(row_src_len)
-                    .context("trickplay pixel range overflow")?;
                 let source = pixels
-                    .get(start..end)
-                    .context("trickplay pixbuf buffer truncated")?;
-                for (target, pixel) in row_data
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(source.chunks_exact(channels))
-                {
-                    let bgra = match channels {
-                        1 => [pixel[0], pixel[0], pixel[0], 255],
-                        2 => [pixel[0], pixel[0], pixel[0], pixel[1]],
-                        3 => [pixel[2], pixel[1], pixel[0], 255],
-                        _ => [pixel[2], pixel[1], pixel[0], pixel[3]],
-                    };
-                    *target = bgra;
-                }
+                    .get(start..start + row_src_len)
+                    .context("trickplay decoded buffer truncated")?;
                 let target_start = frame_offset + row_index * row_dst_len;
-                let target_end = target_start + row_dst_len;
                 let dst = output
-                    .get_mut(target_start..target_end)
+                    .get_mut(target_start..target_start + row_dst_len)
                     .context("trickplay output buffer overflow")?;
-                dst.copy_from_slice(row_data);
+                if is_bgra {
+                    dst.copy_from_slice(source);
+                } else {
+                    for (target, pixel) in dst
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(source.as_chunks::<3>().0.iter())
+                    {
+                        *target = [pixel[2], pixel[1], pixel[0], 255];
+                    }
+                }
             }
         }
     }
@@ -630,6 +891,7 @@ pub struct TrickplayFetchRequest {
     pub seconds: f64,
     pub previous: Option<TrickplayWindow>,
     pub tile_cache: Arc<tokio::sync::Mutex<TrickplayTileCache>>,
+    pub memfd_target: Option<DirectMemfdTarget>,
     pub generation: u64,
     pub debounce: bool,
     pub tx: mpsc::Sender<(u64, Result<TrickplayWindow>)>,
@@ -648,6 +910,7 @@ pub fn fetch_trickplay_window(req: TrickplayFetchRequest) -> tokio::task::JoinHa
             req.seconds,
             req.previous.as_ref(),
             &req.tile_cache,
+            req.memfd_target,
         )
         .await;
         let _ = req.tx.send((req.generation, result)).await;
@@ -666,9 +929,6 @@ pub(crate) fn window_covers(window: &TrickplayWindow, seconds: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(target_os = "linux")]
-    use std::os::fd::AsRawFd;
 
     const GRAYSCALE_4X4_JPEG: &[u8] = &[
         255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 255, 219, 0, 67,
@@ -690,7 +950,7 @@ mod tests {
 
     fn sample_window(first: i64, count: i64, byte: u8) -> TrickplayWindow {
         TrickplayWindow {
-            data: Arc::new(vec![byte; 32]),
+            data: TrickplayWindowData::Owned(Arc::new(vec![byte; 32])),
             first,
             count,
             total: 100,
@@ -706,8 +966,7 @@ mod tests {
     #[test]
     fn trickplay_buffers_are_anonymous_memory_with_cloexec() {
         let buffers = create_trickplay_buffers().unwrap().unwrap();
-        for file in &buffers.files {
-            let fd = file.as_raw_fd();
+        for fd in buffers.raw_fds() {
             let target = std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap();
             assert!(target
                 .to_string_lossy()
@@ -724,31 +983,16 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn trickplay_acknowledgement_releases_only_the_old_buffer() {
-        let mut buffers = create_trickplay_buffers().unwrap().unwrap();
-        buffers.files[0].set_len(16).unwrap();
-        buffers.files[1].set_len(16).unwrap();
-        buffers.active = Some(1);
-        let active_fd = buffers.files[1].as_raw_fd();
-
-        assert!(buffers.acknowledge(active_fd).await.is_none());
-
-        assert_eq!(buffers.files[0].metadata().unwrap().len(), 0);
-        assert_eq!(buffers.files[1].metadata().unwrap().len(), 16);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn double_buffer_ack_gating_queues_latest_window_until_ready() {
+    async fn double_buffer_ack_gating_queues_latest_and_releases_on_clear() {
         let mut buffers = create_trickplay_buffers().unwrap().unwrap();
         let (tx, mut rx) = mpsc::channel(8);
 
-        let w1 = sample_window(0, 10, 1);
-        assert!(buffers.publish_or_queue(&tx, w1).await.unwrap());
-        assert!(buffers.is_awaiting_ack());
-        let fd0 = buffers.files[0].as_raw_fd();
-        let cmd1 = rx.recv().await.unwrap();
-        match cmd1 {
+        assert!(buffers
+            .publish_or_queue(&tx, sample_window(0, 10, 1))
+            .await
+            .unwrap());
+        let fd0 = buffers.raw_fds()[0];
+        match rx.recv().await.unwrap() {
             ipc::MpvCommand::ScriptMessageTo { args, .. } => {
                 assert_eq!(args[0], "jellyfin-trickplay-window");
                 assert_eq!(args[5], format!("@{fd0}"));
@@ -756,7 +1000,9 @@ mod tests {
             _ => panic!("expected window command"),
         }
 
-        // While awaiting ack on fd0, newer windows must queue without touching buffer 1.
+        // Before ack, direct memfd writes are blocked and newer windows queue
+        // without touching buffer 1.
+        assert!(buffers.prepare_target().write_target.is_none());
         assert!(!buffers
             .publish_or_queue(&tx, sample_window(10, 10, 2))
             .await
@@ -765,25 +1011,33 @@ mod tests {
             .publish_or_queue(&tx, sample_window(20, 10, 3))
             .await
             .unwrap());
-        assert!(buffers.has_queued());
-        assert_eq!(buffers.files[1].metadata().unwrap().len(), 0);
+        assert_eq!(buffers.slot_file_len(1).await, 0);
         assert!(rx.try_recv().is_err());
 
-        // Acking fd0 clears awaiting_ack and returns only the latest queued window (first=20).
+        // Wrong fd does not unlock; active fd returns latest queued (first=20).
+        assert!(buffers.acknowledge(buffers.raw_fds()[1]).await.is_none());
         let queued = buffers.acknowledge(fd0).await.unwrap();
         assert_eq!(queued.first, 20);
-        assert!(!buffers.is_awaiting_ack());
-
         assert!(buffers.publish_or_queue(&tx, queued).await.unwrap());
-        let fd1 = buffers.files[1].as_raw_fd();
-        let cmd2 = rx.recv().await.unwrap();
-        match cmd2 {
+        let fd1 = buffers.raw_fds()[1];
+        match rx.recv().await.unwrap() {
             ipc::MpvCommand::ScriptMessageTo { args, .. } => {
                 assert_eq!(args[5], format!("@{fd1}"));
                 assert_eq!(args[6], "20");
             }
             _ => panic!("expected second window command"),
         }
+        assert_eq!(buffers.slot_bytes(1, 4).await, vec![3, 3, 3, 3]);
+
+        // Ack keeps mapped pages warm until episode clear releases inactive slot 0.
+        assert!(buffers.acknowledge(fd1).await.is_none());
+        assert_eq!(
+            buffers.prepare_target().write_target.map(|(i, _, _)| i),
+            Some(0)
+        );
+        buffers.clear_queued();
+        assert_eq!(buffers.slot_file_len(0).await, 0);
+        assert_eq!(buffers.slot_file_len(1).await, 32);
     }
 
     #[tokio::test]
@@ -842,41 +1096,39 @@ mod tests {
             bandwidth: None,
         })
         .unwrap();
-        let mut row_data = vec![0_u8; 2 * 4];
         let mut output = vec![0_u8; 4 * geometry.frame_bytes];
 
-        decode_trickplay_tile(
-            GRAYSCALE_4X4_JPEG,
-            0,
+        let decoded = decode_jpeg_mosaic(GRAYSCALE_4X4_JPEG, 0, geometry, None).unwrap();
+        copy_pixels_to_bgra(
+            &decoded.pixels,
+            decoded.is_bgra,
+            decoded.stride,
             geometry,
+            0,
             0,
             4,
             None,
-            &mut row_data,
             &mut output,
         )
         .unwrap();
         assert!(output.iter().any(|&b| b != 0));
+        assert!(output.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
 
-        // Directly verify 1-channel pixel conversion does not panic on pixel[2].
-        let one_channel_mosaic = vec![42_u8; 16];
-        let mut out_1ch = vec![0_u8; 4 * geometry.frame_bytes];
+        let rgb_mosaic = [10u8, 20, 30].repeat(16);
+        let mut out_rgb = vec![0_u8; 4 * geometry.frame_bytes];
         copy_pixels_to_bgra(
-            &one_channel_mosaic,
-            1,
-            4,
+            &rgb_mosaic,
+            false,
+            12,
             geometry,
             0,
             0,
             4,
             None,
-            &mut row_data,
-            &mut out_1ch,
-            2,
-            8,
+            &mut out_rgb,
         )
         .unwrap();
-        assert_eq!(&out_1ch[..4], &[42, 42, 42, 255]);
+        assert_eq!(&out_rgb[..4], &[30, 20, 10, 255]);
     }
 
     #[test]
@@ -891,9 +1143,9 @@ mod tests {
     #[test]
     fn trickplay_tile_cache_obeys_its_memory_limit() {
         let mut cache = TrickplayTileCache::default();
-        cache.insert(1, Arc::new(vec![0; 3 * 1024 * 1024]));
-        cache.insert(2, Arc::new(vec![0; 3 * 1024 * 1024]));
-        cache.insert(3, Arc::new(vec![0; 3 * 1024 * 1024]));
+        cache.insert(1, Bytes::from(vec![0; 3 * 1024 * 1024]));
+        cache.insert(2, Bytes::from(vec![0; 3 * 1024 * 1024]));
+        cache.insert(3, Bytes::from(vec![0; 3 * 1024 * 1024]));
 
         assert!(cache.get(1).is_none());
         assert!(cache.get(2).is_some());
@@ -943,5 +1195,104 @@ mod tests {
         assert_eq!(start.first, 0);
         assert!(end.first + end.count <= geometry.total);
         assert!(end.focus_microbatch >= start.focus_microbatch);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn direct_memfd_build_matches_owned_and_reuses_overlap_without_refetch() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let counter = Arc::clone(&requests);
+        tokio::spawn(async move {
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                GRAYSCALE_4X4_JPEG.len()
+            );
+            while let Ok((mut s, _)) = listener.accept().await {
+                let _ = s.read(&mut [0u8; 512]).await;
+                counter.fetch_add(1, Ordering::SeqCst);
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(GRAYSCALE_4X4_JPEG).await;
+            }
+        });
+
+        let (api, _) = Api::new(crate::api::Client::new(&base, "test".into()));
+        let mut session = api.snapshot();
+        session.user_id = Some("user".into());
+        session.token = Some("tok".into());
+        api.set_session(session.clone());
+        let gen = api.generation();
+        let target = TrickplayTarget {
+            item_id: "item-1".into(),
+            media_source_id: "src-1".into(),
+            info: TrickplayInfo {
+                width: Some(2),
+                height: Some(2),
+                interval: Some(10_000),
+                tile_width: Some(2),
+                tile_height: Some(2),
+                tile_count: Some(3),
+                thumbnail_count: Some(12),
+                bandwidth: None,
+            },
+        };
+
+        let cache = Arc::new(tokio::sync::Mutex::new(TrickplayTileCache::default()));
+        let mut buffers = create_trickplay_buffers().unwrap().unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+
+        let w1 = build_trickplay_window(
+            &api,
+            &session,
+            gen,
+            &target,
+            0.0,
+            None,
+            &cache,
+            Some(buffers.prepare_target()),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            w1.data,
+            TrickplayWindowData::Memfd { slot: 0, .. }
+        ));
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+
+        assert!(buffers.publish_or_queue(&tx, w1.clone()).await.unwrap());
+        let _ = rx.recv().await.unwrap();
+        assert!(buffers.acknowledge(buffers.raw_fds()[0]).await.is_none());
+
+        let owned = build_trickplay_window(&api, &session, gen, &target, 0.0, None, &cache, None)
+            .await
+            .unwrap();
+        let TrickplayWindowData::Owned(expected) = owned.data else {
+            panic!("expected owned data");
+        };
+        assert_eq!(buffers.slot_bytes(0, expected.len()).await, *expected);
+
+        let w2 = build_trickplay_window(
+            &api,
+            &session,
+            gen,
+            &target,
+            0.0,
+            Some(&w1),
+            &cache,
+            Some(buffers.prepare_target()),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            w2.data,
+            TrickplayWindowData::Memfd { slot: 1, .. }
+        ));
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+        assert_eq!(buffers.slot_bytes(1, expected.len()).await, *expected);
     }
 }

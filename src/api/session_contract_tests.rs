@@ -952,7 +952,8 @@ mod tls_trust_alignment_tests {
             assert_eq!(
                 api.image_bytes("m1", "Logo", Some("t1"), 640)
                     .await
-                    .unwrap(),
+                    .unwrap()
+                    .as_ref(),
                 b"RIFF"
             );
             api.websocket_once(s, api.generation()).await.unwrap();
@@ -1142,7 +1143,7 @@ async fn next_up_for_series_and_image_requests_send_optimized_query_params() {
             .image_bytes("item-1", kind, Some("t"), 480)
             .await
             .unwrap();
-        assert_eq!(bytes, b"img");
+        assert_eq!(bytes.as_ref(), b"img");
     }
     server.await.unwrap();
 }

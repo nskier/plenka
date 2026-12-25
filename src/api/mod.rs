@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use bytes::Bytes;
 use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::Method;
 use serde_json::json;
@@ -1256,7 +1257,7 @@ impl Api {
         kind: &str,
         tag: Option<&str>,
         max_width: u32,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Bytes> {
         let (session, generation) = self.snapshot_with_generation();
         self.image_bytes_with(&session, generation, item_id, kind, tag, max_width)
             .await
@@ -1270,7 +1271,7 @@ impl Api {
         kind: &str,
         tag: Option<&str>,
         max_width: u32,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Bytes> {
         let item_id = encode_path_segment(item_id);
         let kind = encode_path_segment(kind);
         let mut query: Vec<(&str, String)> = vec![
@@ -1293,11 +1294,11 @@ impl Api {
             .await?
             .bytes()
             .await?;
-        Ok(bytes.to_vec())
+        Ok(bytes)
     }
 
     /// Fetch raw bytes from an arbitrary endpoint (used for trickplay tiles).
-    pub async fn get_bytes(&self, path: &str) -> Result<Vec<u8>> {
+    pub async fn get_bytes(&self, path: &str) -> Result<Bytes> {
         let (session, generation) = self.snapshot_with_generation();
         self.get_bytes_with(&session, generation, path).await
     }
@@ -1307,7 +1308,7 @@ impl Api {
         session: &Session,
         generation: u64,
         path: &str,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Bytes> {
         let url = Self::sanitize_server_url_for(session, path)?;
         let bytes = self
             .send_authed_url(
@@ -1321,7 +1322,7 @@ impl Api {
             .await?
             .bytes()
             .await?;
-        Ok(bytes.to_vec())
+        Ok(bytes)
     }
 }
 

@@ -19,8 +19,9 @@ futures-util = { version = "0.3", default-features = false, features = ["alloc",
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
+bytes = "1"
+zune-jpeg = "0.5"
 libwebp-sys = "0.14"
-gdk-pixbuf = "0.22"
 libc = "0.2"
 mimalloc = { version = "3", features = ["no_thp"] }
 
