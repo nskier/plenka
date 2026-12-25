@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use adw::{glib, gtk, gtk::prelude::*};
 use async_channel::bounded;
@@ -14,6 +14,7 @@ use crate::ui::cache::{self, CacheScope};
 use crate::ui::detail::DetailSeed;
 use crate::ui::editorial::media_page::MediaPage;
 use crate::ui::media::{fully_watched, season_fully_watched, WatchedIndicator};
+use crate::ui::virtual_list::EpisodeListView;
 use crate::ui::{card, runtime, set_play_button_content, Navigate, Play};
 
 #[derive(Clone, Debug, Default)]
@@ -538,7 +539,7 @@ pub(crate) struct SeriesCommonWidgets {
     pub seasons_section: gtk::Box,
     pub seasons: adw::WrapBox,
     pub episodes_summary: gtk::Label,
-    pub episodes_widget: gtk::Widget,
+    pub episodes: EpisodeListView,
     pub status: gtk::Label,
     pub hide_empty_summary: bool,
 }
@@ -563,15 +564,6 @@ pub(crate) trait SeriesHost: 'static {
         season_count: usize,
         progress: Option<SeriesProgress>,
     );
-    fn clear_episodes(&self);
-    fn render_episodes(
-        &self,
-        api: &Api,
-        items: Vec<BaseItemDto>,
-        navigate: Option<Navigate>,
-        on_watch_change: Rc<dyn Fn(String, bool)>,
-        indicators: &RefCell<HashMap<String, WatchedIndicator>>,
-    );
 }
 
 pub(crate) struct SeriesController<H: SeriesHost> {
@@ -582,12 +574,11 @@ pub(crate) struct SeriesController<H: SeriesHost> {
     pub(crate) seasons_section: gtk::Box,
     seasons: adw::WrapBox,
     episodes_summary: gtk::Label,
-    episodes_widget: gtk::Widget,
+    episodes: EpisodeListView,
     pub(crate) status: gtk::Label,
     hide_empty_summary: bool,
     watched_handler: RefCell<Option<glib::SignalHandlerId>>,
     watched_state: RefCell<Option<Rc<Cell<bool>>>>,
-    navigate: RefCell<Option<Navigate>>,
     play: RefCell<Option<Play>>,
     action_target: RefCell<Option<BaseItemDto>>,
     autoplay: Cell<bool>,
@@ -603,7 +594,6 @@ pub(crate) struct SeriesController<H: SeriesHost> {
     prefetch_abort: RefCell<Option<AbortHandle>>,
     pending_bulk_snapshot: RefCell<Option<SeriesState>>,
     season_indicators: RefCell<HashMap<String, WatchedIndicator>>,
-    episode_indicators: RefCell<HashMap<String, WatchedIndicator>>,
     state: RefCell<SeriesState>,
 }
 
@@ -631,6 +621,7 @@ impl<H: SeriesHost> Drop for SeriesController<H> {
 
 impl<H: SeriesHost> SeriesController<H> {
     pub fn new(api: Api, host: H, w: SeriesCommonWidgets) -> Rc<Self> {
+        let episodes = w.episodes;
         let ctrl = Rc::new(Self {
             api,
             host,
@@ -639,12 +630,11 @@ impl<H: SeriesHost> SeriesController<H> {
             seasons_section: w.seasons_section,
             seasons: w.seasons.clone(),
             episodes_summary: w.episodes_summary,
-            episodes_widget: w.episodes_widget,
+            episodes: episodes.clone(),
             status: w.status,
             hide_empty_summary: w.hide_empty_summary,
             watched_handler: RefCell::new(None),
             watched_state: RefCell::new(None),
-            navigate: RefCell::new(None),
             play: RefCell::new(None),
             action_target: RefCell::new(None),
             autoplay: Cell::new(false),
@@ -660,9 +650,14 @@ impl<H: SeriesHost> SeriesController<H> {
             prefetch_abort: RefCell::new(None),
             pending_bulk_snapshot: RefCell::new(None),
             season_indicators: RefCell::new(HashMap::new()),
-            episode_indicators: RefCell::new(HashMap::new()),
             state: RefCell::new(SeriesState::default()),
         });
+        let weak_watch = Rc::downgrade(&ctrl);
+        episodes.set_on_watch_change(Some(Rc::new(move |id, watched| {
+            if let Some(c) = weak_watch.upgrade() {
+                c.handle_watch_update(Some(&id), watched);
+            }
+        })));
         let weak = Rc::downgrade(&ctrl);
         w.action.connect_clicked(move |_| {
             let Some(c) = weak.upgrade() else { return };
@@ -682,7 +677,7 @@ impl<H: SeriesHost> SeriesController<H> {
     }
 
     pub fn set_open_item(&self, cb: Navigate) {
-        *self.navigate.borrow_mut() = Some(cb);
+        self.episodes.set_open_item(Some(cb));
     }
 
     pub fn set_play_item(&self, cb: Play) {
@@ -775,8 +770,8 @@ impl<H: SeriesHost> SeriesController<H> {
             *self.pending_bulk_snapshot.borrow_mut() = None;
             self.host.reset_header();
             self.clear_episode_widgets();
-            self.episodes_widget.set_opacity(1.0);
-            self.episodes_widget.set_sensitive(true);
+            self.episodes.grid.set_opacity(1.0);
+            self.episodes.grid.set_sensitive(true);
             self.season_indicators.borrow_mut().clear();
             self.state.borrow_mut().reset(series_id);
             self.update_episodes_summary(&[]);
@@ -830,7 +825,7 @@ impl<H: SeriesHost> SeriesController<H> {
                             .as_deref()
                             .is_some_and(|sid| !st.loaded_seasons.contains_key(sid))
                     };
-                    if !c.episodes_widget.is_sensitive() || active_unloaded {
+                    if !c.episodes.grid.is_sensitive() || active_unloaded {
                         c.show_episode_error(msg);
                     } else {
                         c.status.set_text(msg);
@@ -896,8 +891,8 @@ impl<H: SeriesHost> SeriesController<H> {
                         active_eps.iter().filter_map(|e| e.id.clone()).collect();
                     if !cur_ep_ids.is_empty() && cur_ep_ids == new_ids {
                         self.status.set_visible(false);
-                        self.episodes_widget.set_opacity(1.0);
-                        self.episodes_widget.set_sensitive(true);
+                        self.episodes.grid.set_opacity(1.0);
+                        self.episodes.grid.set_sensitive(true);
                         self.update_episodes_summary(&active_eps);
                     } else {
                         self.render_episodes(active_eps);
@@ -970,7 +965,7 @@ impl<H: SeriesHost> SeriesController<H> {
         } else {
             self.status.set_text("No seasons available.");
             self.status.set_visible(true);
-            self.episodes_widget.set_visible(false);
+            self.episodes.grid.set_visible(false);
         }
     }
 
@@ -1002,21 +997,21 @@ impl<H: SeriesHost> SeriesController<H> {
             self.schedule_adjacent_prefetch();
             return;
         }
-        let has_rendered = self.episodes_widget.is_visible()
-            && !crate::ui::children(&self.episodes_widget).is_empty();
+        let has_rendered =
+            self.episodes.grid.is_visible() && !self.state.borrow().active_episode_ids.is_empty();
         if has_rendered {
             self.status.set_visible(false);
-            self.episodes_widget.set_opacity(0.45);
-            self.episodes_widget.set_sensitive(false);
+            self.episodes.grid.set_opacity(0.45);
+            self.episodes.grid.set_sensitive(false);
             self.episodes_summary.set_text("Loading…");
             if self.hide_empty_summary {
                 self.episodes_summary.set_visible(true);
             }
         } else {
             self.clear_episode_widgets();
-            self.episodes_widget.set_opacity(1.0);
-            self.episodes_widget.set_sensitive(true);
-            self.episodes_widget.set_visible(false);
+            self.episodes.grid.set_opacity(1.0);
+            self.episodes.grid.set_sensitive(true);
+            self.episodes.grid.set_visible(false);
             self.update_episodes_summary(&[]);
             self.status.set_text("Loading episodes…");
             self.status.set_visible(true);
@@ -1084,9 +1079,9 @@ impl<H: SeriesHost> SeriesController<H> {
     fn show_episode_error(&self, message: &str) {
         self.state.borrow_mut().active_season_id = None;
         self.clear_episode_widgets();
-        self.episodes_widget.set_opacity(1.0);
-        self.episodes_widget.set_sensitive(true);
-        self.episodes_widget.set_visible(false);
+        self.episodes.grid.set_opacity(1.0);
+        self.episodes.grid.set_sensitive(true);
+        self.episodes.grid.set_visible(false);
         self.update_episodes_summary(&[]);
         self.status.set_text(message);
         self.status.set_visible(true);
@@ -1261,34 +1256,21 @@ impl<H: SeriesHost> SeriesController<H> {
 
     fn clear_episode_widgets(&self) {
         self.state.borrow_mut().active_episode_ids.clear();
-        self.episode_indicators.borrow_mut().clear();
-        self.host.clear_episodes();
+        self.episodes.clear();
     }
 
     fn render_episodes(self: &Rc<Self>, mut items: Vec<BaseItemDto>) {
         items.sort_by_key(|ep| ep.index_number.unwrap_or(0));
-        self.clear_episode_widgets();
-        self.episodes_widget.set_opacity(1.0);
-        self.episodes_widget.set_sensitive(true);
+        self.episodes.grid.set_opacity(1.0);
+        self.episodes.grid.set_sensitive(true);
         self.status.set_text("No episodes available.");
         self.status.set_visible(items.is_empty());
-        self.episodes_widget.set_visible(!items.is_empty());
+        self.episodes.grid.set_visible(!items.is_empty());
         self.state.borrow_mut().active_episode_ids =
             items.iter().filter_map(|ep| ep.id.clone()).collect();
         self.update_episodes_summary(&items);
-        let weak = Rc::downgrade(self);
-        let on_watch: Rc<dyn Fn(String, bool)> = Rc::new(move |id, watched| {
-            if let Some(c) = weak.upgrade() {
-                c.handle_watch_update(Some(&id), watched);
-            }
-        });
-        self.host.render_episodes(
-            &self.api,
-            items,
-            self.navigate.borrow().clone(),
-            on_watch,
-            &self.episode_indicators,
-        );
+        let arcs: Vec<Arc<BaseItemDto>> = items.into_iter().map(Arc::new).collect();
+        self.episodes.set_episodes(&arcs, fully_watched);
     }
 
     fn configure_watched(self: &Rc<Self>, series: &BaseItemDto) {
@@ -1413,21 +1395,19 @@ impl<H: SeriesHost> SeriesController<H> {
     }
 
     fn sync_watched_indicators(&self) {
-        let (seasons, episodes) = (
-            self.season_indicators.borrow().clone(),
-            self.episode_indicators.borrow().clone(),
-        );
+        let seasons = self.season_indicators.borrow().clone();
         let st = self.state.borrow();
         for s in &st.seasons {
             if let Some(m) = s.id.as_deref().and_then(|id| seasons.get(id)) {
                 m.set_watched(st.season_watched(s));
             }
         }
-        for ep in st.active_episodes() {
-            if let Some(m) = ep.id.as_deref().and_then(|id| episodes.get(id)) {
-                m.set_watched(fully_watched(ep));
-            }
-        }
+        self.episodes.sync_watched(|id| {
+            st.active_episodes()
+                .iter()
+                .find(|ep| ep.id.as_deref() == Some(id))
+                .map(fully_watched)
+        });
     }
 
     fn apply_action_button(&self, target: Option<&(BaseItemDto, bool)>, allow_autoplay: bool) {

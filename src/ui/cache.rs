@@ -565,6 +565,42 @@ impl CacheStore {
         get_collection_conn(&self.inner.reader.lock().unwrap(), &scope.scope_id(), key)
     }
 
+    pub fn checkpoint_wal(&self) {
+        let _ = self
+            .inner
+            .writer
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
+    pub fn has_fresh_library_high_water(
+        &self,
+        scope: &CacheScope,
+        parent_id: &str,
+    ) -> Result<bool> {
+        let key = format!("library:{parent_id}");
+        let row: Option<(Option<String>, i64, i64)> = self
+            .inner
+            .reader
+            .lock()
+            .unwrap()
+            .prepare_cached(
+                "SELECT high_water, last_full_ms, schema_version FROM collections WHERE scope=?1 AND key=?2",
+            )?
+            .query_row(params![scope.scope_id(), key], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        Ok(matches!(
+            row,
+            Some((Some(_), last_full, ver))
+                if ver == SCHEMA_VERSION
+                    && last_full > 0
+                    && now_ms().saturating_sub(last_full) < FULL_RECONCILE_INTERVAL_MS
+        ))
+    }
+
     pub fn save_series_bundle(
         &self,
         scope: &CacheScope,
@@ -1501,6 +1537,10 @@ pub async fn sync_catalog_background_with_store(
         {
             synced += 1;
         }
+    }
+    if synced > 0 {
+        let s = store.clone();
+        let _ = tokio::task::spawn_blocking(move || s.checkpoint_wal()).await;
     }
     synced
 }

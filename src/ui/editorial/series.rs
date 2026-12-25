@@ -1,58 +1,133 @@
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 
-use adw::glib;
 use adw::gtk;
 use adw::gtk::prelude::*;
 
 use super::media_page::{
     make_spec_strip, populate_spec_strip, wrap_details_column, EditorialBand, EditorialSection,
-    HeroTitle, MediaPage,
+    HeroTitle, MediaPage, PageLoad,
 };
-use super::season::{CompactThumbnails, EpisodeRowMedia};
 use crate::api::models::{BaseItemDto, UserDataChangeItem};
 use crate::api::Api;
 use crate::ui::detail::DetailSeed;
-use crate::ui::media::{fully_watched, WatchedIndicator};
 use crate::ui::series::{SeriesCommonWidgets, SeriesController, SeriesHost, SeriesProgress};
+use crate::ui::virtual_list::{EpisodeListStyle, EpisodeListView};
 use crate::ui::{Navigate, Play};
 
 pub struct SeriesView {
     pub widget: gtk::Box,
-    inner: Rc<SeriesController<EditorialHost>>,
+    inner: Rc<SeriesController<EditorialSeriesHost>>,
 }
 
-struct EditorialHost {
+struct EditorialSeriesHost {
     page: MediaPage,
-    compact_thumbs: CompactThumbnails,
     hero_title: HeroTitle,
     subtitle: gtk::Label,
     spec_strip: adw::WrapBox,
     about_band: gtk::Box,
     overview: gtk::Label,
     tags: gtk::Label,
-    episodes: gtk::FlowBox,
 }
 
-pub(super) fn set_watched_icon(button: &gtk::Button, watched: bool) {
-    crate::ui::series::set_watched_icon(button, watched, "editorial-watched-active");
+impl SeriesHost for EditorialSeriesHost {
+    type Load = PageLoad;
+    const WATCHED_ACTIVE_CLASS: &'static str = "editorial-watched-active";
+
+    fn begin_load(&self, api: &Api, series_id: &str) -> PageLoad {
+        self.page.begin(api, series_id)
+    }
+
+    fn is_current(&self, load: &PageLoad, api: &Api) -> bool {
+        load.is_current(api)
+    }
+
+    fn set_title(&self, name: &str) {
+        self.hero_title.set_text(name);
+    }
+
+    fn reset_header(&self) {
+        self.hero_title.clear_logo();
+    }
+
+    fn apply_header(
+        &self,
+        api: &Api,
+        series: &BaseItemDto,
+        season_count: usize,
+        progress: Option<SeriesProgress>,
+    ) {
+        self.page.set_item(api, series);
+        self.hero_title
+            .set_text(series.name.as_deref().unwrap_or_default());
+        self.hero_title.load_logo_for_item(api, series);
+
+        let sub = series_subtitle(series);
+        self.subtitle.set_text(&sub);
+        self.subtitle.set_visible(!sub.is_empty());
+
+        self.populate_specs(series, season_count, progress);
+
+        let overview_text = series.overview.as_deref().unwrap_or("").trim();
+        self.overview.set_text(overview_text);
+        let tags_text = series_tags(series);
+        self.tags.set_text(&tags_text);
+        self.tags.set_visible(!tags_text.is_empty());
+        self.about_band
+            .set_visible(!overview_text.is_empty() || !tags_text.is_empty());
+    }
+
+    fn update_progress(
+        &self,
+        series: &BaseItemDto,
+        season_count: usize,
+        progress: Option<SeriesProgress>,
+    ) {
+        self.populate_specs(series, season_count, progress);
+    }
 }
 
-pub(super) fn configure_watched_button_with_change(
-    button: &gtk::Button,
-    api: &Api,
-    item: &BaseItemDto,
-    on_change: Option<Rc<dyn Fn(bool)>>,
-) -> (Rc<Cell<bool>>, Option<glib::SignalHandlerId>) {
-    crate::ui::series::configure_watched_button(
-        button,
-        api,
-        item,
-        "editorial-watched-active",
-        on_change,
-        None,
-    )
+impl EditorialSeriesHost {
+    fn populate_specs(
+        &self,
+        series: &BaseItemDto,
+        season_count: usize,
+        progress: Option<SeriesProgress>,
+    ) {
+        let mut specs: Vec<(String, String)> = Vec::new();
+        if let Some(studio) = series
+            .studios
+            .as_ref()
+            .and_then(|s| s.first())
+            .and_then(|s| s.name.as_deref())
+            .filter(|s| !s.is_empty())
+        {
+            specs.push(("NETWORK".into(), studio.to_string()));
+        }
+        if let Some(year) = series.production_year {
+            specs.push(("PREMIERED".into(), year.to_string()));
+        }
+        if let Some(rating) = series.community_rating {
+            specs.push(("RATING".into(), format!("★ {rating:.1}")));
+        }
+        if season_count > 0 {
+            specs.push(("SEASONS".into(), season_count.to_string()));
+        }
+        if let Some(p) = progress.filter(|p| p.total > 0) {
+            specs.push(("EPISODES".into(), p.total.to_string()));
+            specs.push((
+                "PROGRESS".into(),
+                if p.watched >= p.total {
+                    "Watched".to_string()
+                } else {
+                    format!("{} / {}", p.watched, p.total)
+                },
+            ));
+        }
+        if let Some(official) = series.official_rating.as_deref().filter(|r| !r.is_empty()) {
+            specs.push(("CONTENT".into(), official.to_string()));
+        }
+        populate_spec_strip(&self.spec_strip, &specs);
+    }
 }
 
 impl SeriesView {
@@ -96,10 +171,19 @@ impl SeriesView {
         hero.append(&subtitle);
         hero.append(&actions);
 
+        let episodes = EpisodeListView::new(api.clone(), EpisodeListStyle::Editorial);
+
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let page = MediaPage::new(&hero, &body);
+        let page = MediaPage::new_with_virtual_list(&hero, &body, &episodes.grid);
         hero_title.bind_responsive(&page);
-        let compact_thumbs = CompactThumbnails::new(&page);
+        page.connect_compact({
+            let episodes = episodes.clone();
+            move |is_compact| episodes.set_compact(is_compact)
+        });
+        page.connect_large_screen({
+            let episodes = episodes.clone();
+            move |large| episodes.set_two_columns(large)
+        });
 
         let details = gtk::Box::new(gtk::Orientation::Vertical, 0);
         details.set_hexpand(true);
@@ -149,7 +233,7 @@ impl SeriesView {
         seasons_band.widget.set_visible(false);
         body.append(&seasons_band.widget);
 
-        // EPISODES full-width section with inline right-aligned summary
+        // EPISODES full-width section header (virtualized grid follows directly below)
         let episodes_summary = gtk::Label::new(None);
         episodes_summary.set_xalign(1.0);
         episodes_summary.add_css_class("editorial-dim-text");
@@ -161,51 +245,36 @@ impl SeriesView {
         status.set_wrap(true);
         status.add_css_class("editorial-dim-text");
 
-        let episodes = gtk::FlowBox::new();
-        episodes.set_selection_mode(gtk::SelectionMode::None);
-        episodes.set_homogeneous(true);
-        episodes.set_min_children_per_line(1);
-        episodes.set_max_children_per_line(2);
-        episodes.set_column_spacing(28);
-        episodes.set_row_spacing(4);
-        episodes.set_halign(gtk::Align::Fill);
-        episodes.set_valign(gtk::Align::Start);
-        episodes.add_css_class("episode-list");
-        {
-            let episodes_weak = episodes.downgrade();
-            page.connect_large_screen(move |large| {
-                if let Some(ep) = episodes_weak.upgrade() {
-                    ep.set_max_children_per_line(if large { 2 } else { 1 });
-                }
-            });
-        }
+        let episodes_heading = gtk::Label::new(Some("EPISODES"));
+        episodes_heading.set_xalign(0.0);
+        episodes_heading.set_hexpand(true);
+        episodes_heading.add_css_class("editorial-rail-label");
 
-        let episodes_col = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        episodes_col.set_hexpand(true);
-        episodes_col.append(&status);
-        episodes_col.append(&episodes);
+        let episodes_header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        episodes_header.append(&episodes_heading);
+        episodes_header.append(&episodes_summary);
 
-        let episodes_band =
-            EditorialSection::new("EPISODES", Some(&episodes_summary), &episodes_col);
-        body.append(&episodes_band.widget);
+        let episodes_section_header = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        episodes_section_header.add_css_class("editorial-band");
+        episodes_section_header.set_hexpand(true);
+        episodes_section_header.append(&episodes_header);
+        episodes_section_header.append(&status);
+        body.append(&episodes_section_header);
 
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
         widget.set_vexpand(true);
         widget.append(&page.widget);
 
-        let episodes_widget: gtk::Widget = episodes.clone().upcast();
         let inner = SeriesController::new(
             api,
-            EditorialHost {
+            EditorialSeriesHost {
                 page,
-                compact_thumbs,
                 hero_title,
                 subtitle,
                 spec_strip,
                 about_band: about_band.widget,
                 overview,
                 tags,
-                episodes,
             },
             SeriesCommonWidgets {
                 action,
@@ -213,7 +282,7 @@ impl SeriesView {
                 seasons_section: seasons_band.widget,
                 seasons,
                 episodes_summary,
-                episodes_widget,
+                episodes,
                 status,
                 hide_empty_summary: true,
             },
@@ -251,146 +320,6 @@ impl SeriesView {
 
     pub fn apply_user_data_updates(&self, updates: &[UserDataChangeItem]) -> bool {
         self.inner.apply_user_data_updates(updates)
-    }
-}
-
-impl SeriesHost for EditorialHost {
-    type Load = super::media_page::PageLoad;
-    const WATCHED_ACTIVE_CLASS: &'static str = "editorial-watched-active";
-
-    fn begin_load(&self, api: &Api, series_id: &str) -> Self::Load {
-        self.page.begin(api, series_id)
-    }
-
-    fn is_current(&self, load: &Self::Load, api: &Api) -> bool {
-        load.is_current(api)
-    }
-
-    fn set_title(&self, name: &str) {
-        self.hero_title.set_text(name);
-    }
-
-    fn reset_header(&self) {
-        self.hero_title.clear_logo();
-    }
-
-    fn apply_header(
-        &self,
-        api: &Api,
-        series: &BaseItemDto,
-        season_count: usize,
-        progress: Option<SeriesProgress>,
-    ) {
-        self.page.set_item(api, series);
-        self.hero_title
-            .set_text(series.name.as_deref().unwrap_or_default());
-        self.hero_title.load_logo_for_item(api, series);
-        let sub = series_subtitle(series);
-        self.subtitle.set_text(&sub);
-        self.subtitle.set_visible(!sub.is_empty());
-        let overview_text = series.overview.as_deref().unwrap_or("").trim();
-        self.overview.set_text(overview_text);
-        let tags_text = series_tags(series);
-        self.tags.set_text(&tags_text);
-        self.tags.set_visible(!tags_text.is_empty());
-        self.about_band
-            .set_visible(!overview_text.is_empty() || !tags_text.is_empty());
-        self.populate_specs(series, season_count, progress);
-    }
-
-    fn update_progress(
-        &self,
-        series: &BaseItemDto,
-        season_count: usize,
-        progress: Option<SeriesProgress>,
-    ) {
-        self.populate_specs(series, season_count, progress);
-    }
-
-    fn clear_episodes(&self) {
-        self.compact_thumbs.clear();
-        for child in crate::ui::children(&self.episodes) {
-            self.episodes.remove(&child);
-        }
-    }
-
-    fn render_episodes(
-        &self,
-        api: &Api,
-        items: Vec<BaseItemDto>,
-        navigate: Option<Navigate>,
-        on_watch_change: Rc<dyn Fn(String, bool)>,
-        indicators: &RefCell<HashMap<String, WatchedIndicator>>,
-    ) {
-        let image_width = super::season::episode_image_width(&items);
-        let image_aspect_ratio = super::season::episode_image_aspect_ratio(&items);
-        for item in items {
-            let indicator = WatchedIndicator::new(fully_watched(&item));
-            if let Some(id) = &item.id {
-                indicators
-                    .borrow_mut()
-                    .insert(id.clone(), indicator.clone());
-            }
-            self.episodes.insert(
-                &super::season::episode_row(
-                    api,
-                    &item,
-                    navigate.clone(),
-                    EpisodeRowMedia {
-                        image_width,
-                        image_aspect_ratio,
-                        compact_thumbs: Some(&self.compact_thumbs),
-                        on_watch_change: Some(on_watch_change.clone()),
-                        indicator: Some(indicator),
-                    },
-                ),
-                -1,
-            );
-        }
-    }
-}
-
-impl EditorialHost {
-    fn populate_specs(
-        &self,
-        series: &BaseItemDto,
-        season_count: usize,
-        progress: Option<SeriesProgress>,
-    ) {
-        let mut specs: Vec<(String, String)> = Vec::new();
-        if let Some(studio) = series
-            .studios
-            .as_ref()
-            .and_then(|s| s.first())
-            .and_then(|s| s.name.as_deref())
-            .filter(|s| !s.is_empty())
-        {
-            specs.push(("NETWORK".into(), studio.to_string()));
-        }
-        if let Some(year) = series.production_year {
-            specs.push(("PREMIERED".into(), year.to_string()));
-        }
-        if let Some(rating) = series.community_rating {
-            specs.push(("RATING".into(), format!("★ {rating:.1}")));
-        }
-        if season_count > 0 {
-            specs.push(("SEASONS".into(), season_count.to_string()));
-        }
-        if let Some(progress) = progress.filter(|p| p.total > 0) {
-            specs.push(("EPISODES".into(), progress.total.to_string()));
-            specs.push((
-                "PROGRESS".into(),
-                if progress.watched >= progress.total {
-                    "Watched".to_string()
-                } else {
-                    format!("{} / {}", progress.watched, progress.total)
-                },
-            ));
-        }
-        if let Some(official) = series.official_rating.as_deref().filter(|r| !r.is_empty()) {
-            specs.push(("CONTENT".into(), official.to_string()));
-        }
-        populate_spec_strip(&self.spec_strip, &specs);
     }
 }
 
@@ -438,7 +367,9 @@ fn series_tags(series: &BaseItemDto) -> String {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+    use crate::ui::series::set_watched_icon;
     use crate::ui::set_play_button_content;
+    use adw::glib;
 
     fn settle() {
         let context = glib::MainContext::default();
@@ -527,7 +458,7 @@ mod layout_tests {
             .set_text("Тренер по американскому футболу переезжает в Англию.");
         view.inner.about_band.set_visible(true);
         view.inner.action.set_visible(false);
-        set_watched_icon(&view.inner.watched, true);
+        set_watched_icon(&view.inner.watched, true, "editorial-watched-active");
         view.inner.watched.set_visible(true);
         view.inner.status.set_text("No episodes available.");
         view.inner.status.set_visible(true);

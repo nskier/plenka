@@ -882,6 +882,7 @@ impl Api {
             sort_order,
             filters,
             search_term,
+            start_index: None,
             limit,
             ..Default::default()
         })
@@ -908,6 +909,7 @@ impl Api {
             sort_order,
             filters,
             search_term,
+            start_index: None,
             limit,
             ..Default::default()
         })
