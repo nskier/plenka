@@ -105,6 +105,8 @@ pub struct BaseItemDto {
     pub local_trailer_count: Option<i64>,
     pub series_count: Option<i64>,
     pub movie_count: Option<i64>,
+    #[serde(skip)]
+    pub(crate) trickplay_loaded: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

@@ -1489,6 +1489,7 @@ fn trigger_play(
         let state = play_state.borrow();
         PlaybackRequest {
             item_id: state.item_id.clone(),
+            item_has_detail_fields: state.item.is_some(),
             item: state.item.clone(),
             tracks: TrackPreferences {
                 aid: state.aid,

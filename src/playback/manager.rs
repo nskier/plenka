@@ -251,6 +251,9 @@ impl PlaybackManager {
 
         let (tx, mut rx) = mpsc::channel(64);
         let (ipc_commands, ipc_command_rx) = mpsc::channel(32);
+        let initial_position =
+            entries[start_index].options.resume_ticks.unwrap_or(0) as f64 / 10_000_000.0;
+        let shared_position = ipc::SharedPosition::new(initial_position);
         let initial_ids: Vec<usize> = if entries.len() == 1 {
             vec![start_entry_id]
         } else {
@@ -269,6 +272,7 @@ impl PlaybackManager {
         tokio::spawn(ipc::playlist_reader_with_ids(
             stream,
             tx.clone(),
+            shared_position.clone(),
             ipc_playlist,
             playlist_files,
             start_index,
@@ -317,6 +321,7 @@ impl PlaybackManager {
             initial_entry_id: active_entry_id,
             deferred,
             rx,
+            position: shared_position,
             ipc_commands,
             resources,
             trickplay_buffers,
@@ -504,7 +509,7 @@ mod tests {
         let peer_task = tokio::spawn(async move {
             let (read, mut write) = client.into_split();
             let mut lines = BufReader::new(read).lines();
-            for _ in 0..4 {
+            for _ in 0..6 {
                 let _ = lines.next_line().await;
             }
             let _ = write.write_all(b"{\"event\":\"file-loaded\"}\n").await;
