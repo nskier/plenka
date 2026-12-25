@@ -1,7 +1,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
-use futures::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt};
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
@@ -114,7 +114,17 @@ impl Api {
             Err(_) => return WsOutcome::Disconnected(DisconnectKind::BeforeConnect),
         };
 
-        let connect_fut = tokio_tungstenite::connect_async(request);
+        let is_tls = request.uri().scheme_str() == Some("wss");
+        let connect_fut = async move {
+            let connector = if is_tls {
+                Some(tokio_tungstenite::Connector::Rustls(
+                    super::shared_tls_config_async().await,
+                ))
+            } else {
+                Some(tokio_tungstenite::Connector::Plain)
+            };
+            tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector).await
+        };
         tokio::pin!(connect_fut);
         let connect_timeout = tokio::time::sleep(CONNECT_TIMEOUT);
         tokio::pin!(connect_timeout);
@@ -287,9 +297,8 @@ fn parse_websocket_message(message: &str) -> ParsedWsMessage {
     match value.get("MessageType").and_then(|kind| kind.as_str()) {
         Some("UserDataChanged") => parse_user_data_changed(value.get("Data")),
         Some("LibraryChanged") => parse_library_changed(value.get("Data")),
-        Some("ItemAdded" | "ItemRemoved" | "ItemUpdated") => {
-            parse_single_item_change(value.get("Data"))
-        }
+        Some("ItemRemoved") => parse_single_item_change(value.get("Data"), true),
+        Some("ItemAdded" | "ItemUpdated") => parse_single_item_change(value.get("Data"), false),
         Some("ForceKeepAlive") => {
             let secs = value
                 .get("Data")
@@ -342,8 +351,9 @@ fn parse_library_changed(data: Option<&serde_json::Value>) -> ParsedWsMessage {
     };
     let mut delta = LibraryChangeDelta::default();
     delta.merge(LibraryChangeDelta {
-        item_ids: collect(&["ItemsAdded", "ItemsRemoved", "ItemsUpdated"]),
+        item_ids: collect(&["ItemsAdded", "ItemsUpdated"]),
         folder_ids: collect(&["CollectionFolders", "FoldersAddedTo", "FoldersRemovedFrom"]),
+        removed_ids: collect(&["ItemsRemoved"]),
     });
     if delta.is_empty() {
         ParsedWsMessage::ContentChanged
@@ -352,7 +362,7 @@ fn parse_library_changed(data: Option<&serde_json::Value>) -> ParsedWsMessage {
     }
 }
 
-fn parse_single_item_change(data: Option<&serde_json::Value>) -> ParsedWsMessage {
+fn parse_single_item_change(data: Option<&serde_json::Value>, removed: bool) -> ParsedWsMessage {
     let Some(id) = data
         .and_then(|d| {
             d.get("Id")
@@ -364,10 +374,18 @@ fn parse_single_item_change(data: Option<&serde_json::Value>) -> ParsedWsMessage
     else {
         return ParsedWsMessage::ContentChanged;
     };
-    ParsedWsMessage::LibraryChanged(LibraryChangeDelta {
-        item_ids: vec![id.to_string()],
-        folder_ids: Vec::new(),
-    })
+    let delta = if removed {
+        LibraryChangeDelta {
+            removed_ids: vec![id.to_string()],
+            ..Default::default()
+        }
+    } else {
+        LibraryChangeDelta {
+            item_ids: vec![id.to_string()],
+            ..Default::default()
+        }
+    };
+    ParsedWsMessage::LibraryChanged(delta)
 }
 
 fn jittered_backoff(base: Duration) -> Duration {
@@ -385,7 +403,7 @@ fn jittered_backoff(base: Duration) -> Duration {
 mod websocket_contract_tests {
     use std::time::Duration;
 
-    use futures::{SinkExt, StreamExt};
+    use futures_util::{SinkExt, StreamExt};
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
     use tokio_tungstenite::{
@@ -403,6 +421,8 @@ mod websocket_contract_tests {
         matches!(
             parse_websocket_message(message),
             ParsedWsMessage::ContentChanged
+                | ParsedWsMessage::UserDataChanged { .. }
+                | ParsedWsMessage::LibraryChanged { .. }
         )
     }
 
@@ -411,8 +431,22 @@ mod websocket_contract_tests {
         assert!(websocket_message_changes_content(
             r#"{"MessageType":"UserDataChanged","Data":{}}"#
         ));
+        assert!(matches!(
+            parse_websocket_message(
+                r#"{"MessageType":"UserDataChanged","Data":{"UserId":"u1","UserDataList":[{"ItemId":"m1","Played":true}]}}"#
+            ),
+            ParsedWsMessage::UserDataChanged { ref user_id, ref items }
+                if user_id.as_deref() == Some("u1") && items.len() == 1 && items[0].item_id == "m1" && items[0].user_data.played == Some(true)
+        ));
         assert!(websocket_message_changes_content(
             r#"{"MessageType":"LibraryChanged","Data":{}}"#
+        ));
+        assert!(matches!(
+            parse_websocket_message(
+                r#"{"MessageType":"LibraryChanged","Data":{"ItemsAdded":[],"ItemsUpdated":[],"ItemsRemoved":["m1"]}}"#
+            ),
+            ParsedWsMessage::LibraryChanged(ref delta)
+                if delta.removed_ids == ["m1"] && delta.item_ids.is_empty()
         ));
         assert!(!websocket_message_changes_content(
             r#"{"MessageType":"ForceKeepAlive","Data":30}"#
@@ -543,7 +577,7 @@ mod websocket_contract_tests {
         ));
         assert!(matches!(
             events.recv().await,
-            Some(ApiEvent::ContentChanged)
+            Some(ApiEvent::ContentChanged { .. })
         ));
         server.await.unwrap();
     }
@@ -650,7 +684,7 @@ mod websocket_contract_tests {
             ));
             assert!(matches!(
                 events.recv().await,
-                Some(ApiEvent::ContentChanged)
+                Some(ApiEvent::ContentChanged { .. })
             ));
 
             // Dropping events receiver stops websocket_sync_loop cleanly.

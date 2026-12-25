@@ -5,29 +5,31 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use futures::{stream, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::api::{Api, Session};
+use crate::api::{models::BaseItemDto, Api, Session};
 
 use super::ipc;
 use super::negotiate::{
-    build_ipc_config, prepare_playlist_entry_with, DeferredEpisodeQueue, PendingPlaylistEpisode,
-    PlayOptions, PlaylistEntry, TrackPreferences,
+    build_ipc_config, prepare_playlist_entry_with, select_trickplay, sort_episodes_around,
+    DeferredEpisodeQueue, PlayOptions, PlaylistEntry,
 };
 use super::process::{write_dynamic_playlist_file, PlaybackResources};
 use super::trickplay::{
-    fetch_trickplay_window, send_trickplay_clear, TrickplayBuffers, TrickplayFetchRequest,
-    TrickplayTarget, TrickplayTileCache, TrickplayWindow,
+    fetch_trickplay_window, send_trickplay_clear, send_trickplay_info, trickplay_geometry,
+    window_plan, TrickplayBuffers, TrickplayFetchRequest, TrickplayTarget, TrickplayTileCache,
+    TrickplayWindow, TrickplayWindowPlan,
 };
 
 const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+const POSITION_QUERY_TIMEOUT: Duration = Duration::from_millis(250);
+const SHUTDOWN_POSITION_QUERY_TIMEOUT: Duration = Duration::from_millis(150);
 const HTTP_REPORT_TIMEOUT: Duration = Duration::from_secs(5);
 const STOPPED_REPORT_TIMEOUT: Duration = Duration::from_millis(1200);
 const GRACEFUL_QUIT_TIMEOUT: Duration = Duration::from_millis(1500);
-const DEFERRED_BATCH_SIZE: usize = 8;
-const DEFERRED_CONCURRENCY: usize = 4;
+const IPC_EXIT_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+const MAX_DEFERRED_FAILURES: usize = 3;
 
 pub struct ActiveSessionGuard {
     counter: Option<Arc<AtomicUsize>>,
@@ -58,12 +60,21 @@ pub struct ReportContext {
     pub initial_entry_id: usize,
     pub deferred: Option<DeferredEpisodeQueue>,
     pub rx: mpsc::Receiver<ipc::MpvEvent>,
+    pub position: ipc::SharedPosition,
     pub ipc_commands: mpsc::Sender<ipc::MpvCommand>,
     pub resources: PlaybackResources,
     pub trickplay_buffers: Option<TrickplayBuffers>,
     pub shutdown_rx: oneshot::Receiver<()>,
     pub finished_tx: Option<watch::Sender<bool>>,
     pub active_session: Option<ActiveSessionGuard>,
+}
+
+fn seconds_to_ticks(seconds: f64) -> i64 {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        0
+    } else {
+        (seconds * 10_000_000.0) as i64
+    }
 }
 
 /// Build a session payload for `/Sessions/Playing`, `/Progress`, and `/Stopped`.
@@ -236,24 +247,23 @@ async fn wait_for_child_exit(
 }
 
 struct TrickplayController {
-    tx: mpsc::Sender<(u64, Result<TrickplayWindow>)>,
-    rx: mpsc::Receiver<(u64, Result<TrickplayWindow>)>,
-    loading: bool,
-    task: Option<tokio::task::JoinHandle<()>>,
+    task: Option<tokio::task::JoinHandle<Result<TrickplayWindow>>>,
+    manifest_task: Option<tokio::task::JoinHandle<Option<crate::api::models::TrickplayInfo>>>,
     current: Option<TrickplayWindow>,
+    in_flight_plan: Option<(i64, i64)>,
+    pending_prefetch: Option<f64>,
     generation: u64,
     tile_cache: Arc<tokio::sync::Mutex<TrickplayTileCache>>,
 }
 
 impl TrickplayController {
     fn new() -> Self {
-        let (tx, rx) = mpsc::channel(2);
         Self {
-            tx,
-            rx,
-            loading: false,
             task: None,
+            manifest_task: None,
             current: None,
+            in_flight_plan: None,
+            pending_prefetch: None,
             generation: 0,
             tile_cache: Arc::new(tokio::sync::Mutex::new(TrickplayTileCache::default())),
         }
@@ -263,54 +273,115 @@ impl TrickplayController {
         if let Some(task) = self.task.take() {
             task.abort();
         }
-        self.loading = false;
-        self.generation = self.generation.wrapping_add(1);
+        if let Some(task) = self.manifest_task.take() {
+            task.abort();
+        }
+        self.in_flight_plan = None;
+        self.pending_prefetch = None;
     }
 
     fn reset_for_episode(&mut self, buffers: Option<&mut TrickplayBuffers>) {
         self.cancel();
         self.current = None;
-        self.tile_cache = Arc::new(tokio::sync::Mutex::new(TrickplayTileCache::default()));
+        // Keep `tile_cache` warm across episode switches alongside disk cache.
         if let Some(buffers) = buffers {
             buffers.clear_queued();
         }
     }
 
-    fn start_fetch(
+    async fn publish_metadata_or_fetch(&mut self, ctx: &ReportContext, opts: &PlayOptions) {
+        if ctx.trickplay_buffers.is_none() {
+            return;
+        }
+        if let Some(info) = opts.trickplay.as_ref() {
+            let _ = send_trickplay_info(&ctx.ipc_commands, info).await;
+            return;
+        }
+        if !opts.trickplay_pending || opts.item_id.is_empty() {
+            return;
+        }
+        if let Some(task) = self.manifest_task.take() {
+            task.abort();
+        }
+        let (api, session, session_gen, item_id, source_id) = (
+            ctx.api.clone(),
+            ctx.session.clone(),
+            ctx.generation,
+            opts.item_id.clone(),
+            opts.media_source_id.clone(),
+        );
+        self.manifest_task = Some(tokio::spawn(async move {
+            api.item_with(&session, session_gen, &item_id, "Trickplay")
+                .await
+                .ok()
+                .and_then(|item| select_trickplay(&item, Some(&source_id)))
+        }));
+    }
+
+    fn start_plan(
         &mut self,
-        api: &Api,
-        session: &Session,
-        session_generation: u64,
+        ctx: &ReportContext,
         opts: &PlayOptions,
-        seconds: f64,
+        plan: TrickplayWindowPlan,
         debounce: bool,
+        buffers: Option<&TrickplayBuffers>,
     ) {
         let Some(info) = opts.trickplay.clone() else {
             return;
         };
+        let Ok(geometry) = trickplay_geometry(&info) else {
+            return;
+        };
+        let same = self
+            .current
+            .as_ref()
+            .is_some_and(|w| w.first == plan.first && w.count == plan.count);
+        if same || self.in_flight_plan == Some((plan.first, plan.count)) {
+            return;
+        }
         if let Some(task) = self.task.take() {
             task.abort();
         }
         self.generation = self.generation.wrapping_add(1);
-        self.loading = true;
-        let previous = if debounce { self.current.clone() } else { None };
-        let target = TrickplayTarget {
-            item_id: opts.item_id.clone(),
-            media_source_id: opts.media_source_id.clone(),
-            info,
-        };
+        self.in_flight_plan = Some((plan.first, plan.count));
+        let memfd_target = buffers.map(TrickplayBuffers::prepare_target);
         self.task = Some(fetch_trickplay_window(TrickplayFetchRequest {
-            api: api.clone(),
-            session: session.clone(),
-            session_generation,
-            target,
-            seconds,
-            previous,
+            api: ctx.api.clone(),
+            session: ctx.session.clone(),
+            session_generation: ctx.generation,
+            target: TrickplayTarget {
+                item_id: opts.item_id.clone(),
+                media_source_id: opts.media_source_id.clone(),
+                info,
+            },
+            geometry,
+            plan,
+            previous: self.current.clone(),
             tile_cache: self.tile_cache.clone(),
+            memfd_target,
             generation: self.generation,
             debounce,
-            tx: self.tx.clone(),
         }));
+    }
+
+    fn handle_need(&mut self, ctx: &ReportContext, opts: &PlayOptions, seconds: f64) {
+        let Some(geom) = opts
+            .trickplay
+            .as_ref()
+            .and_then(|i| trickplay_geometry(i).ok())
+        else {
+            return;
+        };
+        let covered = self.current.as_ref().is_some_and(|w| w.covers(seconds));
+        self.pending_prefetch = (!covered).then_some(seconds);
+        let debounce = covered || self.task.is_some();
+        self.start_plan(
+            ctx,
+            opts,
+            window_plan(geom, seconds, covered),
+            debounce,
+            ctx.trickplay_buffers.as_ref(),
+        );
     }
 }
 
@@ -322,8 +393,21 @@ enum BatchDirection {
 
 struct DeferredBatch {
     direction: BatchDirection,
-    entries: Vec<(usize, PlaylistEntry)>,
+    entry_id: usize,
+    entry: PlaylistEntry,
     playlist_file: PathBuf,
+}
+
+type PendingProgress = (oneshot::Receiver<Option<f64>>, tokio::time::Instant);
+
+async fn await_pending_progress(pending: &mut Option<PendingProgress>) -> Option<f64> {
+    let Some((reply, deadline)) = pending.as_mut() else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        res = reply => res.ok().flatten(),
+        _ = tokio::time::sleep_until(*deadline) => None,
+    }
 }
 
 async fn recv_deferred_batch(
@@ -335,92 +419,115 @@ async fn recv_deferred_batch(
     }
 }
 
-fn chunk_after_episodes(
-    mut after: Vec<PendingPlaylistEpisode>,
-) -> Vec<Vec<PendingPlaylistEpisode>> {
-    let mut chunks = Vec::new();
-    if after.is_empty() {
-        return chunks;
-    }
-    // Negotiate the immediate next episode by itself first so "Next" / EOF is ready ASAP.
-    let rest = after.split_off(1);
-    chunks.push(after);
-    let mut iter = rest.into_iter();
-    loop {
-        let batch: Vec<_> = iter.by_ref().take(DEFERRED_BATCH_SIZE).collect();
-        if batch.is_empty() {
-            break;
+/// Contiguous sliding window around the active episode so `mpv` `append` /
+/// `insert-at 0` preserve exact order without negotiating the whole series upfront.
+struct SlidingEpisodeWindow {
+    items: Vec<Option<BaseItemDto>>,
+    ids: Vec<usize>,
+    current: usize,
+    before: usize,
+    after: usize,
+    before_ready: usize,
+    after_ready: usize,
+    before_failures: usize,
+    after_failures: usize,
+}
+
+impl SlidingEpisodeWindow {
+    fn new(episodes: Vec<BaseItemDto>, start_pos: usize, start_entry_id: usize) -> Self {
+        let ids = (0..episodes.len())
+            .map(|i| {
+                if i == start_pos {
+                    start_entry_id
+                } else {
+                    i + usize::from(i >= start_entry_id)
+                }
+            })
+            .collect();
+        let items = episodes
+            .into_iter()
+            .enumerate()
+            .map(|(i, ep)| (i != start_pos).then_some(ep))
+            .collect();
+        Self {
+            items,
+            ids,
+            current: start_pos,
+            before: start_pos,
+            after: start_pos + 1,
+            before_ready: start_pos,
+            after_ready: start_pos,
+            before_failures: 0,
+            after_failures: 0,
         }
-        chunks.push(batch);
     }
-    chunks
-}
 
-fn chunk_before_episodes(
-    mut before: Vec<PendingPlaylistEpisode>,
-) -> Vec<Vec<PendingPlaylistEpisode>> {
-    // Emit chunks from closest-to-start backwards, keeping each chunk in ascending order
-    // so repeated `loadlist <file> insert-at 0` builds the exact original playlist order.
-    let mut chunks = Vec::new();
-    if before.is_empty() {
-        return chunks;
-    }
-    let last = before.split_off(before.len() - 1);
-    chunks.push(last);
-    while !before.is_empty() {
-        let split_at = before.len().saturating_sub(DEFERRED_BATCH_SIZE);
-        let chunk = before.split_off(split_at);
-        chunks.push(chunk);
-    }
-    chunks
-}
-
-async fn negotiate_deferred_chunk(
-    api: &Api,
-    session: &Session,
-    generation: u64,
-    tracks: &TrackPreferences,
-    chunk: Vec<PendingPlaylistEpisode>,
-) -> Vec<(usize, PlaylistEntry)> {
-    stream::iter(chunk)
-        .map(|pending| {
-            let api = api.clone();
-            let session = session.clone();
-            let tracks = tracks.clone();
-            async move {
-                if api.generation() != generation {
-                    return None;
-                }
-                match prepare_playlist_entry_with(
-                    &api,
-                    &session,
-                    generation,
-                    pending.item,
-                    &tracks,
-                    None,
-                    false,
-                )
-                .await
-                {
-                    Ok(entry) => Some((pending.entry_id, entry)),
-                    Err(err) => {
-                        eprintln!("deferred episode negotiation failed: {err:#}");
-                        None
-                    }
-                }
+    fn set_active(&mut self, entry_id: usize) {
+        if let Some(idx) = self.ids.iter().position(|&id| id == entry_id) {
+            if idx != self.current {
+                self.current = idx;
+                self.before_failures = 0;
+                self.after_failures = 0;
             }
-        })
-        .buffered(DEFERRED_CONCURRENCY)
-        .filter_map(|item| async move { item })
-        .collect()
-        .await
+        }
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.before == 0 && self.after >= self.items.len()
+    }
+
+    fn mark_attached(&mut self, direction: BatchDirection, idx: usize) {
+        match direction {
+            BatchDirection::Append => {
+                self.after_ready = self.after_ready.max(idx);
+                self.after_failures = 0;
+            }
+            BatchDirection::Prepend => {
+                self.before_ready = self.before_ready.min(idx);
+                self.before_failures = 0;
+            }
+        }
+    }
+
+    fn mark_failed(&mut self, direction: BatchDirection) {
+        match direction {
+            BatchDirection::Append => self.after_failures += 1,
+            BatchDirection::Prepend => self.before_failures += 1,
+        }
+    }
+
+    fn next(&mut self) -> Option<(BatchDirection, usize, usize, BaseItemDto)> {
+        if self.after_ready <= self.current
+            && self.after_failures < MAX_DEFERRED_FAILURES
+            && self.after < self.items.len()
+        {
+            let i = self.after;
+            self.after += 1;
+            if let Some(ep) = self.items[i].take() {
+                return Some((BatchDirection::Append, i, self.ids[i], ep));
+            }
+        }
+        if self.before_ready >= self.current
+            && self.before_failures < MAX_DEFERRED_FAILURES
+            && self.before > 0
+        {
+            self.before -= 1;
+            let i = self.before;
+            if let Some(ep) = self.items[i].take() {
+                return Some((BatchDirection::Prepend, i, self.ids[i], ep));
+            }
+        }
+        None
+    }
 }
 
 fn spawn_deferred_episode_loader(
     api: Api,
     session: Session,
     generation: u64,
+    start_entry_id: usize,
     deferred: DeferredEpisodeQueue,
+    mut active_entry_rx: watch::Receiver<usize>,
     runtime_dir: PathBuf,
 ) -> (mpsc::Receiver<DeferredBatch>, tokio::task::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel(4);
@@ -429,59 +536,109 @@ fn spawn_deferred_episode_loader(
         .unwrap_or_default()
         .as_nanos();
     let handle = tokio::spawn(async move {
+        if api.generation() != generation || tx.is_closed() {
+            return;
+        }
+        let episodes = match api
+            .episodes_for_playback_with(
+                &session,
+                generation,
+                &deferred.series_id,
+                deferred.season_id.as_deref(),
+            )
+            .await
+        {
+            Ok(episodes) => episodes,
+            Err(err) => {
+                eprintln!("deferred episode list lookup failed: {err:#}");
+                return;
+            }
+        };
+        if api.generation() != generation || tx.is_closed() {
+            return;
+        }
+        let (sorted, start_pos) =
+            sort_episodes_around(episodes, deferred.start_item, deferred.play_whole_series);
+        let mut window = SlidingEpisodeWindow::new(sorted, start_pos, start_entry_id);
         let mut seq = 0usize;
-        let batches: Vec<(BatchDirection, Vec<PendingPlaylistEpisode>)> =
-            chunk_after_episodes(deferred.after)
-                .into_iter()
-                .map(|chunk| (BatchDirection::Append, chunk))
-                .chain(
-                    chunk_before_episodes(deferred.before)
-                        .into_iter()
-                        .map(|chunk| (BatchDirection::Prepend, chunk)),
-                )
-                .collect();
 
-        for (direction, chunk) in batches {
+        loop {
             if api.generation() != generation || tx.is_closed() {
                 break;
             }
-            let negotiated =
-                negotiate_deferred_chunk(&api, &session, generation, &deferred.tracks, chunk).await;
-            if negotiated.is_empty() || api.generation() != generation || tx.is_closed() {
-                continue;
-            }
-            seq += 1;
-            let label = match direction {
-                BatchDirection::Append => "after",
-                BatchDirection::Prepend => "before",
-            };
-            let plain_entries: Vec<PlaylistEntry> =
-                negotiated.iter().map(|(_, entry)| entry.clone()).collect();
-            let dir = runtime_dir.clone();
-            let playlist_file = match tokio::task::spawn_blocking(move || {
-                write_dynamic_playlist_file(&dir, unique, seq, label, &plain_entries)
-            })
-            .await
-            {
-                Ok(Ok(path)) => path,
-                Ok(Err(err)) => {
-                    eprintln!("failed writing deferred playlist batch: {err:#}");
-                    continue;
-                }
-                Err(_) => break,
-            };
+            window.set_active(*active_entry_rx.borrow_and_update());
 
-            if tx
-                .send(DeferredBatch {
-                    direction,
-                    entries: negotiated,
-                    playlist_file: playlist_file.clone(),
+            if let Some((direction, idx, entry_id, item)) = window.next() {
+                let entry = match prepare_playlist_entry_with(
+                    &api,
+                    &session,
+                    generation,
+                    item,
+                    &deferred.tracks,
+                    None,
+                    false,
+                )
+                .await
+                {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        eprintln!("deferred episode negotiation failed: {err:#}");
+                        window.mark_failed(direction);
+                        continue;
+                    }
+                };
+                if api.generation() != generation || tx.is_closed() {
+                    break;
+                }
+                seq += 1;
+                let label = match direction {
+                    BatchDirection::Append => "after",
+                    BatchDirection::Prepend => "before",
+                };
+                let plain = entry.clone();
+                let dir = runtime_dir.clone();
+                let playlist_file = match tokio::task::spawn_blocking(move || {
+                    write_dynamic_playlist_file(
+                        &dir,
+                        unique,
+                        seq,
+                        label,
+                        std::slice::from_ref(&plain),
+                    )
                 })
                 .await
-                .is_err()
-            {
-                let _ = std::fs::remove_file(&playlist_file);
+                {
+                    Ok(Ok(path)) => path,
+                    Ok(Err(err)) => {
+                        eprintln!("failed writing deferred playlist batch: {err:#}");
+                        window.mark_failed(direction);
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                if tx
+                    .send(DeferredBatch {
+                        direction,
+                        entry_id,
+                        entry,
+                        playlist_file: playlist_file.clone(),
+                    })
+                    .await
+                    .is_err()
+                {
+                    let _ = std::fs::remove_file(&playlist_file);
+                    break;
+                }
+                window.mark_attached(direction, idx);
+                continue;
+            }
+
+            if window.is_exhausted() {
                 break;
+            }
+            tokio::select! {
+                _ = tx.closed() => break,
+                changed = active_entry_rx.changed() => if changed.is_err() { break; }
             }
         }
     });
@@ -497,23 +654,33 @@ pub async fn report_loop(mut ctx: ReportContext) {
         .expect("initial entry must exist");
     let initial_resume_ticks = initial_entry.options.resume_ticks.take();
     let mut opts = initial_entry.options.clone();
+    let mut played_ids = vec![opts.item_id.clone()];
     let mut media_source_id = initial_entry.decision.media_source.id.clone();
-    let mut position = initial_resume_ticks.unwrap_or(0) as f64 / 10_000_000.0;
+    if let Some(ticks) = initial_resume_ticks {
+        if ctx.position.load() == 0.0 {
+            ctx.position.store(ticks as f64 / 10_000_000.0);
+        }
+    }
+    let initial_position = ctx.position.load();
     let mut paused = false;
     let mut next_report = tokio::time::Instant::now() + PROGRESS_REPORT_INTERVAL;
+    let mut pending_progress: Option<PendingProgress> = None;
 
-    let (mut deferred_rx, mut deferred_task) = match ctx.deferred.take() {
+    let (active_entry_tx, mut deferred_rx, mut deferred_task) = match ctx.deferred.take() {
         Some(deferred) => {
+            let (entry_tx, entry_rx) = watch::channel(ctx.initial_entry_id);
             let (rx, task) = spawn_deferred_episode_loader(
                 ctx.api.clone(),
                 ctx.session.clone(),
                 ctx.generation,
+                ctx.initial_entry_id,
                 deferred,
+                entry_rx,
                 ctx.resources.runtime_dir(),
             );
-            (Some(rx), Some(task))
+            (Some(entry_tx), Some(rx), Some(task))
         }
-        None => (None, None),
+        None => (None, None, None),
     };
 
     reporter.send_nonblocking(
@@ -521,40 +688,24 @@ pub async fn report_loop(mut ctx: ReportContext) {
         session_payload(
             &opts,
             media_source_id.as_deref(),
-            (position * 10_000_000.0) as i64,
+            seconds_to_ticks(initial_position),
             false,
             true,
         ),
     );
 
     let mut trickplay = TrickplayController::new();
-    if ctx.trickplay_buffers.is_some() && opts.trickplay.is_some() {
-        trickplay.start_fetch(
-            &ctx.api,
-            &ctx.session,
-            ctx.generation,
-            &opts,
-            position,
-            false,
-        );
-    }
+    trickplay.publish_metadata_or_fetch(&ctx, &opts).await;
 
     loop {
         tokio::select! {
             _ = &mut ctx.shutdown_rx => {
-                handle_shutdown_grace(
-                    &mut ctx,
-                    &mut active,
-                    &mut position,
-                    &mut paused,
-                ).await;
+                handle_shutdown_grace(&mut ctx, active, &mut paused).await;
                 break;
             }
             _ = wait_for_child_exit(&mut ctx.resources.child) => {
                 ctx.resources.clear_child();
-                while let Ok(ev) = ctx.rx.try_recv() {
-                    apply_tail_event(ev, &mut active, &mut position, &mut paused);
-                }
+                drain_ipc_until_closed(&mut ctx, &mut paused).await;
                 break;
             }
             batch = recv_deferred_batch(&mut deferred_rx), if deferred_rx.is_some() => {
@@ -564,11 +715,9 @@ pub async fn report_loop(mut ctx: ReportContext) {
                         ctx.resources
                             .track_playlist_file(batch.playlist_file.clone(), is_before);
                         let playlist_file = batch.playlist_file.to_string_lossy().into_owned();
-                        let mut ipc_entries = Vec::with_capacity(batch.entries.len());
-                        for (entry_id, entry) in batch.entries {
-                            ipc_entries.push((entry_id, build_ipc_config(&entry, false)));
-                            ctx.entries.insert(entry_id, entry);
-                        }
+                        let ipc_entries =
+                            vec![(batch.entry_id, build_ipc_config(&batch.entry, false))];
+                        ctx.entries.insert(batch.entry_id, batch.entry);
                         let cmd = match batch.direction {
                             BatchDirection::Append => ipc::MpvCommand::AppendPlaylist {
                                 entries: ipc_entries,
@@ -589,44 +738,59 @@ pub async fn report_loop(mut ctx: ReportContext) {
                     break;
                 };
                 match ev {
-                    ipc::MpvEvent::Position(secs) => position = secs,
                     ipc::MpvEvent::Pause(p) => paused = p,
                     ipc::MpvEvent::TrickplayNeed(seconds) => {
-                        if active && ctx.trickplay_buffers.is_some() && opts.trickplay.is_some() {
-                            trickplay.start_fetch(
-                                &ctx.api,
-                                &ctx.session,
-                                ctx.generation,
-                                &opts,
-                                seconds,
-                                true,
-                            );
+                        if active && ctx.trickplay_buffers.is_some() {
+                            trickplay.handle_need(&ctx, &opts, seconds);
                         }
                     }
                     ipc::MpvEvent::TrickplayReady(fd) => {
+                        let mut prefetch_secs = None;
                         if let Some(buffers) = ctx.trickplay_buffers.as_mut() {
                             if let Some(queued) = buffers.acknowledge(fd).await {
                                 if active && opts.trickplay.is_some() {
-                                    match buffers.publish_or_queue(&ctx.ipc_commands, queued.clone()).await {
+                                    match buffers
+                                        .publish_or_queue(&ctx.ipc_commands, queued.clone())
+                                        .await
+                                    {
                                         Ok(true) => trickplay.current = Some(queued),
                                         Ok(false) => {}
                                         Err(error) => eprintln!("trickplay publish failed: {error:#}"),
                                     }
                                 }
+                            } else if active && trickplay.task.is_none() {
+                                prefetch_secs = trickplay.pending_prefetch.take();
+                            }
+                        }
+                        if let Some(secs) = prefetch_secs {
+                            if let Some(geom) = opts
+                                .trickplay
+                                .as_ref()
+                                .and_then(|i| trickplay_geometry(i).ok())
+                            {
+                                trickplay.start_plan(
+                                    &ctx,
+                                    &opts,
+                                    window_plan(geom, secs, true),
+                                    false,
+                                    ctx.trickplay_buffers.as_ref(),
+                                );
                             }
                         }
                     }
                     ipc::MpvEvent::Loaded(entry_id) => {
+                        pending_progress = None;
                         let Some(entry) = ctx.entries.get_mut(&entry_id) else {
                             continue;
                         };
-                        if active {
+                        let was_active = active;
+                        if was_active {
                             reporter.send_nonblocking(
                                 ReportKind::Stopped,
                                 session_payload(
                                     &opts,
                                     media_source_id.as_deref(),
-                                    (position * 10_000_000.0) as i64,
+                                    seconds_to_ticks(ctx.position.load()),
                                     paused,
                                     false,
                                 ),
@@ -636,42 +800,44 @@ pub async fn report_loop(mut ctx: ReportContext) {
                         if ctx.trickplay_buffers.is_some() {
                             send_trickplay_clear(&ctx.ipc_commands).await;
                         }
+                        if let Some(tx) = &active_entry_tx {
+                            let _ = tx.send(entry_id);
+                        }
                         active = true;
                         let resume_ticks = entry.options.resume_ticks.take();
                         opts = entry.options.clone();
-                        media_source_id = entry.decision.media_source.id.clone();
-                        position = resume_ticks.unwrap_or(0) as f64 / 10_000_000.0;
-                        paused = false;
-                        if ctx.trickplay_buffers.is_some() && opts.trickplay.is_some() {
-                            trickplay.start_fetch(
-                                &ctx.api,
-                                &ctx.session,
-                                ctx.generation,
-                                &opts,
-                                position,
-                                false,
-                            );
+                        if !played_ids.contains(&opts.item_id) {
+                            played_ids.push(opts.item_id.clone());
                         }
+                        media_source_id = entry.decision.media_source.id.clone();
+                        let start_secs = resume_ticks.unwrap_or(0) as f64 / 10_000_000.0;
+                        if was_active {
+                            ctx.position.store(start_secs);
+                        }
+                        paused = false;
+                        trickplay.publish_metadata_or_fetch(&ctx, &opts).await;
                         reporter.send_nonblocking(
                             ReportKind::Playing,
                             session_payload(
                                 &opts,
                                 media_source_id.as_deref(),
-                                (position * 10_000_000.0) as i64,
+                                resume_ticks.unwrap_or(0),
                                 false,
                                 true,
                             ),
                         );
                         next_report = tokio::time::Instant::now() + PROGRESS_REPORT_INTERVAL;
                     }
-                    ipc::MpvEvent::Ended => {
+                    ipc::MpvEvent::Ended(ended_pos) => {
+                        pending_progress = None;
                         if active {
+                            let secs = ended_pos.unwrap_or_else(|| ctx.position.load());
                             reporter.send_nonblocking(
                                 ReportKind::Stopped,
                                 session_payload(
                                     &opts,
                                     media_source_id.as_deref(),
-                                    (position * 10_000_000.0) as i64,
+                                    seconds_to_ticks(secs),
                                     paused,
                                     false,
                                 ),
@@ -681,6 +847,7 @@ pub async fn report_loop(mut ctx: ReportContext) {
                         trickplay.reset_for_episode(ctx.trickplay_buffers.as_mut());
                     }
                     ipc::MpvEvent::Error(reason) => {
+                        pending_progress = None;
                         eprintln!("mpv playback error: {reason}");
                         if active {
                             reporter.send_nonblocking(
@@ -688,7 +855,7 @@ pub async fn report_loop(mut ctx: ReportContext) {
                                 session_payload(
                                     &opts,
                                     media_source_id.as_deref(),
-                                    (position * 10_000_000.0) as i64,
+                                    seconds_to_ticks(ctx.position.load()),
                                     paused,
                                     false,
                                 ),
@@ -700,33 +867,64 @@ pub async fn report_loop(mut ctx: ReportContext) {
                     ipc::MpvEvent::Closed => break,
                 }
             }
-            _ = tokio::time::sleep_until(next_report) => {
+            pos_result = await_pending_progress(&mut pending_progress), if pending_progress.is_some() => {
+                pending_progress = None;
                 if active {
+                    let secs = pos_result.unwrap_or_else(|| ctx.position.load());
                     reporter.send_nonblocking(
                         ReportKind::Progress,
                         session_payload(
                             &opts,
                             media_source_id.as_deref(),
-                            (position * 10_000_000.0) as i64,
+                            seconds_to_ticks(secs),
                             paused,
                             false,
                         ),
                     );
                 }
-                next_report = tokio::time::Instant::now() + PROGRESS_REPORT_INTERVAL;
             }
-            result = trickplay.rx.recv(), if trickplay.loading => {
-                let Some((gen_id, result)) = result else {
-                    trickplay.loading = false;
-                    continue;
-                };
-                if gen_id != trickplay.generation {
-                    continue;
+            _ = tokio::time::sleep_until(next_report) => {
+                next_report = tokio::time::Instant::now() + PROGRESS_REPORT_INTERVAL;
+                if active && pending_progress.is_none() {
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    if ctx
+                        .ipc_commands
+                        .try_send(ipc::MpvCommand::QueryPosition { reply: reply_tx })
+                        .is_ok()
+                    {
+                        pending_progress =
+                            Some((reply_rx, tokio::time::Instant::now() + POSITION_QUERY_TIMEOUT));
+                    } else {
+                        reporter.send_nonblocking(
+                            ReportKind::Progress,
+                            session_payload(
+                                &opts,
+                                media_source_id.as_deref(),
+                                seconds_to_ticks(ctx.position.load()),
+                                paused,
+                                false,
+                            ),
+                        );
+                    }
                 }
-                trickplay.loading = false;
+            }
+            manifest = async { trickplay.manifest_task.as_mut().unwrap().await }, if trickplay.manifest_task.is_some() => {
+                trickplay.manifest_task = None;
+                opts.trickplay_pending = false;
+                if active {
+                    if let Ok(Some(info)) = manifest {
+                        opts.trickplay = Some(info.clone());
+                        if ctx.trickplay_buffers.is_some() {
+                            let _ = send_trickplay_info(&ctx.ipc_commands, &info).await;
+                        }
+                    }
+                }
+            }
+            result = async { trickplay.task.as_mut().unwrap().await }, if trickplay.task.is_some() => {
                 trickplay.task = None;
+                trickplay.in_flight_plan = None;
                 match result {
-                    Ok(window) => {
+                    Ok(Ok(window)) => {
                         if let Some(buffers) = ctx.trickplay_buffers.as_mut() {
                             match buffers.publish_or_queue(&ctx.ipc_commands, window.clone()).await {
                                 Ok(true) => trickplay.current = Some(window),
@@ -735,12 +933,17 @@ pub async fn report_loop(mut ctx: ReportContext) {
                             }
                         }
                     }
-                    Err(error) => eprintln!("trickplay window failed: {error:#}"),
+                    Ok(Err(error)) => {
+                        trickplay.pending_prefetch = None;
+                        eprintln!("trickplay window failed: {error:#}");
+                    }
+                    Err(_) => {}
                 }
             }
         }
     }
 
+    drop(active_entry_tx);
     if let Some(task) = deferred_task.take() {
         task.abort();
     }
@@ -757,7 +960,7 @@ pub async fn report_loop(mut ctx: ReportContext) {
         session_payload(
             &opts,
             media_source_id.as_deref(),
-            (position * 10_000_000.0) as i64,
+            seconds_to_ticks(ctx.position.load()),
             paused,
             false,
         )
@@ -766,7 +969,8 @@ pub async fn report_loop(mut ctx: ReportContext) {
     // Release active-playback status before emitting ContentChanged so the UI
     // treats the post-playback refresh as ready to run immediately.
     drop(ctx.active_session.take());
-    ctx.api.emit_content_changed_if_current(ctx.generation);
+    ctx.api
+        .emit_content_changed_for_items_if_current(ctx.generation, played_ids);
 
     drop(ctx.trickplay_buffers);
     drop(ctx.resources);
@@ -775,35 +979,46 @@ pub async fn report_loop(mut ctx: ReportContext) {
     }
 }
 
-async fn handle_shutdown_grace(
-    ctx: &mut ReportContext,
-    active: &mut bool,
-    position: &mut f64,
-    paused: &mut bool,
-) {
+async fn handle_shutdown_grace(ctx: &mut ReportContext, active: bool, paused: &mut bool) {
+    if active {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if ctx
+            .ipc_commands
+            .try_send(ipc::MpvCommand::QueryPosition { reply: reply_tx })
+            .is_ok()
+        {
+            if let Ok(Ok(Some(secs))) =
+                tokio::time::timeout(SHUTDOWN_POSITION_QUERY_TIMEOUT, reply_rx).await
+            {
+                ctx.position.store(secs);
+            }
+        }
+    }
+
     let _ = tokio::time::timeout(
         Duration::from_millis(200),
         ctx.ipc_commands.send(ipc::MpvCommand::Quit),
     )
     .await;
 
+    let mut file_ended = !active;
     let deadline = tokio::time::Instant::now() + GRACEFUL_QUIT_TIMEOUT;
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => break,
             _ = wait_for_child_exit(&mut ctx.resources.child) => {
                 ctx.resources.clear_child();
-                while let Ok(ev) = ctx.rx.try_recv() {
-                    apply_tail_event(ev, active, position, paused);
-                }
+                drain_ipc_until_closed(ctx, paused).await;
                 break;
             }
             ev = ctx.rx.recv() => {
                 match ev {
                     Some(ipc::MpvEvent::Closed) | None => break,
                     Some(other) => {
-                        apply_tail_event(other, active, position, paused);
-                        if !*active && ctx.resources.child.is_none() {
+                        if apply_tail_event(other, &ctx.position, paused) {
+                            file_ended = true;
+                        }
+                        if file_ended && ctx.resources.child.is_none() {
                             break;
                         }
                     }
@@ -813,14 +1028,32 @@ async fn handle_shutdown_grace(
     }
 }
 
-fn apply_tail_event(ev: ipc::MpvEvent, active: &mut bool, position: &mut f64, paused: &mut bool) {
-    match ev {
-        ipc::MpvEvent::Position(secs) => *position = secs,
-        ipc::MpvEvent::Pause(p) => *paused = p,
-        ipc::MpvEvent::Ended | ipc::MpvEvent::Error(_) => {
-            *active = false;
+async fn drain_ipc_until_closed(ctx: &mut ReportContext, paused: &mut bool) {
+    let deadline = tokio::time::Instant::now() + IPC_EXIT_DRAIN_TIMEOUT;
+    loop {
+        match tokio::time::timeout_at(deadline, ctx.rx.recv()).await {
+            Ok(Some(ipc::MpvEvent::Closed)) | Ok(None) | Err(_) => break,
+            Ok(Some(ev)) => {
+                let _ = apply_tail_event(ev, &ctx.position, paused);
+            }
         }
-        _ => {}
+    }
+}
+
+fn apply_tail_event(ev: ipc::MpvEvent, position: &ipc::SharedPosition, paused: &mut bool) -> bool {
+    match ev {
+        ipc::MpvEvent::Pause(p) => {
+            *paused = p;
+            false
+        }
+        ipc::MpvEvent::Ended(ended_pos) => {
+            if let Some(secs) = ended_pos {
+                position.store(secs);
+            }
+            true
+        }
+        ipc::MpvEvent::Error(_) => true,
+        _ => false,
     }
 }
 
@@ -856,13 +1089,31 @@ mod tests {
             .unwrap_or(0);
         request.resize(header_end + content_length, 0);
         socket.read_exact(&mut request[header_end..]).await.unwrap();
-        let body = serde_json::from_slice(&request[header_end..]).unwrap();
+        let body = if content_length == 0 {
+            Value::Null
+        } else {
+            serde_json::from_slice(&request[header_end..]).unwrap()
+        };
         (line, body)
     }
 
     async fn respond_empty(socket: &mut TcpStream) {
         socket
             .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    }
+
+    async fn respond_json(socket: &mut TcpStream, body: &str) {
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .as_bytes(),
+            )
             .await
             .unwrap();
     }
@@ -880,6 +1131,7 @@ mod tests {
             play_method: PLAY_DIRECT_STREAM.into(),
             play_session_id: Some("play-session".into()),
             trickplay,
+            trickplay_pending: false,
         }
     }
 
@@ -944,6 +1196,7 @@ mod tests {
         let (cmd_tx, mut cmd_rx) = mpsc::channel(16);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let (finished_tx, mut finished_rx) = watch::channel(false);
+        let position = ipc::SharedPosition::default();
 
         let resources = PlaybackResources::new(
             std::env::temp_dir().join("nonexistent-report-test.sock"),
@@ -961,6 +1214,7 @@ mod tests {
             initial_entry_id: 0,
             deferred: None,
             rx: ev_rx,
+            position: position.clone(),
             ipc_commands: cmd_tx,
             resources,
             trickplay_buffers,
@@ -969,7 +1223,10 @@ mod tests {
             active_session: None,
         }));
 
-        ev_tx.send(ipc::MpvEvent::Position(12.5)).await.unwrap();
+        // Verify Ended(Some(12.5)) preserves ep1's stop position even when
+        // SharedPosition is overwritten for ep2 before report_loop processes it.
+        ev_tx.send(ipc::MpvEvent::Ended(Some(12.5))).await.unwrap();
+        position.store(0.0);
         ev_tx.send(ipc::MpvEvent::Loaded(1)).await.unwrap();
 
         // Transitioning to ep2 (no trickplay) must emit jellyfin-trickplay-clear.
@@ -985,14 +1242,26 @@ mod tests {
             _ => panic!("expected trickplay clear command"),
         }
 
-        ev_tx.send(ipc::MpvEvent::Position(3.0)).await.unwrap();
         let _ = shutdown_tx.send(());
+
+        // Shutdown grace queries final position before sending Quit.
+        match tokio::time::timeout(Duration::from_secs(2), cmd_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            ipc::MpvCommand::QueryPosition { reply } => {
+                let _ = reply.send(Some(3.0));
+            }
+            other => panic!("expected QueryPosition before Quit, got {other:?}"),
+        }
 
         let quit_cmd = tokio::time::timeout(Duration::from_secs(2), cmd_rx.recv())
             .await
             .unwrap()
             .unwrap();
         assert!(matches!(quit_cmd, ipc::MpvCommand::Quit));
+        ev_tx.send(ipc::MpvEvent::Ended(None)).await.unwrap();
         ev_tx.send(ipc::MpvEvent::Closed).await.unwrap();
 
         tokio::time::timeout(Duration::from_secs(3), finished_rx.wait_for(|done| *done))
@@ -1018,7 +1287,7 @@ mod tests {
 
         assert!(matches!(
             api_events.try_recv(),
-            Ok(ApiEvent::ContentChanged)
+            Ok(ApiEvent::ContentChanged { .. })
         ));
     }
 
@@ -1057,6 +1326,7 @@ mod tests {
             initial_entry_id: 0,
             deferred: None,
             rx: ev_rx,
+            position: ipc::SharedPosition::default(),
             ipc_commands: cmd_tx,
             resources,
             trickplay_buffers: None,
@@ -1089,6 +1359,7 @@ mod tests {
         let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
         let (_shutdown_tx, shutdown_rx) = oneshot::channel();
         let (finished_tx, mut finished_rx) = watch::channel(false);
+        let position = ipc::SharedPosition::default();
         let resources = PlaybackResources::new(
             std::env::temp_dir().join("nonexistent-hang-test.sock"),
             Vec::new(),
@@ -1105,6 +1376,7 @@ mod tests {
             initial_entry_id: 0,
             deferred: None,
             rx: ev_rx,
+            position: position.clone(),
             ipc_commands: cmd_tx,
             resources,
             trickplay_buffers,
@@ -1114,7 +1386,7 @@ mod tests {
         }));
 
         // Even with /Sessions/Playing hung, IPC events & transitions process immediately.
-        ev_tx.send(ipc::MpvEvent::Position(5.0)).await.unwrap();
+        position.store(5.0);
         ev_tx.send(ipc::MpvEvent::Loaded(1)).await.unwrap();
         let clear_cmd = tokio::time::timeout(Duration::from_millis(500), cmd_rx.recv())
             .await
@@ -1132,88 +1404,80 @@ mod tests {
         assert!(exit_start.elapsed() < Duration::from_secs(4));
     }
 
-    #[test]
-    fn deferred_chunking_prioritizes_adjacent_episodes_and_preserves_exact_order() {
-        let make = |id: usize| PendingPlaylistEpisode {
-            entry_id: id,
-            item: crate::api::models::BaseItemDto {
-                id: Some(format!("ep-{id}")),
-                ..Default::default()
-            },
-        };
-        let before: Vec<_> = (0..11).map(make).collect();
-        let after: Vec<_> = (12..23).map(make).collect();
-
-        let after_chunks = chunk_after_episodes(after);
-        assert_eq!(after_chunks[0].len(), 1);
-        assert_eq!(after_chunks[0][0].entry_id, 12);
-
-        let before_chunks = chunk_before_episodes(before);
-        assert_eq!(before_chunks[0].len(), 1);
-        assert_eq!(before_chunks[0][0].entry_id, 10);
-
-        // Simulate mpv playlist starting at [11], appending after_chunks, then prepending before_chunks.
-        let mut simulated = vec![11usize];
-        for chunk in after_chunks {
-            simulated.extend(chunk.into_iter().map(|e| e.entry_id));
-        }
-        for chunk in before_chunks {
-            let ids: Vec<usize> = chunk.into_iter().map(|e| e.entry_id).collect();
-            simulated.splice(0..0, ids);
-        }
-        assert_eq!(simulated, (0..23).collect::<Vec<_>>());
-    }
-
     #[tokio::test]
-    async fn report_loop_lazily_negotiates_after_then_before_and_cleans_up_temp_playlists() {
+    async fn report_loop_50_episode_series_sliding_window_advances_on_loaded_and_cleans_up() {
+        use crate::playback::negotiate::{prepare_item_playback, PlaybackRequest};
+        use std::sync::Mutex;
+
+        async fn recv_ep(
+            rx: &mut mpsc::Receiver<ipc::MpvCommand>,
+            append: bool,
+            ep: &str,
+        ) -> (usize, PathBuf) {
+            match tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                ipc::MpvCommand::AppendPlaylist {
+                    entries,
+                    playlist_file,
+                } if append => {
+                    assert!(entries[0].1.url.contains(&format!("/Videos/{ep}/")));
+                    (entries[0].0, PathBuf::from(playlist_file))
+                }
+                ipc::MpvCommand::PrependPlaylist {
+                    entries,
+                    playlist_file,
+                } if !append => {
+                    assert!(entries[0].1.url.contains(&format!("/Videos/{ep}/")));
+                    (entries[0].0, PathBuf::from(playlist_file))
+                }
+                other => panic!("unexpected command for {ep}: {other:?}"),
+            }
+        }
+
+        let negotiated: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let negotiated_srv = negotiated.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+
+        let episodes_json = json!({
+            "Items": (1..=50).rev().map(|n| json!({
+                "Id": format!("ep-{n}"), "Name": format!("Episode {n}"), "Type": "Episode",
+                "SeriesId": "series-50", "SeasonId": if n <= 25 { "s1" } else { "s2" },
+                "ParentIndexNumber": if n <= 25 { 1 } else { 2 },
+                "IndexNumber": if n <= 25 { n } else { n - 25 },
+            })).collect::<Vec<_>>()
+        })
+        .to_string();
+
         let server = tokio::spawn(async move {
-            let mut negotiated_order = Vec::new();
-            let mut reported_items = Vec::new();
             while let Ok((mut socket, _)) = listener.accept().await {
-                let (line, body) = read_http_request(&mut socket).await;
-                if line.starts_with("POST /Items/ep-3/PlaybackInfo") {
-                    negotiated_order.push("ep-3".to_string());
-                    let resp = r#"{"PlaySessionId":"s3","MediaSources":[{"Id":"src-3","SupportsDirectPlay":true}]}"#;
-                    socket
-                        .write_all(
-                            format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                resp.len(),
-                                resp
-                            )
-                            .as_bytes(),
-                        )
-                        .await
-                        .unwrap();
-                } else if line.starts_with("POST /Items/ep-1/PlaybackInfo") {
-                    negotiated_order.push("ep-1".to_string());
-                    let resp = r#"{"PlaySessionId":"s1","MediaSources":[{"Id":"src-1","SupportsDirectPlay":true}]}"#;
-                    socket
-                        .write_all(
-                            format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                resp.len(),
-                                resp
-                            )
-                            .as_bytes(),
-                        )
-                        .await
-                        .unwrap();
-                } else if line.starts_with("POST /Sessions/Playing") {
-                    if let Some(id) = body.get("ItemId").and_then(Value::as_str) {
-                        reported_items.push((line, id.to_string()));
-                    }
-                    respond_empty(&mut socket).await;
-                    if reported_items.len() >= 4 {
-                        break;
+                let (line, _) = read_http_request(&mut socket).await;
+                if line.starts_with("GET /Users/user-a/Items?") {
+                    respond_json(&mut socket, &episodes_json).await;
+                } else if let Some(id) = line
+                    .strip_prefix("POST /Items/")
+                    .filter(|r| r.contains("/PlaybackInfo"))
+                    .and_then(|r| r.split('/').next())
+                {
+                    negotiated_srv.lock().unwrap().push(id.to_string());
+                    if id == "ep-12" {
+                        socket
+                            .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await
+                            .unwrap();
+                    } else {
+                        let resp = format!(
+                            r#"{{"PlaySessionId":"s-{id}","MediaSources":[{{"Id":"src-{id}","SupportsDirectPlay":true}}]}}"#
+                        );
+                        respond_json(&mut socket, &resp).await;
                     }
                 } else {
                     respond_empty(&mut socket).await;
                 }
             }
-            (negotiated_order, reported_items)
         });
 
         let (api, _) = Api::new(Client::new(&base, "device".into()));
@@ -1223,52 +1487,55 @@ mod tests {
         api.set_session(session.clone());
         let generation = api.generation();
 
+        let ep10 = BaseItemDto {
+            id: Some("ep-10".into()),
+            name: Some("Ten".into()),
+            type_field: Some("Episode".into()),
+            series_id: Some("series-50".into()),
+            season_id: Some("s1".into()),
+            parent_index_number: Some(1),
+            index_number: Some(10),
+            ..Default::default()
+        };
+        let prepared = prepare_item_playback(
+            &api,
+            PlaybackRequest {
+                item_id: "ep-10".into(),
+                item: Some(ep10),
+                item_has_detail_fields: true,
+                play_whole_series: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(*negotiated.lock().unwrap(), ["ep-10"]);
+
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("plenka-lazy-{unique}"));
+        let dir = std::env::temp_dir().join(format!("plenka-win50-{unique}"));
         crate::playback::process::create_private_dir(&dir).unwrap();
         let resources =
             PlaybackResources::new(dir.join("mpv.sock"), Vec::new(), None, Some(dir.clone()));
-
-        let deferred = DeferredEpisodeQueue {
-            before: vec![PendingPlaylistEpisode {
-                entry_id: 0,
-                item: crate::api::models::BaseItemDto {
-                    id: Some("ep-1".into()),
-                    name: Some("One".into()),
-                    type_field: Some("Episode".into()),
-                    index_number: Some(1),
-                    ..Default::default()
-                },
-            }],
-            after: vec![PendingPlaylistEpisode {
-                entry_id: 2,
-                item: crate::api::models::BaseItemDto {
-                    id: Some("ep-3".into()),
-                    name: Some("Three".into()),
-                    type_field: Some("Episode".into()),
-                    index_number: Some(3),
-                    ..Default::default()
-                },
-            }],
-            tracks: TrackPreferences::default(),
-        };
 
         let (ev_tx, ev_rx) = mpsc::channel(16);
         let (cmd_tx, mut cmd_rx) = mpsc::channel(16);
         let (_shutdown_tx, shutdown_rx) = oneshot::channel();
         let (finished_tx, mut finished_rx) = watch::channel(false);
+        let start_id = prepared.start_entry_id;
+        let entries = HashMap::from([(start_id, prepared.entries.into_iter().next().unwrap())]);
 
         let handle = tokio::spawn(report_loop(ReportContext {
             api,
             session,
             generation,
-            entries: HashMap::from([(1, entry("ep-2", None))]),
-            initial_entry_id: 1,
-            deferred: Some(deferred),
+            entries,
+            initial_entry_id: start_id,
+            deferred: prepared.deferred,
             rx: ev_rx,
+            position: ipc::SharedPosition::default(),
             ipc_commands: cmd_tx,
             resources,
             trickplay_buffers: None,
@@ -1277,66 +1544,278 @@ mod tests {
             active_session: None,
         }));
 
-        // First IPC command must append ep-3 (entry_id = 2).
-        let append_cmd = tokio::time::timeout(Duration::from_secs(3), cmd_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let after_path = match append_cmd {
-            ipc::MpvCommand::AppendPlaylist {
-                entries,
-                playlist_file,
-            } => {
-                assert_eq!(entries.len(), 1);
-                assert_eq!(entries[0].0, 2);
-                assert!(std::path::Path::new(&playlist_file).exists());
-                PathBuf::from(playlist_file)
-            }
-            other => panic!("expected AppendPlaylist, got {other:?}"),
-        };
+        let (ep11_id, f11) = recv_ep(&mut cmd_rx, true, "ep-11").await;
+        let (ep9_id, f9) = recv_ep(&mut cmd_rx, false, "ep-9").await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), cmd_rx.recv())
+                .await
+                .is_err()
+        );
+        assert_eq!(*negotiated.lock().unwrap(), ["ep-10", "ep-11", "ep-9"]);
 
-        // Second IPC command must prepend ep-1 (entry_id = 0).
-        let prepend_cmd = tokio::time::timeout(Duration::from_secs(3), cmd_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let before_path = match prepend_cmd {
-            ipc::MpvCommand::PrependPlaylist {
-                entries,
-                playlist_file,
-            } => {
-                assert_eq!(entries.len(), 1);
-                assert_eq!(entries[0].0, 0);
-                assert!(std::path::Path::new(&playlist_file).exists());
-                PathBuf::from(playlist_file)
-            }
-            other => panic!("expected PrependPlaylist, got {other:?}"),
-        };
+        ev_tx.send(ipc::MpvEvent::Loaded(ep11_id)).await.unwrap();
+        let (_, f13) = recv_ep(&mut cmd_rx, true, "ep-13").await;
+        ev_tx.send(ipc::MpvEvent::Loaded(ep9_id)).await.unwrap();
+        let (_, f8) = recv_ep(&mut cmd_rx, false, "ep-8").await;
+        assert_eq!(
+            *negotiated.lock().unwrap(),
+            ["ep-10", "ep-11", "ep-9", "ep-12", "ep-13", "ep-8"]
+        );
 
-        // Transition onto the lazily-negotiated ep-3 (entry_id = 2) and close.
-        ev_tx.send(ipc::MpvEvent::Loaded(2)).await.unwrap();
-        ev_tx.send(ipc::MpvEvent::Position(4.0)).await.unwrap();
         ev_tx.send(ipc::MpvEvent::Closed).await.unwrap();
-
         tokio::time::timeout(Duration::from_secs(3), finished_rx.wait_for(|done| *done))
             .await
             .unwrap()
             .unwrap();
         handle.await.unwrap();
+        server.abort();
+        for path in [f11, f9, f13, f8] {
+            assert!(!path.exists());
+        }
+        assert!(!dir.exists());
+    }
 
-        assert!(!after_path.exists(), "after m3u8 must be cleaned up");
-        assert!(!before_path.exists(), "before m3u8 must be cleaned up");
-        assert!(!dir.exists(), "fallback dir must be cleaned up");
+    #[tokio::test]
+    async fn report_loop_drains_ipc_after_child_exit_before_final_stopped() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let reports = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut socket).await;
+                respond_empty(&mut socket).await;
+                seen.push(req);
+            }
+            seen
+        });
 
-        let (negotiated_order, reported_items) =
-            tokio::time::timeout(Duration::from_secs(3), server)
+        let (api, _) = Api::new(Client::new(&base, "device".into()));
+        let mut session = api.snapshot();
+        session.user_id = Some("user-a".into());
+        session.token = Some("token-a".into());
+        api.set_session(session.clone());
+        let (ev_tx, ev_rx) = mpsc::channel(8);
+        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let mut resources = PlaybackResources::new(
+            std::env::temp_dir().join("nonexistent-child-exit-race.sock"),
+            Vec::new(),
+            None,
+            None,
+        );
+        resources.set_child(
+            tokio::process::Command::new("sh")
+                .args(["-c", "exit 0"])
+                .spawn()
+                .unwrap(),
+        );
+
+        let handle = tokio::spawn(report_loop(ReportContext {
+            api: api.clone(),
+            session,
+            generation: api.generation(),
+            entries: HashMap::from([(0, entry("ep1", None))]),
+            initial_entry_id: 0,
+            deferred: None,
+            rx: ev_rx,
+            position: ipc::SharedPosition::default(),
+            ipc_commands: cmd_tx,
+            resources,
+            trickplay_buffers: None,
+            shutdown_rx,
+            finished_tx: None,
+            active_session: None,
+        }));
+
+        // Child exits immediately, before IPC delivers the frozen final position.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        ev_tx.send(ipc::MpvEvent::Ended(Some(42.0))).await.unwrap();
+        ev_tx.send(ipc::MpvEvent::Closed).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), handle)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let seen = reports.await.unwrap();
+        assert!(seen[1].0.starts_with("POST /Sessions/Playing/Stopped "));
+        assert_eq!(seen[1].1["PositionTicks"], 420_000_000);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn report_loop_lazy_trickplay_zero_startup_single_tile_hover_and_cache_reuse() {
+        use crate::api::session_contract_tests::{read_request, respond};
+        use std::sync::Mutex;
+
+        // 4x4 grayscale JPEG matching the test manifest below (zero gdk-pixbuf).
+        const GRAY_4X4_JPEG: &[u8] = &[
+            0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00,
+            0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x01, 0x01, 0x01,
+            0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+            0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+            0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+            0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+            0x01, 0x01, 0x01, 0x01, 0x01, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x04, 0x00, 0x04,
+            0x01, 0x01, 0x11, 0x00, 0xff, 0xc4, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xc4,
+            0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00,
+            0x3f, 0x00, 0x7f, 0xff, 0xd9,
+        ];
+        let tile_jpeg = Arc::new(GRAY_4X4_JPEG.to_vec());
+        let item_id = format!("ep-tp-{}", std::process::id());
+        let source_id = format!("src-{item_id}");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let fetched_tiles: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let (fetched_srv, jpeg_srv, item_srv, source_srv) = (
+            fetched_tiles.clone(),
+            tile_jpeg.clone(),
+            item_id.clone(),
+            source_id.clone(),
+        );
+        let server = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let req = read_request(&mut s).await;
+                if req.target.contains("Fields=Trickplay") {
+                    let body = format!(
+                        r#"{{"Id":"{item_srv}","Trickplay":{{"{source_srv}":{{"320":{{"Width":2,"Height":2,"Interval":10000,"TileWidth":2,"TileHeight":2,"TileCount":10,"ThumbnailCount":40}}}}}}}}"#
+                    );
+                    respond(&mut s, &body).await;
+                } else if req.target.contains("/Trickplay/") {
+                    fetched_srv.lock().unwrap().push(req.target);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        jpeg_srv.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let _ = s.write_all(&jpeg_srv).await;
+                } else {
+                    respond_empty(&mut s).await;
+                }
+            }
+        });
+
+        let (api, _) = Api::new(Client::new(&base, "device".into()));
+        let mut session = api.snapshot();
+        session.user_id = Some("user-a".into());
+        session.token = Some("token-a".into());
+        api.set_session(session.clone());
+        let scope = crate::ui::cache::CacheScope::from_session(&session).unwrap();
+        let cached: Vec<_> = ["0", "1"]
+            .into_iter()
+            .map(|t| scope.path("trickplay", &[&item_id, &source_id, "320", t], "jpg"))
+            .collect();
+        cached.iter().for_each(|p| {
+            let _ = std::fs::remove_file(p);
+        });
+
+        let mut ep0 = entry(&item_id, None);
+        ep0.options.trickplay_pending = true;
+        let (ev_tx, ev_rx) = mpsc::channel(16);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(16);
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (finished_tx, mut finished_rx) = watch::channel(false);
+        let handle = tokio::spawn(report_loop(ReportContext {
+            api: api.clone(),
+            session,
+            generation: api.generation(),
+            entries: HashMap::from([(0, ep0), (1, entry("ep-other", None))]),
+            initial_entry_id: 0,
+            deferred: None,
+            rx: ev_rx,
+            ipc_commands: cmd_tx,
+            position: ipc::SharedPosition::default(),
+            resources: PlaybackResources::new(
+                std::env::temp_dir().join("nonexistent-tp-lazy.sock"),
+                Vec::new(),
+                None,
+                None,
+            ),
+            trickplay_buffers: create_trickplay_buffers().unwrap(),
+            shutdown_rx,
+            finished_tx: Some(finished_tx),
+            active_session: None,
+        }));
+
+        async fn recv_tp(rx: &mut mpsc::Receiver<ipc::MpvCommand>) -> Vec<String> {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv())
                 .await
                 .unwrap()
-                .unwrap();
-        assert_eq!(negotiated_order, vec!["ep-3", "ep-1"]);
-        assert_eq!(reported_items[0].1, "ep-2");
-        assert_eq!(reported_items[1].1, "ep-2");
-        assert_eq!(reported_items[2].1, "ep-3");
-        assert_eq!(reported_items[3].1, "ep-3");
+                .unwrap()
+            {
+                ipc::MpvCommand::ScriptMessageTo { target, args } => {
+                    assert_eq!(target, "thumbfast");
+                    args
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+
+        // Startup emits lazy trickplay-info with 0 trickplay tile bytes fetched.
+        assert_eq!(
+            recv_tp(&mut cmd_rx).await,
+            vec!["jellyfin-trickplay-info", "10000", "2", "2", "40", "4"]
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(fetched_tiles.lock().unwrap().is_empty());
+
+        // First hover fetches ONLY the hovered tile (1 RTT) -> 4-frame window on @fd0.
+        ev_tx
+            .send(ipc::MpvEvent::TrickplayNeed(15.0))
+            .await
+            .unwrap();
+        let w1 = recv_tp(&mut cmd_rx).await;
+        assert_eq!(
+            (w1[0].as_str(), w1[1].as_str(), w1[6].as_str()),
+            ("jellyfin-trickplay-window", "4", "0")
+        );
+        assert_eq!(fetched_tiles.lock().unwrap().len(), 1);
+        assert!(fetched_tiles.lock().unwrap()[0].contains("/Trickplay/2/0.jpg"));
+        let fd0: i32 = w1[5].trim_start_matches('@').parse().unwrap();
+
+        // Acking @fd0 triggers async neighbor prefetch of ONLY tile 1 -> 8-frame window on @fd1.
+        ev_tx
+            .send(ipc::MpvEvent::TrickplayReady(fd0))
+            .await
+            .unwrap();
+        let w2 = recv_tp(&mut cmd_rx).await;
+        let fd1: i32 = w2[5].trim_start_matches('@').parse().unwrap();
+        assert!(fd0 != fd1);
+        assert_eq!(w2[1].as_str(), "12");
+        assert_eq!(w2[8].as_str(), "0");
+        assert_eq!(fetched_tiles.lock().unwrap().len(), 3);
+        assert!(fetched_tiles.lock().unwrap()[1].contains("/Trickplay/2/1.jpg"));
+        assert!(fetched_tiles.lock().unwrap()[2].contains("/Trickplay/2/2.jpg"));
+        ev_tx
+            .send(ipc::MpvEvent::TrickplayReady(fd1))
+            .await
+            .unwrap();
+
+        // Switching episodes and returning reuses preserved TrickplayTileCache with 0 new fetches.
+        ev_tx.send(ipc::MpvEvent::Loaded(1)).await.unwrap();
+        assert_eq!(recv_tp(&mut cmd_rx).await, vec!["jellyfin-trickplay-clear"]);
+        ev_tx.send(ipc::MpvEvent::Loaded(0)).await.unwrap();
+        assert_eq!(recv_tp(&mut cmd_rx).await, vec!["jellyfin-trickplay-clear"]);
+        assert_eq!(recv_tp(&mut cmd_rx).await[0], "jellyfin-trickplay-info");
+        ev_tx
+            .send(ipc::MpvEvent::TrickplayNeed(15.0))
+            .await
+            .unwrap();
+        assert_eq!(recv_tp(&mut cmd_rx).await[0], "jellyfin-trickplay-window");
+        assert_eq!(fetched_tiles.lock().unwrap().len(), 3);
+
+        ev_tx.send(ipc::MpvEvent::Closed).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), finished_rx.wait_for(|d| *d))
+            .await
+            .unwrap()
+            .unwrap();
+        handle.await.unwrap();
+        server.abort();
+        cached.iter().for_each(|p| {
+            let _ = std::fs::remove_file(p);
+        });
     }
 }

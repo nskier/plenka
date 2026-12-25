@@ -6,9 +6,9 @@ use adw::gtk::prelude::*;
 
 use crate::api::models::BaseItemDto;
 use crate::api::Api;
-use crate::ui::cache::{self, CacheScope};
+use crate::ui::cache::{self, CacheScope, SyncMode};
 use crate::ui::task::TaskSlot;
-use crate::ui::{card, runtime, Navigate, Play};
+use crate::ui::{card, Navigate, Play};
 
 #[derive(Clone)]
 pub(crate) struct LazyCardGrid {
@@ -101,14 +101,25 @@ impl LazyCardGrid {
         self.shown_items.set(0);
     }
 
-    pub fn items_match(&self, incoming: &[BaseItemDto]) -> bool {
-        self.all_items.borrow().as_slice() == incoming
-    }
-
     pub fn set_items(&self, items: Vec<BaseItemDto>) {
         self.clear();
         *self.all_items.borrow_mut() = items;
         self.append_next_batch();
+    }
+
+    /// Replace the grid items only when the item list or rendered metadata changed,
+    /// avoiding full widget teardown on unchanged background refreshes.
+    pub fn set_items_if_changed(&self, items: Vec<BaseItemDto>) -> bool {
+        let unchanged = {
+            let current = self.all_items.borrow();
+            crate::api::models::items_content_eq(&current, &items)
+                && (items.is_empty() || self.shown_items.get() > 0)
+        };
+        if unchanged {
+            return false;
+        }
+        self.set_items(items);
+        true
     }
 
     pub fn append_next_batch(&self) {
@@ -290,6 +301,14 @@ impl LibraryView {
             self.count.set_text("");
         }
 
+        self.reload_from_cache(parent_id, title);
+        self.load_items(parent_id, title, true, SyncMode::Incremental);
+    }
+
+    /// Re-render the visible library from SQLite without issuing a full library fetch.
+    pub fn reload_from_cache(&self, parent_id: &str, title: &str) {
+        self.title.set_text(title);
+        *self.active_parent.borrow_mut() = Some(parent_id.to_string());
         let parent_for_cache = parent_id.to_string();
         let grid_weak = self.grid.downgrade();
         let count_weak = self.count.downgrade();
@@ -297,31 +316,45 @@ impl LibraryView {
             &self.api,
             move |_, session, _| async move {
                 let scope = CacheScope::from_session(&session)?;
-                cache::read_json::<Vec<BaseItemDto>>(&scope, "libraries", &[&parent_for_cache])
+                let key = format!("library:{parent_for_cache}");
+                cache::with_store(move |s| s.get_collection(&scope, &key))
                     .await
+                    .flatten()
             },
             move |_, cached| {
-                let Some(items) = cached else {
+                let Some(snapshot) = cached else {
                     return;
                 };
                 if let Some(count) = count_weak.upgrade() {
-                    count.set_text(&format!("{} items", items.len()));
+                    count.set_text(&format!("{} items", snapshot.total));
                 }
                 if let Some(grid) = grid_weak.upgrade() {
-                    grid.set_items(items);
+                    grid.set_items_if_changed(snapshot.items);
                 }
             },
         );
-
-        self.load_items(parent_id, title, true);
     }
 
-    /// Refresh an already cached library after Jellyfin reports content changes.
+    pub fn is_loading(&self) -> bool {
+        self.in_flight_target.borrow().is_some()
+    }
+
+    /// Incrementally refresh a library via `MinDateLastSaved` after content changes.
     pub fn refresh(&self, parent_id: &str, title: &str) {
+        self.refresh_with_mode(parent_id, title, SyncMode::Incremental);
+    }
+
+    /// Perform a full library reconciliation (e.g. explicit Resync button) to pick up
+    /// server-side deletions and external watched-state updates.
+    pub fn refresh_full(&self, parent_id: &str, title: &str) {
+        self.refresh_with_mode(parent_id, title, SyncMode::FullReconcile);
+    }
+
+    fn refresh_with_mode(&self, parent_id: &str, title: &str, mode: SyncMode) {
         *self.loaded_target.borrow_mut() = None;
         let same_parent = self.active_parent.borrow().as_deref() == Some(parent_id);
         *self.active_parent.borrow_mut() = Some(parent_id.to_string());
-        self.load_items(parent_id, title, same_parent);
+        self.load_items(parent_id, title, same_parent, mode);
     }
 
     /// Mark cached data stale without removing the cards currently on screen.
@@ -333,7 +366,7 @@ impl LibraryView {
         self.spinner.stop();
     }
 
-    fn load_items(&self, parent_id: &str, title: &str, keep_existing: bool) {
+    fn load_items(&self, parent_id: &str, title: &str, keep_existing: bool, mode: SyncMode) {
         self.title.set_text(title);
         if !keep_existing {
             self.grid.clear();
@@ -354,18 +387,31 @@ impl LibraryView {
         let fetch_parent_id = parent_id.clone();
         self.load_slot.spawn_with(
             &self.api,
-            move |api, _, _| async move {
-                api.items_with_total(
-                    Some(&fetch_parent_id),
-                    crate::api::models::LIBRARY_BROWSE_ITEM_TYPES,
-                    true,
-                    Some("SortName"),
-                    Some("Ascending"),
-                    None,
-                    None,
-                    Some(200),
-                )
-                .await
+            move |api, session, generation| async move {
+                if let Some(scope) = CacheScope::from_session(&session) {
+                    let outcome = cache::sync_library(
+                        &api,
+                        &session,
+                        generation,
+                        &scope,
+                        &fetch_parent_id,
+                        mode,
+                    )
+                    .await?;
+                    Ok::<_, anyhow::Error>((outcome.items, outcome.total))
+                } else {
+                    api.items_with_total(
+                        Some(&fetch_parent_id),
+                        crate::api::models::LIBRARY_BROWSE_ITEM_TYPES,
+                        true,
+                        Some("SortName"),
+                        Some("Ascending"),
+                        None,
+                        None,
+                        Some(200),
+                    )
+                    .await
+                }
             },
             move |guard, result| {
                 if let Some(in_flight) = in_flight_target_weak.upgrade() {
@@ -381,31 +427,10 @@ impl LibraryView {
                     cache_slot.cancel();
                 }
                 if let Some(count) = count_weak.upgrade() {
-                    let next_count = format!("{total} items");
-                    if count.text().as_str() != next_count {
-                        count.set_text(&next_count);
-                    }
+                    count.set_text(&format!("{total} items"));
                 }
-                let unchanged = grid_weak
-                    .upgrade()
-                    .is_some_and(|grid| grid.items_match(&items));
-                if !unchanged {
-                    if let Some(scope) = CacheScope::from_session(guard.session()) {
-                        let cached_items = items.clone();
-                        let cache_parent_id = parent_id.clone();
-                        runtime().spawn(async move {
-                            cache::write_json(
-                                &scope,
-                                "libraries",
-                                &[&cache_parent_id],
-                                cached_items,
-                            )
-                            .await;
-                        });
-                    }
-                    if let Some(grid) = grid_weak.upgrade() {
-                        grid.set_items(items);
-                    }
+                if let Some(grid) = grid_weak.upgrade() {
+                    grid.set_items_if_changed(items);
                 }
                 if let Some(loaded) = loaded_target_weak.upgrade() {
                     *loaded.borrow_mut() = Some((guard.session_generation(), parent_id));

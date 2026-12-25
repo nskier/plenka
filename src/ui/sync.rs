@@ -136,6 +136,7 @@ mod tests {
             let d = LibraryChangeDelta {
                 item_ids: vec![format!("m-{i}")],
                 folder_ids: vec!["lib-movies".into()],
+                ..Default::default()
             };
             assert!(c.push_library_changed(d, false));
         }

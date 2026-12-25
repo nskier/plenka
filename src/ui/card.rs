@@ -206,17 +206,13 @@ pub fn build_card(options: CardOptions<'_>) -> MediaCard {
         frame.add_css_class("media-card-image-button");
         frame.set_cursor_from_name(Some("pointer"));
 
-        let item_id = options.item.id.clone().unwrap_or_default();
-        let item_name = options.item.name.clone().unwrap_or_default();
-        let item_type = options.item.item_type().to_string();
+        let item = options.item.clone();
 
         {
             let play = play.clone();
-            let item_id = item_id.clone();
-            let item_name = item_name.clone();
-            let item_type = item_type.clone();
+            let item = item.clone();
             play_button.connect_clicked(move |_| {
-                play(item_id.clone(), item_name.clone(), item_type.clone());
+                play(item.clone());
             });
         }
 
@@ -233,7 +229,7 @@ pub fn build_card(options: CardOptions<'_>) -> MediaCard {
                 }
             }
             gesture.set_state(gtk::EventSequenceState::Claimed);
-            play(item_id.clone(), item_name.clone(), item_type.clone());
+            play(item.clone());
         });
         frame.add_controller(click);
     } else {
@@ -292,14 +288,12 @@ pub fn build_card(options: CardOptions<'_>) -> MediaCard {
         boxed.append(&subtitle);
     }
 
-    let (image_item_id, kind, tag) = resolve_image_target(options.item, options.image_source);
-    image.load_item_image(
-        options.api,
-        &image_item_id,
-        kind,
-        tag,
-        (options.width * 2) as u32,
-    );
+    if let Some((image_item_id, kind, tag)) =
+        resolve_image_target(options.item, options.image_source)
+    {
+        let max_width = card_image_max_width(options.width, &picture);
+        image.load_item_image(options.api, &image_item_id, kind, Some(tag), max_width);
+    }
 
     MediaCard {
         widget: boxed,
@@ -307,24 +301,94 @@ pub fn build_card(options: CardOptions<'_>) -> MediaCard {
     }
 }
 
+fn card_image_max_width(width: i32, widget: &impl IsA<gtk::Widget>) -> u32 {
+    let scale = widget
+        .native()
+        .and_then(|n| n.surface())
+        .or_else(|| {
+            let wins = gtk::Window::toplevels();
+            let mut first = None;
+            for i in 0..wins.n_items() {
+                if let Some(w) = wins.item(i).and_then(|o| o.downcast::<gtk::Window>().ok()) {
+                    if let Some(s) = w.surface() {
+                        if w.is_active() {
+                            return Some(s);
+                        }
+                        first.get_or_insert(s);
+                    }
+                }
+            }
+            first
+        })
+        .map(|s| s.scale())
+        .unwrap_or(1.0);
+    card_image_max_width_for_scale(width, scale)
+}
+
+fn card_image_max_width_for_scale(width: i32, scale: f64) -> u32 {
+    let scale = if scale.is_finite() {
+        scale.clamp(1.0, 2.0)
+    } else {
+        1.0
+    };
+    (width.max(1) as f64 * scale).ceil() as u32
+}
+
+/// Resolve an image target only when a verified non-empty tag exists so cards
+/// never trigger guaranteed HTTP 404 storms.
 fn resolve_image_target(
     item: &BaseItemDto,
     source: CardImageSource,
-) -> (String, &'static str, Option<String>) {
-    let own_id = item.id.clone().unwrap_or_default();
-    match source {
-        CardImageSource::Primary => (own_id, "Primary", item.display_image_tag()),
-        CardImageSource::Landscape { use_episode_images } => {
-            if !use_episode_images {
-                if let Some(series_id) = item.series_id.as_ref().filter(|id| !id.is_empty()) {
-                    return (series_id.clone(), "Thumb", None);
-                }
-            }
-            match item.image_tag("Thumb") {
-                Some(tag) => (own_id, "Thumb", Some(tag)),
-                None => (own_id, "Primary", item.display_image_tag()),
+) -> Option<(String, &'static str, String)> {
+    fn non_empty(v: &Option<String>) -> Option<&str> {
+        v.as_deref().filter(|s| !s.is_empty())
+    }
+    let own = |prefer_thumb: bool| -> Option<(String, &'static str, String)> {
+        let id = non_empty(&item.id)?;
+        let kinds = if prefer_thumb {
+            ["Thumb", "Primary"]
+        } else {
+            ["Primary", "Thumb"]
+        };
+        for kind in kinds {
+            if let Some(tag) = item.image_tag(kind) {
+                return Some((id.to_string(), kind, tag));
             }
         }
+        item.backdrop_tag()
+            .map(|tag| (id.to_string(), "Backdrop", tag))
+    };
+    let parent_thumb = || {
+        let tag = non_empty(&item.parent_thumb_image_tag)?;
+        let id = non_empty(&item.parent_thumb_item_id).or_else(|| non_empty(&item.series_id))?;
+        Some((id.to_string(), "Thumb", tag.to_string()))
+    };
+    let series_primary = || {
+        Some((
+            non_empty(&item.series_id)?.to_string(),
+            "Primary",
+            non_empty(&item.series_primary_image_tag)?.to_string(),
+        ))
+    };
+    let parent_backdrop = || {
+        let (id, tag) = item.backdrop_source()?;
+        Some((id, "Backdrop", tag))
+    };
+
+    match source {
+        CardImageSource::Primary => own(false).or_else(series_primary),
+        CardImageSource::Landscape {
+            use_episode_images: false,
+        } => parent_thumb()
+            .or_else(series_primary)
+            .or_else(|| own(true))
+            .or_else(parent_backdrop),
+        CardImageSource::Landscape {
+            use_episode_images: true,
+        } => own(true)
+            .or_else(parent_thumb)
+            .or_else(parent_backdrop)
+            .or_else(series_primary),
     }
 }
 
@@ -382,6 +446,73 @@ mod unit_tests {
         assert_eq!(episode_label(&episode), "S2E05");
         assert_eq!(format_playback_seconds(65.0), "1:05");
         assert_eq!(format_playback_seconds(3661.0), "1:01:01");
+    }
+
+    #[test]
+    fn card_scaling_and_artwork_targets_avoid_oversizing_and_404s() {
+        use std::collections::HashMap;
+        let landscape_show = CardImageSource::Landscape {
+            use_episode_images: false,
+        };
+        let landscape_ep = CardImageSource::Landscape {
+            use_episode_images: true,
+        };
+
+        assert_eq!(card_image_max_width_for_scale(180, 1.0), 180);
+        assert_eq!(card_image_max_width_for_scale(360, 1.5), 540);
+        assert_eq!(card_image_max_width_for_scale(180, 3.0), 360);
+        assert_eq!(card_image_max_width_for_scale(180, f64::NAN), 180);
+
+        let mut ep = BaseItemDto {
+            id: Some("ep-1".into()),
+            series_id: Some("s-1".into()),
+            parent_thumb_item_id: Some("s-1".into()),
+            parent_thumb_image_tag: Some("t-1".into()),
+            series_primary_image_tag: Some("sp-1".into()),
+            image_tags: Some(HashMap::from([("Primary".into(), "ep-p".into())])),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_image_target(&ep, landscape_show),
+            Some(("s-1".into(), "Thumb", "t-1".into()))
+        );
+        assert_eq!(
+            resolve_image_target(&ep, landscape_ep),
+            Some(("ep-1".into(), "Primary", "ep-p".into()))
+        );
+
+        // Missing series thumb falls back to SeriesPrimary, then episode Primary (zero 404s).
+        ep.parent_thumb_image_tag = None;
+        assert_eq!(
+            resolve_image_target(&ep, landscape_show),
+            Some(("s-1".into(), "Primary", "sp-1".into()))
+        );
+        ep.series_primary_image_tag = None;
+        assert_eq!(
+            resolve_image_target(&ep, landscape_show),
+            Some(("ep-1".into(), "Primary", "ep-p".into()))
+        );
+
+        // Thumb-only item requests Thumb; tagless item returns None.
+        let thumb_only = BaseItemDto {
+            id: Some("v-1".into()),
+            image_tags: Some(HashMap::from([("Thumb".into(), "t-only".into())])),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_image_target(&thumb_only, CardImageSource::Primary),
+            Some(("v-1".into(), "Thumb", "t-only".into()))
+        );
+        let tagless = BaseItemDto {
+            id: Some("e-1".into()),
+            series_id: Some("s-empty".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_image_target(&tagless, CardImageSource::Primary),
+            None
+        );
+        assert_eq!(resolve_image_target(&tagless, landscape_show), None);
     }
 }
 

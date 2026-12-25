@@ -109,10 +109,30 @@ impl PlaybackManager {
     /// Spawn mpv for a prepared playback (single item or episode queue with
     /// lazy background negotiation), replacing any active playback first.
     pub async fn play_prepared(&self, api: &Api, prepared: PreparedPlayback) -> Result<()> {
+        let (session, generation) = api.snapshot_with_generation();
+        self.play_prepared_with(api, session, generation, prepared)
+            .await
+    }
+
+    /// Session-pinned variant of [`Self::play_prepared`], aborting launch cleanly
+    /// if `api.generation()` has moved past `generation`.
+    pub async fn play_prepared_with(
+        &self,
+        api: &Api,
+        session: Session,
+        generation: u64,
+        prepared: PreparedPlayback,
+    ) -> Result<()> {
         let force_trickplay = prepared.has_any_trickplay();
-        self.play_prepared_with_launcher(api, prepared, move |entries, start_index, session| {
-            launch_mpv(entries, start_index, session, force_trickplay)
-        })
+        self.play_prepared_with_session_and_launcher(
+            api,
+            session,
+            generation,
+            prepared,
+            move |entries, start_index, session| {
+                launch_mpv(entries, start_index, session, force_trickplay)
+            },
+        )
         .await
     }
 
@@ -146,11 +166,8 @@ impl PlaybackManager {
                 let _ = cancel.send(true);
             }
         }
-        let active = {
-            let mut state = self.inner.lock().await;
-            state.active.take()
-        };
-        if let Some(active) = active {
+        let mut state = self.inner.lock().await;
+        if let Some(active) = state.active.take() {
             active.stop().await;
         }
     }
@@ -192,11 +209,14 @@ impl PlaybackManager {
         launcher: F,
     ) -> Result<()>
     where
-        F: FnOnce(Vec<PlaylistEntry>, usize, Session) -> Fut,
-        Fut: std::future::Future<Output = Result<LaunchedMpv>>,
+        F: FnOnce(Vec<PlaylistEntry>, usize, Session) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<LaunchedMpv>> + Send + 'static,
     {
-        self.play_prepared_with_launcher(
+        let (session, generation) = api.snapshot_with_generation();
+        self.play_prepared_with_session_and_launcher(
             api,
+            session,
+            generation,
             PreparedPlayback {
                 entries,
                 start_index,
@@ -208,15 +228,81 @@ impl PlaybackManager {
         .await
     }
 
-    pub(crate) async fn play_prepared_with_launcher<F, Fut>(
+    pub(crate) async fn play_prepared_with_session_and_launcher<F, Fut>(
         &self,
         api: &Api,
+        session: Session,
+        generation: u64,
         prepared: PreparedPlayback,
         launcher: F,
     ) -> Result<()>
     where
-        F: FnOnce(Vec<PlaylistEntry>, usize, Session) -> Fut,
-        Fut: std::future::Future<Output = Result<LaunchedMpv>>,
+        F: FnOnce(Vec<PlaylistEntry>, usize, Session) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<LaunchedMpv>> + Send + 'static,
+    {
+        if prepared.entries.get(prepared.start_index).is_none() {
+            return Err(anyhow!("playlist start entry is missing"));
+        }
+        if api.generation() != generation {
+            return Ok(());
+        }
+
+        // Run replacement, launch, and cleanup inside a detached Tokio task so
+        // cancelling the caller (e.g. `TaskSlot`) cancels startup via
+        // `CancelStartupOnDrop` without dropping the mutex mid-shutdown.
+        struct CancelStartupOnDrop {
+            startup: Arc<std::sync::Mutex<StartupState>>,
+            generation: u64,
+            armed: bool,
+        }
+        impl Drop for CancelStartupOnDrop {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut s = self.startup.lock().unwrap();
+                    if s.generation == self.generation {
+                        s.generation = s.generation.wrapping_add(1);
+                        if let Some(cancel) = s.cancel_tx.take() {
+                            let _ = cancel.send(true);
+                        }
+                    }
+                }
+            }
+        }
+
+        let (startup_gen, cancel_rx) = self.begin_startup();
+        let mut cancel_guard = CancelStartupOnDrop {
+            startup: self.startup.clone(),
+            generation: startup_gen,
+            armed: true,
+        };
+        let handle = tokio::spawn(self.clone().run_prepared_startup(
+            api.clone(),
+            session,
+            generation,
+            startup_gen,
+            cancel_rx,
+            prepared,
+            launcher,
+        ));
+        let res = handle.await.context("playback startup task panicked")?;
+        cancel_guard.armed = false;
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_prepared_startup<F, Fut>(
+        self,
+        api: Api,
+        session: Session,
+        generation: u64,
+        startup_gen: u64,
+        mut cancel_rx: watch::Receiver<bool>,
+        prepared: PreparedPlayback,
+        launcher: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(Vec<PlaylistEntry>, usize, Session) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<LaunchedMpv>> + Send + 'static,
     {
         let PreparedPlayback {
             entries,
@@ -224,31 +310,24 @@ impl PlaybackManager {
             start_entry_id,
             deferred,
         } = prepared;
-        if entries.get(start_index).is_none() {
-            return Err(anyhow!("playlist start entry is missing"));
-        }
-
-        let (startup_gen, mut cancel_rx) = self.begin_startup();
         let mut guard = self.inner.lock().await;
 
-        if !self.is_startup_current(startup_gen) {
+        if !self.is_startup_current(startup_gen) || api.generation() != generation {
             return Ok(());
         }
         if let Some(prev) = guard.active.take() {
             prev.stop().await;
         }
-        if !self.is_startup_current(startup_gen) {
+        if !self.is_startup_current(startup_gen) || api.generation() != generation {
             return Ok(());
         }
 
-        // Pin both the Session snapshot and generation once before launching mpv.
-        let (session, generation) = api.snapshot_with_generation();
         let launched = tokio::select! {
             _ = wait_watch_true(&mut cancel_rx) => return Ok(()),
             res = launcher(entries.clone(), start_index, session.clone()) => res?,
         };
 
-        if !self.is_startup_current(startup_gen) {
+        if !self.is_startup_current(startup_gen) || api.generation() != generation {
             drop(launched);
             return Ok(());
         }
@@ -261,6 +340,9 @@ impl PlaybackManager {
 
         let (tx, mut rx) = mpsc::channel(64);
         let (ipc_commands, ipc_command_rx) = mpsc::channel(32);
+        let initial_position =
+            entries[start_index].options.resume_ticks.unwrap_or(0) as f64 / 10_000_000.0;
+        let shared_position = ipc::SharedPosition::new(initial_position);
         let initial_ids: Vec<usize> = if entries.len() == 1 {
             vec![start_entry_id]
         } else {
@@ -279,6 +361,7 @@ impl PlaybackManager {
         tokio::spawn(ipc::playlist_reader_with_ids(
             stream,
             tx.clone(),
+            shared_position.clone(),
             ipc_playlist,
             playlist_files,
             start_index,
@@ -306,7 +389,7 @@ impl PlaybackManager {
             }
         };
 
-        if !self.is_startup_current(startup_gen) {
+        if !self.is_startup_current(startup_gen) || api.generation() != generation {
             resources.terminate_and_reap().await;
             drop(trickplay_buffers);
             drop(resources);
@@ -328,6 +411,7 @@ impl PlaybackManager {
             initial_entry_id: active_entry_id,
             deferred,
             rx,
+            position: shared_position,
             ipc_commands,
             resources,
             trickplay_buffers,
@@ -495,6 +579,7 @@ mod tests {
                 play_method: PLAY_DIRECT_STREAM.into(),
                 play_session_id: Some(format!("session-{item_id}")),
                 trickplay: None,
+                trickplay_pending: false,
             },
         }
     }
@@ -516,7 +601,7 @@ mod tests {
         let peer_task = tokio::spawn(async move {
             let (read, mut write) = client.into_split();
             let mut lines = BufReader::new(read).lines();
-            for _ in 0..4 {
+            for _ in 0..6 {
                 let _ = lines.next_line().await;
             }
             let _ = write.write_all(b"{\"event\":\"file-loaded\"}\n").await;
@@ -588,6 +673,7 @@ mod tests {
         api.set_session(session);
 
         let manager = PlaybackManager::new();
+        assert!(!manager.is_active_sync());
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -681,6 +767,7 @@ mod tests {
         api.set_session(session);
 
         let manager = PlaybackManager::new();
+        assert!(!manager.is_active_sync());
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -709,6 +796,7 @@ mod tests {
 
         manager.stop().await;
         assert!(!manager.is_active().await);
+        assert!(!manager.is_active_sync());
         assert!(!dir.exists());
 
         let seen = reports.await.unwrap();
@@ -716,5 +804,84 @@ mod tests {
         assert_eq!(seen[0].1["ItemId"], "movie-1");
         assert!(seen[1].0.starts_with("POST /Sessions/Playing/Stopped "));
         assert_eq!(seen[1].1["ItemId"], "movie-1");
+    }
+
+    #[tokio::test]
+    async fn play_prepared_with_rejects_stale_session_generation() {
+        let (api, _) = Api::new(Client::new("http://127.0.0.1:1", "device".into()));
+        let (session, stale_gen) = api.snapshot_with_generation();
+        api.set_session(session.clone());
+        let manager = PlaybackManager::new();
+        manager
+            .play_prepared_with_session_and_launcher(
+                &api,
+                session,
+                stale_gen,
+                PreparedPlayback {
+                    entries: vec![entry("movie-1")],
+                    start_index: 0,
+                    start_entry_id: 0,
+                    deferred: None,
+                },
+                |_, _, _| async { panic!("launcher must not run on stale generation") },
+            )
+            .await
+            .unwrap();
+        assert!(!manager.is_active().await);
+    }
+
+    #[tokio::test]
+    async fn cancelling_replacement_still_serializes_previous_shutdown_before_next_launch() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (api, _) = Api::new(Client::new("http://127.0.0.1:1", "device".into()));
+        let (session, gen) = api.snapshot_with_generation();
+        let manager = PlaybackManager::new();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (finished_tx, finished_rx) = watch::channel(false);
+        manager.inner.lock().await.active = Some(ActivePlayback {
+            shutdown_tx: Some(shutdown_tx),
+            finished_rx,
+        });
+
+        let spawn_play = |id: &str, flag: Arc<AtomicBool>| {
+            let (m, a, s) = (manager.clone(), api.clone(), session.clone());
+            let prep = PreparedPlayback {
+                entries: vec![entry(id)],
+                start_index: 0,
+                start_entry_id: 0,
+                deferred: None,
+            };
+            tokio::spawn(async move {
+                m.play_prepared_with_session_and_launcher(
+                    &a,
+                    s,
+                    gen,
+                    prep,
+                    move |_, _, _| async move {
+                        flag.store(true, Ordering::SeqCst);
+                        Err(anyhow!("stop after check"))
+                    },
+                )
+                .await
+            })
+        };
+
+        let (b_launched, c_launched) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let b_task = spawn_play("b", b_launched.clone());
+        shutdown_rx.await.unwrap();
+        b_task.abort();
+        let _ = b_task.await;
+
+        let c_task = spawn_play("c", c_launched.clone());
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(!c_launched.load(Ordering::SeqCst));
+
+        finished_tx.send(true).unwrap();
+        assert!(c_task.await.unwrap().is_err());
+        assert!(c_launched.load(Ordering::SeqCst) && !b_launched.load(Ordering::SeqCst));
     }
 }

@@ -1,7 +1,10 @@
+use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use bytes::Bytes;
 use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::Method;
 use serde_json::json;
@@ -16,12 +19,18 @@ mod websocket;
 use self::models::*;
 use crate::config::{CLIENT_NAME, CLIENT_VERSION, DEVICE_NAME};
 
-pub const FIELD_INFO: &str = "Path,Genres,SortName,Studios,Writer,Taglines,LocalTrailerCount,OfficialRating,CumulativeRunTimeTicks,ItemCounts,Metascore,AirTime,DateCreated,People,Overview,CriticRating,CriticRatingSummary,Etag,ShortOverview,ProductionLocations,Tags,ProviderIds,ParentId,RemoteTrailers,SpecialEpisodeNumbers,MediaSources,VoteCount,RecursiveItemCount,PrimaryImageAspectRatio";
-pub const FIELD_DETAIL: &str = "Path,MediaSources,MediaStreams,Overview,Chapters,Trickplay,People,Studios,Genres,Taglines,ProviderIds,CriticRating,CommunityRating,OfficialRating,ProductionLocations,RunTimeTicks,DateCreated,PremiereDate,ParentId,ParentBackdropItemId,SeriesId,SeasonId,SeriesName,SeasonName,IndexNumber,ParentIndexNumber,Container,ImageTags,RecursiveItemCount";
+pub const FIELD_INFO: &str = "Overview,ParentId,PrimaryImageAspectRatio";
+pub const FIELD_DETAIL: &str = "MediaSources,MediaStreams,Overview,Chapters,Trickplay,Studios,Genres,ParentId,PrimaryImageAspectRatio,DateLastSaved,Etag,RecursiveItemCount";
+pub const FIELD_PLAYBACK: &str = "MediaSources,MediaStreams,Trickplay,SeriesId,SeasonId,SeriesName,IndexNumber,ParentIndexNumber";
+pub const FIELD_LIBRARY_SYNC: &str = "DateLastSaved,Etag,SortName,OriginalTitle,Overview,Genres,Studios,OfficialRating,CommunityRating,ProductionYear,PremiereDate,RunTimeTicks,Container,DateCreated,ParentId,SeriesId,SeasonId,SeriesName,SeasonName,ParentIndexNumber,IndexNumber,PrimaryImageAspectRatio,ImageTags,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ParentLogoItemId,ParentLogoImageTag,ChildCount,RecursiveItemCount";
+
+const IMAGE_TYPES_LIST: &str = "Primary,Thumb";
+const IMAGE_TYPES_HOME: &str = "Primary,Thumb,Backdrop,Logo";
 
 /// Query options for listing items under the active user's library.
 #[derive(Clone, Debug, Default)]
 pub struct ItemsQuery<'a> {
+    pub ids: Option<&'a str>,
     pub parent_id: Option<&'a str>,
     pub item_types: &'a [&'a str],
     pub recursive: bool,
@@ -29,7 +38,11 @@ pub struct ItemsQuery<'a> {
     pub sort_order: Option<&'a str>,
     pub filters: Option<&'a str>,
     pub search_term: Option<&'a str>,
+    pub min_date_last_saved: Option<&'a str>,
+    pub fields: Option<&'a str>,
+    pub start_index: Option<u32>,
     pub limit: Option<u32>,
+    pub enable_total_record_count: Option<bool>,
 }
 
 impl<'a> ItemsQuery<'a> {
@@ -104,7 +117,7 @@ impl Session {
 #[derive(Clone)]
 pub struct Client {
     pub session: Session,
-    http: reqwest::Client,
+    http: Arc<tokio::sync::OnceCell<reqwest::Client>>,
     generation: u64,
 }
 
@@ -119,19 +132,167 @@ impl Client {
                 server_name: None,
                 device_id,
             },
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(30))
-                .build()
-                .expect("building http client"),
+            http: Arc::new(tokio::sync::OnceCell::new()),
             generation: 0,
         }
     }
+}
+
+static SHARED_TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+
+/// Process-wide TLS configuration backed by `aws-lc-rs` and the OS trust store
+/// (`rustls-platform-verifier`), shared by HTTP (`reqwest`) and WebSocket
+/// (`tokio-tungstenite`) so LAN/self-signed OS-trusted CAs work consistently
+/// and the system certificate bundle is parsed only once.
+pub(crate) fn shared_tls_config() -> &'static Arc<rustls::ClientConfig> {
+    SHARED_TLS_CONFIG.get_or_init(|| {
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+        let verifier = rustls_platform_verifier::Verifier::new(provider.clone())
+            .expect("initializing OS TLS certificate verifier");
+        let mut config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("configuring TLS protocol versions")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth();
+        // WebSocket upgrades require HTTP/1.1; HTTP clients clone this config
+        // (sharing the Arc<Verifier> and session cache) and advertise h2 + http/1.1.
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Arc::new(config)
+    })
+}
+
+pub(crate) async fn shared_tls_config_async() -> Arc<rustls::ClientConfig> {
+    if let Some(config) = SHARED_TLS_CONFIG.get() {
+        return Arc::clone(config);
+    }
+    tokio::task::spawn_blocking(|| Arc::clone(shared_tls_config()))
+        .await
+        .expect("initializing shared TLS config")
+}
+
+fn http_tls_config() -> rustls::ClientConfig {
+    let mut config = (**shared_tls_config()).clone();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    config
+}
+
+const NSS_CACHE_TTL: Duration = Duration::from_secs(60);
+const HICKORY_TIMEOUT: Duration = Duration::from_secs(2);
+
+type NssCache = Mutex<HashMap<String, (Instant, Vec<SocketAddr>)>>;
+
+#[derive(Clone)]
+struct CachedDnsResolver {
+    hickory: Arc<OnceLock<Option<hickory_resolver::TokioResolver>>>,
+    nss_cache: Arc<NssCache>,
+    hickory_timeout: Duration,
+}
+
+impl Default for CachedDnsResolver {
+    fn default() -> Self {
+        Self {
+            hickory: Arc::new(OnceLock::new()),
+            nss_cache: Arc::new(Mutex::new(HashMap::new())),
+            hickory_timeout: HICKORY_TIMEOUT,
+        }
+    }
+}
+
+fn is_local_mdns(host: &str) -> bool {
+    host.trim_end_matches('.')
+        .to_ascii_lowercase()
+        .strip_suffix(".local")
+        .is_some_and(|prefix| !prefix.is_empty())
+}
+
+impl CachedDnsResolver {
+    async fn resolve_with<F, Fut>(
+        &self,
+        host: &str,
+        nss_lookup: F,
+    ) -> Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: std::future::Future<Output = std::io::Result<Vec<SocketAddr>>>,
+    {
+        let key = host.trim_end_matches('.').to_ascii_lowercase();
+        if let Some((expires, addrs)) = self.nss_cache.lock().unwrap().get(&key) {
+            if Instant::now() < *expires {
+                return Ok(Box::new(addrs.clone().into_iter()));
+            }
+        }
+        if !is_local_mdns(&key) {
+            let resolver = self.hickory.get_or_init(|| {
+                let mut builder = hickory_resolver::TokioResolver::builder_tokio().ok()?;
+                builder.options_mut().ip_strategy =
+                    hickory_resolver::config::LookupIpStrategy::Ipv6AndIpv4;
+                builder.build().ok()
+            });
+            if let Some(resolver) = resolver {
+                if let Ok(Ok(lookup)) =
+                    tokio::time::timeout(self.hickory_timeout, resolver.lookup_ip(host)).await
+                {
+                    let addrs: Vec<_> = lookup.iter().map(|ip| SocketAddr::new(ip, 0)).collect();
+                    if !addrs.is_empty() {
+                        return Ok(Box::new(addrs.into_iter()));
+                    }
+                }
+            }
+        }
+        let addrs = nss_lookup(host.to_string()).await?;
+        if !addrs.is_empty() {
+            let mut cache = self.nss_cache.lock().unwrap();
+            if cache.len() >= 64 {
+                let now = Instant::now();
+                cache.retain(|_, (exp, _)| now < *exp);
+                if cache.len() >= 64 {
+                    cache.clear();
+                }
+            }
+            cache.insert(key, (Instant::now() + NSS_CACHE_TTL, addrs.clone()));
+        }
+        Ok(Box::new(addrs.into_iter()))
+    }
+}
+
+impl reqwest::dns::Resolve for CachedDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let resolver = self.clone();
+        Box::pin(async move {
+            resolver
+                .resolve_with(name.as_str(), |host| async move {
+                    Ok(tokio::net::lookup_host((host.as_str(), 0)).await?.collect())
+                })
+                .await
+        })
+    }
+}
+
+fn build_http_client(timeout: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(10))
+        // Explicit 2 MiB stream / 8 MiB connection H2 windows; omit
+        // `http2_adaptive_window(true)`, which hyper overrides back to 64 KiB.
+        .http2_initial_stream_window_size(Some(2 * 1024 * 1024))
+        .http2_initial_connection_window_size(Some(8 * 1024 * 1024))
+        .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
+        .dns_resolver(Arc::new(CachedDnsResolver::default()))
+        .tls_backend_preconfigured(http_tls_config())
+        .build()
+        .expect("building http client")
 }
 
 /// The shareable API handle used from async tasks.
 #[derive(Clone)]
 pub struct Api {
     inner: Arc<Mutex<Client>>,
+    http: Arc<tokio::sync::OnceCell<reqwest::Client>>,
     /// Sender for events bubbling up to the UI main loop.
     events: mpsc::UnboundedSender<ApiEvent>,
     generation_tx: watch::Sender<u64>,
@@ -140,7 +301,10 @@ pub struct Api {
 #[derive(Debug, Clone)]
 pub enum ApiEvent {
     AuthFailed(u64),
-    ContentChanged,
+    ContentChanged {
+        generation: u64,
+        item_ids: Vec<String>,
+    },
     UserDataChanged {
         generation: u64,
         items: Vec<UserDataChangeItem>,
@@ -154,6 +318,7 @@ pub enum ApiEvent {
         item_id: String,
         user_data: UserDataDto,
     },
+    LocalContentChanged(u64),
     WebSocketConnected,
 }
 
@@ -161,9 +326,11 @@ impl Api {
     pub fn new(client: Client) -> (Api, mpsc::UnboundedReceiver<ApiEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let (generation_tx, _) = watch::channel(client.generation);
+        let http = client.http.clone();
         (
             Api {
                 inner: Arc::new(Mutex::new(client)),
+                http,
                 events: tx,
                 generation_tx,
             },
@@ -192,8 +359,19 @@ impl Api {
     }
 
     pub fn emit_content_changed_if_current(&self, generation: u64) {
+        self.emit_content_changed_for_items_if_current(generation, Vec::new());
+    }
+
+    pub fn emit_content_changed_for_items_if_current(
+        &self,
+        generation: u64,
+        item_ids: Vec<String>,
+    ) {
         if self.snapshot_with_generation().1 == generation {
-            let _ = self.events.send(ApiEvent::ContentChanged);
+            let _ = self.events.send(ApiEvent::ContentChanged {
+                generation,
+                item_ids,
+            });
         }
     }
 
@@ -232,6 +410,12 @@ impl Api {
         }
     }
 
+    pub fn emit_local_content_changed(&self) {
+        let _ = self
+            .events
+            .send(ApiEvent::LocalContentChanged(self.generation()));
+    }
+
     pub fn is_authenticated(&self) -> bool {
         self.snapshot().is_authenticated()
     }
@@ -260,8 +444,21 @@ impl Api {
         }
     }
 
-    fn http(&self) -> reqwest::Client {
-        self.inner.lock().unwrap().http.clone()
+    /// Warm the underlying HTTP client (including OS CA trust loading) on
+    /// Tokio's blocking pool so it can overlap with UI construction.
+    pub async fn warm_http_client(&self) {
+        let _ = self.http().await;
+    }
+
+    async fn http(&self) -> reqwest::Client {
+        self.http
+            .get_or_init(|| async {
+                tokio::task::spawn_blocking(|| build_http_client(Duration::from_secs(30)))
+                    .await
+                    .expect("building http client")
+            })
+            .await
+            .clone()
     }
 
     async fn send_authed_url(
@@ -275,7 +472,11 @@ impl Api {
     ) -> Result<reqwest::Response> {
         let auth = HeaderValue::from_str(&session.auth_header_value())
             .context("building Jellyfin authorization header")?;
-        let req = self.http().request(method, url).header(AUTHORIZATION, auth);
+        let req = self
+            .http()
+            .await
+            .request(method, url)
+            .header(AUTHORIZATION, auth);
         let res = build(req)
             .send()
             .await
@@ -325,6 +526,7 @@ impl Api {
             .context("building Jellyfin authorization header")?;
         let res = self
             .http()
+            .await
             .post(session.url("/Users/AuthenticateByName"))
             .header(AUTHORIZATION, auth)
             .json(&body)
@@ -391,6 +593,7 @@ impl Api {
         let auth = HeaderValue::from_str(&session.auth_header_value())
             .context("building Jellyfin authorization header")?;
         self.http()
+            .await
             .get(session.url("/QuickConnect/Connect"))
             .header(AUTHORIZATION, auth)
             .query(&[("secret", secret)])
@@ -504,7 +707,7 @@ impl Api {
                 generation,
                 Method::GET,
                 &format!("/Users/{user_id}/Views"),
-                |req| req,
+                |req| req.query(&[("ImageTypeLimit", "1"), ("EnableImageTypes", "Primary")]),
                 "fetching views",
             )
             .await?
@@ -519,7 +722,7 @@ impl Api {
     }
 
     pub async fn query_items(&self, query: &ItemsQuery<'_>) -> Result<Vec<BaseItemDto>> {
-        self.query_items_with_total(query)
+        self.query_items_inner(query, false)
             .await
             .map(|(items, _)| items)
     }
@@ -528,9 +731,34 @@ impl Api {
         &self,
         params: &ItemsQuery<'_>,
     ) -> Result<(Vec<BaseItemDto>, usize)> {
+        self.query_items_inner(params, true).await
+    }
+
+    async fn query_items_inner(
+        &self,
+        params: &ItemsQuery<'_>,
+        include_total_record_count: bool,
+    ) -> Result<(Vec<BaseItemDto>, usize)> {
         let (session, generation) = self.snapshot_with_generation();
-        let user_id = encode_path_segment(require_user_id(&session)?);
+        let mut params = params.clone();
+        if params.enable_total_record_count.is_none() {
+            params.enable_total_record_count = Some(include_total_record_count);
+        }
+        self.query_items_with_session(&session, generation, &params)
+            .await
+    }
+
+    pub async fn query_items_with_session(
+        &self,
+        session: &Session,
+        generation: u64,
+        params: &ItemsQuery<'_>,
+    ) -> Result<(Vec<BaseItemDto>, usize)> {
+        let user_id = encode_path_segment(require_user_id(session)?);
         let mut query: Vec<(&str, String)> = Vec::new();
+        if let Some(ids) = params.ids {
+            query.push(("Ids", ids.to_string()));
+        }
         if let Some(p) = params.parent_id {
             query.push(("ParentId", p.to_string()));
         }
@@ -550,12 +778,25 @@ impl Api {
         if let Some(t) = params.search_term {
             query.push(("searchTerm", t.to_string()));
         }
+        if let Some(m) = params.min_date_last_saved {
+            query.push(("MinDateLastSaved", m.to_string()));
+        }
+        if let Some(f) = params.fields {
+            query.push(("Fields", f.to_string()));
+        }
+        if let Some(i) = params.start_index {
+            query.push(("StartIndex", i.to_string()));
+        }
         if let Some(l) = params.limit {
             query.push(("Limit", l.to_string()));
         }
+        let enable_total = params.enable_total_record_count.unwrap_or(false);
+        query.push(("EnableTotalRecordCount", enable_total.to_string()));
+        query.push(("ImageTypeLimit", "1".to_string()));
+        query.push(("EnableImageTypes", IMAGE_TYPES_LIST.to_string()));
         let r = self
             .send_authed(
-                &session,
+                session,
                 Some(generation),
                 Method::GET,
                 &format!("/Users/{user_id}/Items"),
@@ -595,6 +836,7 @@ impl Api {
             filters,
             search_term,
             limit,
+            ..Default::default()
         })
         .await
     }
@@ -620,8 +862,59 @@ impl Api {
             filters,
             search_term,
             limit,
+            ..Default::default()
         })
         .await
+    }
+
+    pub async fn search_hints(
+        &self,
+        session: &Session,
+        generation: u64,
+        query: &str,
+        limit: u32,
+    ) -> Result<(Vec<BaseItemDto>, usize)> {
+        let user_id = require_user_id(session)?;
+        let result = self
+            .send_authed(
+                session,
+                Some(generation),
+                Method::GET,
+                "/Search/Hints",
+                |req| {
+                    req.query(&[
+                        ("userId", user_id.to_string()),
+                        ("searchTerm", query.to_string()),
+                        ("limit", limit.to_string()),
+                        ("includeItemTypes", LIBRARY_BROWSE_ITEM_TYPES.join(",")),
+                        ("includeMedia", "true".to_string()),
+                        ("includePeople", "false".to_string()),
+                        ("includeGenres", "false".to_string()),
+                        ("includeStudios", "false".to_string()),
+                        ("includeArtists", "false".to_string()),
+                    ])
+                },
+                "searching hints",
+            )
+            .await?
+            .json::<SearchHintResult>()
+            .await
+            .context("parsing search hints")?;
+        let items: Vec<BaseItemDto> = result
+            .search_hints
+            .unwrap_or_default()
+            .into_iter()
+            .map(SearchHint::into_base_item_dto)
+            .filter(|item| {
+                item.id.as_deref().is_some_and(|id| !id.is_empty())
+                    && LIBRARY_BROWSE_ITEM_TYPES.contains(&item.item_type())
+            })
+            .collect();
+        let total = result
+            .total_record_count
+            .and_then(|total| usize::try_from(total).ok())
+            .unwrap_or(items.len());
+        Ok((items, total))
     }
 
     pub async fn search_items(
@@ -644,6 +937,8 @@ impl Api {
                         ("SearchTerm", query.to_string()),
                         ("Limit", limit.to_string()),
                         ("EnableTotalRecordCount", "true".to_string()),
+                        ("ImageTypeLimit", "1".to_string()),
+                        ("EnableImageTypes", IMAGE_TYPES_LIST.to_string()),
                     ])
                 },
                 "searching items",
@@ -662,20 +957,35 @@ impl Api {
 
     pub async fn item(&self, item_id: &str, fields: &str) -> Result<BaseItemDto> {
         let (session, generation) = self.snapshot_with_generation();
-        let user_id = encode_path_segment(require_user_id(&session)?);
+        self.item_with(&session, generation, item_id, fields).await
+    }
+
+    pub async fn item_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        item_id: &str,
+        fields: &str,
+    ) -> Result<BaseItemDto> {
+        let user_id = encode_path_segment(require_user_id(session)?);
         let item_id = encode_path_segment(item_id);
-        self.send_authed(
-            &session,
-            Some(generation),
-            Method::GET,
-            &format!("/Users/{user_id}/Items/{item_id}"),
-            |req| req.query(&[("Fields", fields)]),
-            "fetching item",
-        )
-        .await?
-        .json::<BaseItemDto>()
-        .await
-        .context("parsing item")
+        let mut item = self
+            .send_authed(
+                session,
+                Some(generation),
+                Method::GET,
+                &format!("/Users/{user_id}/Items/{item_id}"),
+                |req| req.query(&[("Fields", fields)]),
+                "fetching item",
+            )
+            .await?
+            .json::<BaseItemDto>()
+            .await
+            .context("parsing item")?;
+        item.trickplay_loaded = fields
+            .split(',')
+            .any(|field| field.trim().eq_ignore_ascii_case("Trickplay"));
+        Ok(item)
     }
 
     pub async fn latest(
@@ -686,7 +996,11 @@ impl Api {
     ) -> Result<Vec<BaseItemDto>> {
         let (session, generation) = self.snapshot_with_generation();
         let user_id = encode_path_segment(require_user_id(&session)?);
-        let mut query: Vec<(&str, String)> = vec![("Limit", limit.to_string())];
+        let mut query: Vec<(&str, String)> = vec![
+            ("Limit", limit.to_string()),
+            ("ImageTypeLimit", "1".to_string()),
+            ("EnableImageTypes", IMAGE_TYPES_HOME.to_string()),
+        ];
         if !item_types.is_empty() {
             query.push(("IncludeItemTypes", item_types.join(",")));
         }
@@ -708,27 +1022,65 @@ impl Api {
     }
 
     pub async fn continue_watching(&self, limit: u32) -> Result<Vec<BaseItemDto>> {
-        self.query_items(&ItemsQuery {
-            item_types: &["Episode", "Movie"],
-            recursive: true,
-            sort_by: Some("DatePlayed"),
-            sort_order: Some("Descending"),
-            filters: Some("IsResumable"),
-            limit: Some(limit),
-            ..Default::default()
-        })
-        .await
+        let (session, generation) = self.snapshot_with_generation();
+        let user_id = encode_path_segment(require_user_id(&session)?);
+        let query = [
+            ("Limit", limit.to_string()),
+            ("MediaTypes", "Video".to_string()),
+            ("EnableTotalRecordCount", "false".to_string()),
+            ("ImageTypeLimit", "1".to_string()),
+            ("EnableImageTypes", IMAGE_TYPES_HOME.to_string()),
+        ];
+        let result = self
+            .send_authed(
+                &session,
+                Some(generation),
+                Method::GET,
+                &format!("/Users/{user_id}/Items/Resume"),
+                |req| req.query(&query),
+                "fetching continue watching",
+            )
+            .await?
+            .json::<QueryResult<BaseItemDto>>()
+            .await
+            .context("parsing continue watching")?;
+        Ok(result.items.unwrap_or_default())
     }
 
     pub async fn next_up(&self, limit: u32) -> Result<Vec<BaseItemDto>> {
+        self.next_up_inner(None, limit).await
+    }
+
+    pub async fn next_up_for_series(
+        &self,
+        series_id: &str,
+        limit: u32,
+    ) -> Result<Vec<BaseItemDto>> {
+        self.next_up_inner(Some(series_id), limit).await
+    }
+
+    async fn next_up_inner(&self, series_id: Option<&str>, limit: u32) -> Result<Vec<BaseItemDto>> {
         let (session, generation) = self.snapshot_with_generation();
         let user_id = require_user_id(&session)?;
-        let query = [
+        let mut query = vec![
             ("UserId", user_id.to_string()),
             ("Limit", limit.to_string()),
             ("Fields", FIELD_INFO.to_string()),
+            ("EnableTotalRecordCount", "false".to_string()),
             ("ImageTypeLimit", "1".to_string()),
+            (
+                "EnableImageTypes",
+                if series_id.is_some() {
+                    "Primary"
+                } else {
+                    IMAGE_TYPES_HOME
+                }
+                .to_string(),
+            ),
         ];
+        if let Some(series_id) = series_id {
+            query.push(("SeriesId", series_id.to_string()));
+        }
         let result = self
             .send_authed(
                 &session,
@@ -745,12 +1097,104 @@ impl Api {
         Ok(result.items.unwrap_or_default())
     }
 
+    async fn query_items_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        path: &str,
+        query: &[(&str, &str)],
+        ctx: &str,
+    ) -> Result<Vec<BaseItemDto>> {
+        let result: QueryResult<BaseItemDto> = self
+            .send_authed(
+                session,
+                Some(generation),
+                Method::GET,
+                path,
+                |r| r.query(query),
+                ctx,
+            )
+            .await?
+            .json()
+            .await
+            .with_context(|| ctx.to_string())?;
+        Ok(result.items.unwrap_or_default())
+    }
+
+    pub async fn next_up_for_series_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        series_id: &str,
+        limit: u32,
+    ) -> Result<Vec<BaseItemDto>> {
+        let limit_str = limit.to_string();
+        self.query_items_with(
+            session,
+            generation,
+            "/Shows/NextUp",
+            &[
+                ("UserId", require_user_id(session)?),
+                ("SeriesId", series_id),
+                ("Limit", &limit_str),
+                ("Fields", "Trickplay"),
+                ("EnableUserData", "true"),
+            ],
+            "fetching series next up",
+        )
+        .await
+    }
+
+    pub async fn first_episode_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        parent_id: &str,
+        recursive: bool,
+        unplayed_only: bool,
+    ) -> Result<Option<BaseItemDto>> {
+        let user_id = encode_path_segment(require_user_id(session)?);
+        let sort = if recursive {
+            "ParentIndexNumber,IndexNumber"
+        } else {
+            "IndexNumber"
+        };
+        let mut query = vec![
+            ("ParentId", parent_id),
+            ("IncludeItemTypes", "Episode"),
+            ("SortBy", sort),
+            ("SortOrder", "Ascending"),
+            ("Limit", "1"),
+            ("Fields", "Trickplay"),
+            ("EnableUserData", "true"),
+        ];
+        if recursive {
+            query.push(("Recursive", "true"));
+        }
+        if unplayed_only {
+            query.push(("Filters", "IsUnplayed"));
+        }
+        Ok(self
+            .query_items_with(
+                session,
+                generation,
+                &format!("/Users/{user_id}/Items"),
+                &query,
+                "fetching first episode",
+            )
+            .await?
+            .into_iter()
+            .next())
+    }
+
     pub async fn seasons(&self, series_id: &str) -> Result<Vec<BaseItemDto>> {
         let (session, generation) = self.snapshot_with_generation();
         let series_id = encode_path_segment(series_id);
         let mut query = vec![
             ("fields", FIELD_INFO.to_string()),
             ("EnableUserData", "true".to_string()),
+            ("ImageTypeLimit", "1".to_string()),
+            ("EnableImageTypes", "Primary".to_string()),
         ];
         if let Some(id) = session.user_id.as_ref().filter(|id| !id.is_empty()) {
             query.push(("UserId", id.clone()));
@@ -776,7 +1220,8 @@ impl Api {
         series_id: &str,
         season_id: Option<&str>,
     ) -> Result<Vec<BaseItemDto>> {
-        self.episodes_with_fields(series_id, season_id, FIELD_INFO)
+        let (session, generation) = self.snapshot_with_generation();
+        self.episodes_with_fields(&session, generation, series_id, season_id, FIELD_INFO, true)
             .await
     }
 
@@ -785,12 +1230,23 @@ impl Api {
         series_id: &str,
         season_id: Option<&str>,
     ) -> Result<Vec<BaseItemDto>> {
+        let (session, generation) = self.snapshot_with_generation();
+        self.episodes_for_playback_with(&session, generation, series_id, season_id)
+            .await
+    }
+
+    pub async fn episodes_for_playback_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        series_id: &str,
+        season_id: Option<&str>,
+    ) -> Result<Vec<BaseItemDto>> {
         if season_id.is_none() {
-            let (session, generation) = self.snapshot_with_generation();
-            let user_id = encode_path_segment(require_user_id(&session)?);
+            let user_id = encode_path_segment(require_user_id(session)?);
             let result = self
                 .send_authed(
-                    &session,
+                    session,
                     Some(generation),
                     Method::GET,
                     &format!("/Users/{user_id}/Items"),
@@ -801,7 +1257,9 @@ impl Api {
                             ("Recursive", "true"),
                             ("SortBy", "ParentIndexNumber,IndexNumber"),
                             ("SortOrder", "Ascending"),
-                            ("Fields", FIELD_DETAIL),
+                            ("Fields", FIELD_PLAYBACK),
+                            ("EnableTotalRecordCount", "false"),
+                            ("EnableImages", "false"),
                         ])
                     },
                     "fetching series episodes",
@@ -812,22 +1270,37 @@ impl Api {
                 .context("parsing series episodes")?;
             return Ok(result.items.unwrap_or_default());
         }
-        self.episodes_with_fields(series_id, season_id, FIELD_DETAIL)
-            .await
+        self.episodes_with_fields(
+            session,
+            generation,
+            series_id,
+            season_id,
+            FIELD_PLAYBACK,
+            false,
+        )
+        .await
     }
 
     async fn episodes_with_fields(
         &self,
+        session: &Session,
+        generation: u64,
         series_id: &str,
         season_id: Option<&str>,
         fields: &str,
+        include_images: bool,
     ) -> Result<Vec<BaseItemDto>> {
-        let (session, generation) = self.snapshot_with_generation();
         let series_id = encode_path_segment(series_id);
         let mut query: Vec<(&str, String)> = vec![
             ("fields", fields.to_string()),
             ("EnableUserData", "true".to_string()),
         ];
+        if include_images {
+            query.push(("ImageTypeLimit", "1".to_string()));
+            query.push(("EnableImageTypes", IMAGE_TYPES_LIST.to_string()));
+        } else {
+            query.push(("EnableImages", "false".to_string()));
+        }
         if let Some(id) = session.user_id.as_ref().filter(|id| !id.is_empty()) {
             query.push(("UserId", id.clone()));
         }
@@ -836,7 +1309,7 @@ impl Api {
         }
         let r = self
             .send_authed(
-                &session,
+                session,
                 Some(generation),
                 Method::GET,
                 &format!("/Shows/{series_id}/Episodes"),
@@ -1069,7 +1542,7 @@ impl Api {
         kind: &str,
         tag: Option<&str>,
         max_width: u32,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Bytes> {
         let (session, generation) = self.snapshot_with_generation();
         self.image_bytes_with(&session, generation, item_id, kind, tag, max_width)
             .await
@@ -1083,10 +1556,14 @@ impl Api {
         kind: &str,
         tag: Option<&str>,
         max_width: u32,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Bytes> {
         let item_id = encode_path_segment(item_id);
         let kind = encode_path_segment(kind);
-        let mut query: Vec<(&str, String)> = vec![("maxWidth", max_width.to_string())];
+        let mut query: Vec<(&str, String)> = vec![
+            ("maxWidth", max_width.to_string()),
+            ("format", "Webp".to_string()),
+            ("quality", "85".to_string()),
+        ];
         if let Some(t) = tag {
             query.push(("tag", t.to_string()));
         }
@@ -1102,11 +1579,54 @@ impl Api {
             .await?
             .bytes()
             .await?;
-        Ok(bytes.to_vec())
+        Ok(bytes)
+    }
+
+    pub async fn chapter_image_bytes_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        item_id: &str,
+        chapter_index: usize,
+        tag: Option<&str>,
+        max_width: u32,
+    ) -> Result<Vec<u8>> {
+        let width = max_width.to_string();
+        let mut query = vec![("maxWidth", width.as_str())];
+        if let Some(t) = tag.filter(|t| !t.is_empty()) {
+            query.push(("tag", t));
+        }
+        Ok(self
+            .send_authed(
+                session,
+                Some(generation),
+                Method::GET,
+                &format!(
+                    "/Items/{}/Images/Chapter/{chapter_index}",
+                    encode_path_segment(item_id)
+                ),
+                |req| req.query(&query),
+                "fetching chapter image",
+            )
+            .await?
+            .bytes()
+            .await?
+            .to_vec())
+    }
+
+    pub fn trickplay_tile_path(
+        item_id: &str,
+        media_source_id: &str,
+        width: i64,
+        tile_index: i64,
+    ) -> String {
+        let item_id = encode_path_segment(item_id);
+        let source_id = encode_path_segment(media_source_id);
+        format!("/Videos/{item_id}/Trickplay/{width}/{tile_index}.jpg?MediaSourceId={source_id}")
     }
 
     /// Fetch raw bytes from an arbitrary endpoint (used for trickplay tiles).
-    pub async fn get_bytes(&self, path: &str) -> Result<Vec<u8>> {
+    pub async fn get_bytes(&self, path: &str) -> Result<Bytes> {
         let (session, generation) = self.snapshot_with_generation();
         self.get_bytes_with(&session, generation, path).await
     }
@@ -1116,7 +1636,7 @@ impl Api {
         session: &Session,
         generation: u64,
         path: &str,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Bytes> {
         let url = Self::sanitize_server_url_for(session, path)?;
         let bytes = self
             .send_authed_url(
@@ -1130,7 +1650,7 @@ impl Api {
             .await?
             .bytes()
             .await?;
-        Ok(bytes.to_vec())
+        Ok(bytes)
     }
 }
 
@@ -1149,7 +1669,7 @@ fn sanitize_header_param(value: &str) -> String {
         .collect()
 }
 
-fn encode_path_segment(segment: &str) -> String {
+pub(crate) fn encode_path_segment(segment: &str) -> String {
     if segment == "." || segment == ".." {
         return segment.replace('.', "%2E");
     }
@@ -1265,14 +1785,16 @@ fn credential_query_key(key: &str) -> bool {
     )
 }
 
-fn public_info_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .expect("building public info client")
-    })
+async fn public_info_client() -> reqwest::Client {
+    static CLIENT: tokio::sync::OnceCell<reqwest::Client> = tokio::sync::OnceCell::const_new();
+    CLIENT
+        .get_or_init(|| async {
+            tokio::task::spawn_blocking(|| build_http_client(Duration::from_secs(10)))
+                .await
+                .expect("building public info client")
+        })
+        .await
+        .clone()
 }
 
 /// Validate that a base URL points at a reachable Jellyfin server.
@@ -1289,7 +1811,9 @@ pub async fn check_public_info(base_url: &str) -> Result<PublicInfo> {
         parsed.as_str().trim_end_matches('/')
     );
     let res = public_info_client()
+        .await
         .get(target)
+        .timeout(Duration::from_secs(10))
         .send()
         .await
         .and_then(|r| r.error_for_status())

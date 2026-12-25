@@ -331,10 +331,7 @@ fn wire_server_discovery(widgets: &AddServerWidgets, work: &DialogWork) {
     let url_weak = widgets.url.downgrade();
     let status_weak = widgets.discovery_status.downgrade();
     widgets.discover.connect_clicked(move |button| {
-        let Some(results) = results_weak.upgrade() else {
-            return;
-        };
-        let Some(status) = status_weak.upgrade() else {
+        let (Some(results), Some(status)) = (results_weak.upgrade(), status_weak.upgrade()) else {
             return;
         };
         button.set_sensitive(false);
@@ -342,56 +339,67 @@ fn wire_server_discovery(widgets: &AddServerWidgets, work: &DialogWork) {
         for child in crate::ui::children(&results) {
             results.remove(&child);
         }
-        let (tx, rx) = bounded(1);
+        let (tx, rx) = bounded(32);
+        let (done_tx, done_rx) = bounded(1);
         work.track(
             runtime()
-                .spawn_blocking(move || {
-                    let _ = tx.try_send(discovery::discover(2));
+                .spawn(async move {
+                    let res = discovery::discover_stream(Duration::from_secs(2), tx).await;
+                    let _ = done_tx.send(res).await;
                 })
                 .abort_handle(),
         );
-        let button_weak = button.downgrade();
-        let work = work.clone();
-        let results_weak = results_weak.clone();
-        let url_weak = url_weak.clone();
-        let status_weak = status_weak.clone();
+        let (button_weak, work, results_weak, url_weak, status_weak) = (
+            button.downgrade(),
+            work.clone(),
+            results_weak.clone(),
+            url_weak.clone(),
+            status_weak.clone(),
+        );
         glib::spawn_future_local(async move {
-            let found = rx.recv().await;
+            let mut found = false;
+            while let Ok(server) = rx.recv().await {
+                if !work.current() {
+                    return;
+                }
+                let Some(results) = results_weak.upgrade() else {
+                    return;
+                };
+                let Some(address) = server.address.or(server.endpoint_address) else {
+                    continue;
+                };
+                let row = selection_row(
+                    server.name.as_deref().unwrap_or("Jellyfin Server"),
+                    Some(&address),
+                );
+                let entry = url_weak.clone();
+                row.connect_activated(move |_| {
+                    if let Some(entry) = entry.upgrade() {
+                        entry.set_text(&address);
+                    }
+                });
+                results.append(&row);
+                if !found {
+                    found = true;
+                    if let Some(status) = status_weak.upgrade() {
+                        status.set_text("Select a server below, then click Add server.");
+                    }
+                }
+            }
+            let finished = done_rx.recv().await;
             if !work.current() {
                 return;
             }
             if let Some(button) = button_weak.upgrade() {
                 button.set_sensitive(true);
             }
-            let (Some(results), Some(status)) = (results_weak.upgrade(), status_weak.upgrade())
-            else {
-                return;
-            };
-            match found {
-                Ok(found) => {
-                    status.set_text(if found.is_empty() {
-                        "No servers found. Enter the URL manually."
-                    } else {
-                        "Select a server below, then click Add server."
+            if let Some(status) = status_weak.upgrade() {
+                if !found {
+                    status.set_text(match finished {
+                        Ok(Ok(())) => "No servers found. Enter the URL manually.",
+                        _ => "Discovery failed. Enter the URL manually.",
                     });
-                    for server in found {
-                        let Some(address) = server.address else {
-                            continue;
-                        };
-                        let row = selection_row(
-                            server.name.as_deref().unwrap_or("Jellyfin Server"),
-                            Some(&address),
-                        );
-                        let entry = url_weak.clone();
-                        row.connect_activated(move |_| {
-                            if let Some(entry) = entry.upgrade() {
-                                entry.set_text(&address);
-                            }
-                        });
-                        results.append(&row);
-                    }
                 }
-                Err(_) => status.set_text("Discovery failed. Enter the URL manually."),
             }
         });
     });
