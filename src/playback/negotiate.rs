@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 
 use crate::api::{models::*, Api, Session};
@@ -60,7 +62,7 @@ pub struct TrackPreferences {
 #[derive(Clone, Debug, Default)]
 pub struct PlaybackRequest {
     pub item_id: String,
-    pub item: Option<BaseItemDto>,
+    pub item: Option<Arc<BaseItemDto>>,
     pub tracks: TrackPreferences,
     pub resume_ticks: Option<i64>,
     pub resume: bool,
@@ -70,7 +72,7 @@ pub struct PlaybackRequest {
 #[derive(Clone, Debug)]
 pub struct PendingPlaylistEpisode {
     pub entry_id: usize,
-    pub item: BaseItemDto,
+    pub item: Arc<BaseItemDto>,
 }
 
 #[derive(Clone, Debug)]
@@ -412,7 +414,7 @@ pub fn item_display_title(item: &BaseItemDto) -> String {
 
 pub async fn prepare_playlist_entry(
     api: &Api,
-    item: BaseItemDto,
+    item: &BaseItemDto,
     tracks: &TrackPreferences,
     resume_ticks: Option<i64>,
     use_negotiated_resume: bool,
@@ -434,7 +436,7 @@ pub async fn prepare_playlist_entry_with(
     api: &Api,
     session: &Session,
     generation: u64,
-    item: BaseItemDto,
+    item: &BaseItemDto,
     tracks: &TrackPreferences,
     resume_ticks: Option<i64>,
     use_negotiated_resume: bool,
@@ -443,7 +445,7 @@ pub async fn prepare_playlist_entry_with(
         api,
         session,
         generation,
-        &item,
+        item,
         tracks.aid,
         tracks.sid,
         tracks.subtitle_off,
@@ -463,7 +465,7 @@ pub async fn prepare_playlist_entry_with(
     let options = PlayOptions {
         item_id: item.id.clone().unwrap_or_default(),
         media_source_id: decision.media_source.id.clone().unwrap_or_default(),
-        title: item_display_title(&item),
+        title: item_display_title(item),
         aid: tracks.aid,
         sid: tracks.sid,
         subtitle_off: tracks.subtitle_off,
@@ -471,7 +473,7 @@ pub async fn prepare_playlist_entry_with(
         resume_ticks: effective_resume_ticks,
         play_method: decision.play_method.clone(),
         play_session_id: decision.play_session_id.clone(),
-        trickplay: select_trickplay(&item, decision.media_source.id.as_deref()),
+        trickplay: select_trickplay(item, decision.media_source.id.as_deref()),
     };
     Ok(PlaylistEntry { decision, options })
 }
@@ -486,11 +488,14 @@ pub async fn prepare_item_playback(
     };
     if item.trickplay.is_none() {
         let lookup_id = item.id.as_deref().unwrap_or(&request.item_id);
-        item.trickplay = api
+        if let Some(trickplay) = api
             .item(lookup_id, "Trickplay")
             .await
             .ok()
-            .and_then(|fetched| fetched.trickplay);
+            .and_then(|fetched| fetched.trickplay.clone())
+        {
+            Arc::make_mut(&mut item).trickplay = Some(trickplay);
+        }
     }
 
     if item.item_type() == "Episode" {
@@ -499,7 +504,7 @@ pub async fn prepare_item_playback(
 
     let entry = prepare_playlist_entry(
         api,
-        item,
+        &item,
         &request.tracks,
         request.resume.then_some(request.resume_ticks).flatten(),
         request.resume,
@@ -515,7 +520,7 @@ pub async fn prepare_item_playback(
 
 pub async fn prepare_episode_playlist(
     api: &Api,
-    item: BaseItemDto,
+    item: Arc<BaseItemDto>,
     request: &PlaybackRequest,
 ) -> Result<PreparedPlayback> {
     let series_id = item
@@ -533,7 +538,7 @@ pub async fn prepare_episode_playlist(
             .await?
     };
 
-    let sort_key = |episode: &BaseItemDto| {
+    let sort_key = |episode: &Arc<BaseItemDto>| {
         if whole_series {
             (
                 episode.parent_index_number.unwrap_or(i64::MAX),
@@ -585,7 +590,7 @@ pub async fn prepare_episode_playlist(
     let resume_ticks = request.resume.then_some(request.resume_ticks).flatten();
     let start_entry = prepare_playlist_entry(
         api,
-        start_episode,
+        &start_episode,
         &request.tracks,
         resume_ticks,
         request.resume,
@@ -1000,7 +1005,7 @@ mod tests {
             &api,
             PlaybackRequest {
                 item_id: "ep-2".into(),
-                item: Some(ep2),
+                item: Some(Arc::new(ep2)),
                 tracks: TrackPreferences {
                     aid: Some(1),
                     sid: Some(2),

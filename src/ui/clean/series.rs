@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use adw::glib;
 use adw::gtk;
@@ -52,8 +53,8 @@ struct SeriesInner {
     season_abort: RefCell<Option<AbortHandle>>,
     season_indicators: RefCell<HashMap<String, WatchedIndicator>>,
     episode_indicators: RefCell<HashMap<String, WatchedIndicator>>,
-    seasons_state: RefCell<Vec<BaseItemDto>>,
-    episode_state: RefCell<Vec<BaseItemDto>>,
+    seasons_state: RefCell<Vec<Arc<BaseItemDto>>>,
+    episode_state: RefCell<Vec<Arc<BaseItemDto>>>,
     active_season_episodes: RefCell<Vec<String>>,
 }
 
@@ -70,10 +71,10 @@ impl Drop for SeriesInner {
 
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 struct SeriesCache {
-    series: BaseItemDto,
-    seasons: Vec<BaseItemDto>,
-    next_up: Vec<BaseItemDto>,
-    episodes: HashMap<String, Vec<BaseItemDto>>,
+    series: Arc<BaseItemDto>,
+    seasons: Vec<Arc<BaseItemDto>>,
+    next_up: Vec<Arc<BaseItemDto>>,
+    episodes: HashMap<String, Vec<Arc<BaseItemDto>>>,
 }
 
 fn section_heading(text: &str) -> gtk::Label {
@@ -106,20 +107,21 @@ pub(super) fn set_watched_icon(button: &gtk::Button, watched: bool) {
 pub(super) fn configure_watched_button_with_change(
     button: &gtk::Button,
     api: &Api,
-    item: &BaseItemDto,
+    item: &Arc<BaseItemDto>,
     on_change: Option<Rc<dyn Fn(bool)>>,
 ) -> (Rc<Cell<bool>>, Option<glib::SignalHandlerId>) {
     let watched = fully_watched(item);
     let state = Rc::new(Cell::new(watched));
-    let Some(id) = item.id.clone().filter(|id| !id.is_empty()) else {
+    if !item.id.as_deref().is_some_and(|id| !id.is_empty()) {
         button.set_visible(false);
         return (state, None);
-    };
+    }
     set_watched_icon(button, watched);
     button.set_visible(true);
     button.set_sensitive(true);
     let state_ref = state.clone();
     let api = api.clone();
+    let item = Arc::clone(item);
     let handler = button.connect_clicked(move |button| {
         let next = !state.get();
         let generation = api.generation();
@@ -133,12 +135,13 @@ pub(super) fn configure_watched_button_with_change(
 
         let (tx, rx) = bounded(1);
         let api_task = api.clone();
-        let id = id.clone();
+        let item_task = Arc::clone(&item);
         runtime().spawn(async move {
             let result = if api_task.generation() != generation {
                 Err(anyhow::anyhow!("session changed"))
             } else {
-                api_task.mark_watched(&id, next).await
+                let id = item_task.id.as_deref().unwrap_or_default();
+                api_task.mark_watched(id, next).await
             };
             let _ = tx.send(result).await;
         });
@@ -171,25 +174,8 @@ impl SeriesView {
         crate::ui::style::ensure_registered();
 
         let poster = AsyncImage::new();
-        let wide_poster = ArtworkFrame::new(&poster.picture);
-        wide_poster.set_shape(200, 2.0 / 3.0);
-        wide_poster.set_min_width(200);
-        let narrow_picture = gtk::Picture::new();
-        poster
-            .picture
-            .bind_property("paintable", &narrow_picture, "paintable")
-            .sync_create()
-            .build();
-        let narrow_poster = ArtworkFrame::new(&narrow_picture);
-        narrow_poster.set_shape(160, 2.0 / 3.0);
-        let poster_stack = gtk::Stack::new();
-        poster_stack.set_hhomogeneous(false);
-        poster_stack.set_vhomogeneous(false);
-        poster_stack.set_halign(gtk::Align::Start);
-        poster_stack.set_valign(gtk::Align::Center);
-        poster_stack.add_named(&wide_poster, Some("wide"));
-        poster_stack.add_named(&narrow_poster, Some("narrow"));
-        poster_stack.set_visible_child_name("wide");
+        let poster_frame = ArtworkFrame::new(&poster.picture);
+        poster_frame.set_responsive_shape(200, 200, 160, 2.0 / 3.0);
 
         let title = gtk::Label::new(None);
         title.set_xalign(0.0);
@@ -249,7 +235,7 @@ impl SeriesView {
 
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 28);
         header.set_hexpand(true);
-        header.append(&poster_stack);
+        header.append(&poster_frame);
         header.append(&info);
 
         let seasons = adw::WrapBox::new();
@@ -285,7 +271,7 @@ impl SeriesView {
         content.append(&status);
         content.append(&episodes);
 
-        let page = MediaPage::new(&header, &content, PageLayout::Illustrated(poster_stack));
+        let page = MediaPage::new(&header, &content, PageLayout::Illustrated(poster_frame));
         let compact_thumbs = CompactThumbnails::new(&page);
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
         widget.set_vexpand(true);
@@ -485,7 +471,8 @@ impl SeriesInner {
         self.title
             .set_text(series.name.as_deref().unwrap_or_default());
 
-        let flat_episodes: Vec<BaseItemDto> = cached_episodes.values().flatten().cloned().collect();
+        let flat_episodes: Vec<Arc<BaseItemDto>> =
+            cached_episodes.values().flatten().cloned().collect();
         self.populate_meta_chips(&series, seasons.len(), &flat_episodes);
 
         let overview_text = series.overview.as_deref().unwrap_or("").trim();
@@ -506,7 +493,9 @@ impl SeriesInner {
         } else {
             None
         };
-        let selected = next.or(fallback.as_ref().map(|(episode, _)| episode));
+        let selected = next
+            .map(Arc::as_ref)
+            .or(fallback.as_ref().map(|(episode, _)| episode.as_ref()));
         self.configure_series_actions(
             &series,
             selected,
@@ -530,7 +519,7 @@ impl SeriesInner {
         &self,
         series: &BaseItemDto,
         season_count: usize,
-        episodes: &[BaseItemDto],
+        episodes: &[Arc<BaseItemDto>],
     ) {
         for child in crate::ui::children(&self.meta_chips) {
             self.meta_chips.remove(&child);
@@ -630,7 +619,7 @@ impl SeriesInner {
 
     fn configure_series_actions(
         &self,
-        series: &BaseItemDto,
+        series: &Arc<BaseItemDto>,
         selected: Option<&BaseItemDto>,
         rewatch: bool,
     ) {
@@ -701,7 +690,7 @@ impl SeriesInner {
     fn populate_season_buttons(
         &self,
         series_id: &str,
-        seasons: Vec<BaseItemDto>,
+        seasons: Vec<Arc<BaseItemDto>>,
         next_season_id: Option<&str>,
         load: &super::media_page::PageLoad,
         self_weak: &Weak<SeriesInner>,
@@ -840,7 +829,7 @@ impl SeriesInner {
         });
     }
 
-    fn render_episodes(&self, mut items: Vec<BaseItemDto>, self_weak: &Weak<SeriesInner>) {
+    fn render_episodes(&self, mut items: Vec<Arc<BaseItemDto>>, self_weak: &Weak<SeriesInner>) {
         items.sort_by_key(|episode| episode.index_number.unwrap_or(0));
         self.status.set_text("No episodes available.");
         self.status.set_visible(items.is_empty());
@@ -884,7 +873,7 @@ impl SeriesInner {
         }
     }
 
-    fn update_season_summary(&self, items: &[BaseItemDto]) {
+    fn update_season_summary(&self, items: &[Arc<BaseItemDto>]) {
         if items.is_empty() {
             self.episodes_summary.set_text("");
             return;
@@ -904,7 +893,10 @@ impl SeriesInner {
                 .iter_mut()
                 .find(|episode| episode.id.as_deref() == Some(episode_id))
             {
-                episode.user_data.get_or_insert_default().played = Some(watched);
+                Arc::make_mut(episode)
+                    .user_data
+                    .get_or_insert_default()
+                    .played = Some(watched);
             }
             episodes.sort_by_key(|episode| {
                 (
@@ -922,7 +914,7 @@ impl SeriesInner {
                 })
                 .collect::<Vec<_>>();
 
-            let all_watched = !episodes.is_empty() && episodes.iter().all(fully_watched);
+            let all_watched = !episodes.is_empty() && episodes.iter().all(|ep| fully_watched(ep));
             let selected = episodes
                 .iter()
                 .find(|episode| !fully_watched(episode))
@@ -981,7 +973,7 @@ impl SeriesInner {
     }
 }
 
-fn pick_fallback_episode(mut episodes: Vec<BaseItemDto>) -> Option<(BaseItemDto, bool)> {
+fn pick_fallback_episode(mut episodes: Vec<Arc<BaseItemDto>>) -> Option<(Arc<BaseItemDto>, bool)> {
     episodes.sort_by_key(|episode| {
         (
             episode.parent_index_number.unwrap_or(0),
@@ -1003,7 +995,7 @@ pub async fn refresh_cached_series(api: &Api) {
     let cached_ids: Vec<String> = cache::list_json::<SeriesCache>(&scope, "series")
         .await
         .into_iter()
-        .filter_map(|cache| cache.series.id)
+        .filter_map(|cache| cache.series.id.clone())
         .filter(|id| !id.is_empty())
         .collect();
 
@@ -1043,7 +1035,7 @@ pub async fn refresh_cached_series(api: &Api) {
     }
 }
 
-fn episodes_by_season(episodes: Vec<BaseItemDto>) -> HashMap<String, Vec<BaseItemDto>> {
+fn episodes_by_season(episodes: Vec<Arc<BaseItemDto>>) -> HashMap<String, Vec<Arc<BaseItemDto>>> {
     let mut grouped = HashMap::new();
     for episode in episodes {
         if let Some(season_id) = episode.parent_id.clone().filter(|id| !id.is_empty()) {
@@ -1253,30 +1245,35 @@ mod layout_tests {
         narrow.allocate(700, 900, -1, None);
         settle();
 
-        let poster_stack = view
+        let poster_frame = view
             .inner
             .poster
             .picture
             .parent()
             .unwrap()
-            .parent()
-            .unwrap()
-            .downcast::<gtk::Stack>()
+            .downcast::<ArtworkFrame>()
             .unwrap();
-        assert_eq!(
-            poster_stack.visible_child_name().as_deref(),
-            Some("narrow"),
-            "at 700px series page should switch to top-stacked narrow poster"
-        );
-        let poster_stacked = poster_stack.compute_bounds(&view.widget).unwrap();
+        let poster_stacked = poster_frame.compute_bounds(&view.widget).unwrap();
         let title_stacked = view.inner.title.compute_bounds(&view.widget).unwrap();
         assert!(
-            poster_stacked.width() >= 159.0,
-            "stacked poster should keep a comfortable width: poster={poster_stacked:?}"
+            (159.0..=161.0).contains(&poster_stacked.width()),
+            "at 700px single ArtworkFrame should resize to narrow 160px: poster={poster_stacked:?}"
         );
         assert!(
             title_stacked.y() >= poster_stacked.y() + poster_stacked.height(),
             "at 700px title should sit below the stacked poster: poster={poster_stacked:?}, title={title_stacked:?}"
+        );
+        fn count_pictures(w: &gtk::Widget) -> usize {
+            let mut n = usize::from(w.is::<gtk::Picture>());
+            for child in crate::ui::children(w) {
+                n += count_pictures(&child);
+            }
+            n
+        }
+        assert_eq!(
+            count_pictures(view.widget.upcast_ref()),
+            1,
+            "SeriesView must share a single poster gtk::Picture across wide<->narrow breakpoints"
         );
         window.close();
     }

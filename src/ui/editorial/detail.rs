@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use adw::glib;
 use adw::gtk;
@@ -32,7 +33,7 @@ struct PlayState {
     subtitle_off: bool,
     external_sub: Option<String>,
     resume_ticks: Option<i64>,
-    item: Option<BaseItemDto>,
+    item: Option<Arc<BaseItemDto>>,
 }
 
 struct TrickplayTile {
@@ -76,7 +77,12 @@ struct DetailInner {
 }
 
 impl DetailInner {
-    fn populate(&mut self, api: &Api, item: &BaseItemDto, play_state: &Rc<RefCell<PlayState>>) {
+    fn populate(
+        &mut self,
+        api: &Api,
+        item: &Arc<BaseItemDto>,
+        play_state: &Rc<RefCell<PlayState>>,
+    ) {
         self.page.set_item(api, item);
 
         let is_episode = item.item_type() == "Episode";
@@ -146,7 +152,7 @@ impl DetailInner {
         {
             let mut ps = play_state.borrow_mut();
             ps.item_id = item.id.clone().unwrap_or_default();
-            ps.item = Some(item.clone());
+            ps.item = Some(Arc::clone(item));
             ps.aid = None;
             ps.sid = None;
             ps.subtitle_off = false;
@@ -185,8 +191,7 @@ impl DetailInner {
             }
         }
 
-        let sources = item.media_sources.clone().unwrap_or_default();
-        if let Some(stub) = sources.first() {
+        if let Some(stub) = item.media_sources.as_deref().and_then(|s| s.first()) {
             self.populate_tracks(stub, play_state);
         } else {
             self.tracks_band.set_visible(false);
@@ -270,7 +275,7 @@ impl DetailInner {
         api: &Api,
         current_id: &str,
         season_name: Option<&str>,
-        mut episodes: Vec<BaseItemDto>,
+        mut episodes: Vec<Arc<BaseItemDto>>,
         navigate: Option<Navigate>,
         play: Option<Play>,
     ) {
@@ -307,9 +312,11 @@ impl DetailInner {
             if episode.id.as_deref() == Some(current_id) {
                 card.widget.add_css_class("current-episode-card");
             }
-            if let Some(id) = episode.id {
+            if let Some(id) = episode.id.clone() {
                 self.season_cards.insert(id.clone(), card.widget.clone());
-                self.season_indicators.insert(id, card.watched);
+                if let Some(watched) = card.watched {
+                    self.season_indicators.insert(id, watched);
+                }
             }
             self.season_strip.append(&card.widget);
         }
@@ -345,16 +352,14 @@ impl DetailInner {
         for child in crate::ui::children(&self.subtitle_slot) {
             self.subtitle_slot.remove(&child);
         }
-        let streams = source.media_streams.clone().unwrap_or_default();
-        let audios: Vec<MediaStream> = streams
+        let streams = source.media_streams.as_deref().unwrap_or_default();
+        let audios: Vec<&MediaStream> = streams
             .iter()
             .filter(|s| s.stream_type == "Audio")
-            .cloned()
             .collect();
-        let subs: Vec<MediaStream> = streams
+        let subs: Vec<&MediaStream> = streams
             .iter()
             .filter(|s| s.stream_type == "Subtitle")
-            .cloned()
             .collect();
 
         let mut has_audio = false;
@@ -822,7 +827,7 @@ impl DetailView {
                 Ok(Ok(item)) => {
                     if let Some(scope) = CacheScope::from_session(&api.snapshot()) {
                         if let Some(id) = item.id.clone().filter(|id| !id.is_empty()) {
-                            let item_to_save = item.clone();
+                            let item_to_save = Arc::clone(&item);
                             runtime().spawn(async move {
                                 cache::write_json(&scope, "details", &[&id], item_to_save).await;
                             });
@@ -889,7 +894,7 @@ fn spawn_detail_cache_load(
     let cache_item_id = item_id.to_string();
     let (tx, rx) = bounded(1);
     runtime().spawn(async move {
-        let cached: Option<BaseItemDto> =
+        let cached: Option<Arc<BaseItemDto>> =
             cache::read_json(&scope, "details", &[&cache_item_id]).await;
         let _ = tx.send(cached).await;
     });
@@ -1551,7 +1556,7 @@ mod artwork_layout_tests {
         adw::init().unwrap();
         let (api, _) = Api::new(crate::api::Client::new("http://127.0.0.1:1", "test".into()));
         let view = DetailView::new(api.clone(), PlaybackManager::new());
-        let movie = BaseItemDto {
+        let movie = Arc::new(BaseItemDto {
             id: Some("movie-1".into()),
             name: Some("The Witcher: Wild Hunt".into()),
             type_field: Some("Movie".into()),
@@ -1589,7 +1594,7 @@ mod artwork_layout_tests {
                 ..Default::default()
             }]),
             ..Default::default()
-        };
+        });
         view.inner
             .borrow_mut()
             .populate(&api, &movie, &view.play_state);

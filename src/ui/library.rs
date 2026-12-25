@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use adw::gtk;
 use adw::gtk::prelude::*;
@@ -15,7 +16,7 @@ pub(crate) struct LazyCardGrid {
     pub flow: gtk::FlowBox,
     pub scroller: gtk::ScrolledWindow,
     api: Api,
-    all_items: Rc<RefCell<Vec<BaseItemDto>>>,
+    all_items: Rc<RefCell<Vec<Arc<BaseItemDto>>>>,
     shown_items: Rc<Cell<usize>>,
     navigate: Rc<RefCell<Option<Navigate>>>,
     play: Rc<RefCell<Option<Play>>>,
@@ -101,7 +102,7 @@ impl LazyCardGrid {
         self.shown_items.set(0);
     }
 
-    pub fn set_items(&self, items: Vec<BaseItemDto>) {
+    pub fn set_items(&self, items: Vec<Arc<BaseItemDto>>) {
         self.clear();
         *self.all_items.borrow_mut() = items;
         self.append_next_batch();
@@ -152,7 +153,7 @@ pub(crate) struct WeakLazyCardGrid {
     flow: adw::glib::WeakRef<gtk::FlowBox>,
     scroller: adw::glib::WeakRef<gtk::ScrolledWindow>,
     api: Api,
-    all_items: std::rc::Weak<RefCell<Vec<BaseItemDto>>>,
+    all_items: std::rc::Weak<RefCell<Vec<Arc<BaseItemDto>>>>,
     shown_items: std::rc::Weak<Cell<usize>>,
     navigate: std::rc::Weak<RefCell<Option<Navigate>>>,
     play: std::rc::Weak<RefCell<Option<Play>>>,
@@ -293,7 +294,7 @@ impl LibraryView {
             &self.api,
             move |_, session, _| async move {
                 let scope = CacheScope::from_session(&session)?;
-                cache::read_json::<Vec<BaseItemDto>>(&scope, "libraries", &[&parent_for_cache])
+                cache::read_json::<Vec<Arc<BaseItemDto>>>(&scope, "libraries", &[&parent_for_cache])
                     .await
             },
             move |_, cached| {

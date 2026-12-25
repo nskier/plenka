@@ -440,12 +440,12 @@ impl Api {
         Ok(candidate.to_string())
     }
 
-    pub async fn views(&self) -> Result<Vec<BaseItemDto>> {
+    pub async fn views(&self) -> Result<Vec<Arc<BaseItemDto>>> {
         let (session, generation) = self.snapshot_with_generation();
         self.views_with_generation(&session, Some(generation)).await
     }
 
-    pub async fn views_with(&self, session: &Session) -> Result<Vec<BaseItemDto>> {
+    pub async fn views_with(&self, session: &Session) -> Result<Vec<Arc<BaseItemDto>>> {
         self.views_with_generation(session, None).await
     }
 
@@ -453,7 +453,7 @@ impl Api {
         &self,
         session: &Session,
         generation: Option<u64>,
-    ) -> Result<Vec<BaseItemDto>> {
+    ) -> Result<Vec<Arc<BaseItemDto>>> {
         let user_id = encode_path_segment(require_user_id(session)?);
         let r = self
             .send_authed(
@@ -465,7 +465,7 @@ impl Api {
                 "fetching views",
             )
             .await?
-            .json::<QueryResult<BaseItemDto>>()
+            .json::<QueryResult<Arc<BaseItemDto>>>()
             .await
             .context("parsing views")?;
         Ok(r.items
@@ -475,7 +475,7 @@ impl Api {
             .collect())
     }
 
-    pub async fn query_items(&self, query: &ItemsQuery<'_>) -> Result<Vec<BaseItemDto>> {
+    pub async fn query_items(&self, query: &ItemsQuery<'_>) -> Result<Vec<Arc<BaseItemDto>>> {
         self.query_items_with_total(query)
             .await
             .map(|(items, _)| items)
@@ -484,7 +484,7 @@ impl Api {
     pub async fn query_items_with_total(
         &self,
         params: &ItemsQuery<'_>,
-    ) -> Result<(Vec<BaseItemDto>, usize)> {
+    ) -> Result<(Vec<Arc<BaseItemDto>>, usize)> {
         let (session, generation) = self.snapshot_with_generation();
         let user_id = encode_path_segment(require_user_id(&session)?);
         let mut query: Vec<(&str, String)> = Vec::new();
@@ -520,7 +520,7 @@ impl Api {
                 "listing items",
             )
             .await?
-            .json::<QueryResult<BaseItemDto>>()
+            .json::<QueryResult<Arc<BaseItemDto>>>()
             .await
             .context("parsing item list")?;
         let items = r.items.unwrap_or_default();
@@ -542,7 +542,7 @@ impl Api {
         filters: Option<&str>,
         search_term: Option<&str>,
         limit: Option<u32>,
-    ) -> Result<Vec<BaseItemDto>> {
+    ) -> Result<Vec<Arc<BaseItemDto>>> {
         self.query_items(&ItemsQuery {
             parent_id,
             item_types,
@@ -567,7 +567,7 @@ impl Api {
         filters: Option<&str>,
         search_term: Option<&str>,
         limit: Option<u32>,
-    ) -> Result<(Vec<BaseItemDto>, usize)> {
+    ) -> Result<(Vec<Arc<BaseItemDto>>, usize)> {
         self.query_items_with_total(&ItemsQuery {
             parent_id,
             item_types,
@@ -585,7 +585,7 @@ impl Api {
         &self,
         query: &str,
         limit: u32,
-    ) -> Result<(u64, Vec<BaseItemDto>, usize)> {
+    ) -> Result<(u64, Vec<Arc<BaseItemDto>>, usize)> {
         let (session, generation) = self.snapshot_with_generation();
         let user_id = encode_path_segment(require_user_id(&session)?);
         let result = self
@@ -606,7 +606,7 @@ impl Api {
                 "searching items",
             )
             .await?
-            .json::<QueryResult<BaseItemDto>>()
+            .json::<QueryResult<Arc<BaseItemDto>>>()
             .await
             .context("parsing search results")?;
         let items = result.items.unwrap_or_default();
@@ -617,7 +617,7 @@ impl Api {
         Ok((generation, items, total))
     }
 
-    pub async fn item(&self, item_id: &str, fields: &str) -> Result<BaseItemDto> {
+    pub async fn item(&self, item_id: &str, fields: &str) -> Result<Arc<BaseItemDto>> {
         let (session, generation) = self.snapshot_with_generation();
         let user_id = encode_path_segment(require_user_id(&session)?);
         let item_id = encode_path_segment(item_id);
@@ -630,7 +630,7 @@ impl Api {
             "fetching item",
         )
         .await?
-        .json::<BaseItemDto>()
+        .json::<Arc<BaseItemDto>>()
         .await
         .context("parsing item")
     }
@@ -640,7 +640,7 @@ impl Api {
         parent_id: Option<&str>,
         limit: u32,
         item_types: &[&str],
-    ) -> Result<Vec<BaseItemDto>> {
+    ) -> Result<Vec<Arc<BaseItemDto>>> {
         let (session, generation) = self.snapshot_with_generation();
         let user_id = encode_path_segment(require_user_id(&session)?);
         let mut query: Vec<(&str, String)> = vec![("Limit", limit.to_string())];
@@ -659,12 +659,12 @@ impl Api {
             "fetching latest items",
         )
         .await?
-        .json::<Vec<BaseItemDto>>()
+        .json::<Vec<Arc<BaseItemDto>>>()
         .await
         .context("parsing latest items")
     }
 
-    pub async fn continue_watching(&self, limit: u32) -> Result<Vec<BaseItemDto>> {
+    pub async fn continue_watching(&self, limit: u32) -> Result<Vec<Arc<BaseItemDto>>> {
         self.query_items(&ItemsQuery {
             item_types: &["Episode", "Movie"],
             recursive: true,
@@ -677,7 +677,7 @@ impl Api {
         .await
     }
 
-    pub async fn next_up(&self, limit: u32) -> Result<Vec<BaseItemDto>> {
+    pub async fn next_up(&self, limit: u32) -> Result<Vec<Arc<BaseItemDto>>> {
         let (session, generation) = self.snapshot_with_generation();
         let user_id = require_user_id(&session)?;
         let query = [
@@ -696,13 +696,13 @@ impl Api {
                 "fetching next up",
             )
             .await?
-            .json::<QueryResult<BaseItemDto>>()
+            .json::<QueryResult<Arc<BaseItemDto>>>()
             .await
             .context("parsing next up")?;
         Ok(result.items.unwrap_or_default())
     }
 
-    pub async fn seasons(&self, series_id: &str) -> Result<Vec<BaseItemDto>> {
+    pub async fn seasons(&self, series_id: &str) -> Result<Vec<Arc<BaseItemDto>>> {
         let (session, generation) = self.snapshot_with_generation();
         let series_id = encode_path_segment(series_id);
         let mut query = vec![
@@ -722,7 +722,7 @@ impl Api {
                 "fetching seasons",
             )
             .await?
-            .json::<QueryResult<BaseItemDto>>()
+            .json::<QueryResult<Arc<BaseItemDto>>>()
             .await
             .context("parsing seasons")?;
         Ok(r.items.unwrap_or_default())
@@ -732,7 +732,7 @@ impl Api {
         &self,
         series_id: &str,
         season_id: Option<&str>,
-    ) -> Result<Vec<BaseItemDto>> {
+    ) -> Result<Vec<Arc<BaseItemDto>>> {
         self.episodes_with_fields(series_id, season_id, FIELD_INFO)
             .await
     }
@@ -741,7 +741,7 @@ impl Api {
         &self,
         series_id: &str,
         season_id: Option<&str>,
-    ) -> Result<Vec<BaseItemDto>> {
+    ) -> Result<Vec<Arc<BaseItemDto>>> {
         if season_id.is_none() {
             let (session, generation) = self.snapshot_with_generation();
             let user_id = encode_path_segment(require_user_id(&session)?);
@@ -764,7 +764,7 @@ impl Api {
                     "fetching series episodes",
                 )
                 .await?
-                .json::<QueryResult<BaseItemDto>>()
+                .json::<QueryResult<Arc<BaseItemDto>>>()
                 .await
                 .context("parsing series episodes")?;
             return Ok(result.items.unwrap_or_default());
@@ -778,7 +778,7 @@ impl Api {
         series_id: &str,
         season_id: Option<&str>,
         fields: &str,
-    ) -> Result<Vec<BaseItemDto>> {
+    ) -> Result<Vec<Arc<BaseItemDto>>> {
         let (session, generation) = self.snapshot_with_generation();
         let series_id = encode_path_segment(series_id);
         let mut query: Vec<(&str, String)> = vec![
@@ -801,7 +801,7 @@ impl Api {
                 "fetching episodes",
             )
             .await?
-            .json::<QueryResult<BaseItemDto>>()
+            .json::<QueryResult<Arc<BaseItemDto>>>()
             .await
             .context("parsing episodes")?;
         Ok(r.items.unwrap_or_default())

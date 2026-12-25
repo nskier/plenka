@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use adw::gtk;
 use adw::gtk::prelude::*;
@@ -30,6 +31,14 @@ pub struct HomeView {
     shelf_tasks: TaskGroup,
 }
 
+#[derive(Default)]
+struct SpotlightState {
+    settled_mask: u8, // bit 0: Continue Watching, bit 1: Next Up
+    latest_remaining: Option<usize>,
+    best: Option<(u8, &'static str, Arc<BaseItemDto>)>,
+    committed: Option<u8>,
+}
+
 #[derive(Clone)]
 struct HeroSpotlight {
     page: MediaPage,
@@ -38,7 +47,7 @@ struct HeroSpotlight {
     title: HeroTitle,
     subtitle: gtk::Label,
     play_button: gtk::Button,
-    priority: Rc<Cell<u8>>,
+    state: Rc<RefCell<SpotlightState>>,
     target: Rc<RefCell<Option<(String, String, String)>>>,
 }
 
@@ -58,40 +67,95 @@ impl HeroSpotlight {
             title,
             subtitle,
             play_button,
-            priority: Rc::new(Cell::new(u8::MAX)),
+            state: Rc::new(RefCell::new(SpotlightState::default())),
             target: Rc::new(RefCell::new(None)),
         }
     }
 
-    fn reset(&self) {
-        self.priority.set(u8::MAX);
+    fn begin_refresh(&self) {
+        *self.state.borrow_mut() = SpotlightState::default();
+    }
+
+    fn clear_display(&self) {
         *self.target.borrow_mut() = None;
         self.container.set_visible(false);
         self.title.clear_logo();
         self.page.clear_backdrop();
     }
 
-    /// Update the spotlight if `candidate_priority` is higher (lower number)
-    /// than what is currently featured (0 = Continue Watching, 1 = Next Up,
-    /// 2 = Recently Added).
-    fn propose(&self, api: &Api, priority: u8, kicker: &str, item: &BaseItemDto) {
-        if priority > self.priority.get() {
-            return;
-        }
-        let Some(id) = item.id.clone().filter(|id| !id.is_empty()) else {
-            return;
-        };
-        self.priority.set(priority);
+    fn reset(&self) {
+        self.begin_refresh();
+        self.clear_display();
+    }
 
-        let item_type = item.item_type().to_string();
+    fn set_latest_count(&self, api: &Api, count: usize) {
+        self.state.borrow_mut().latest_remaining = Some(count);
+        self.commit_if_ready(api);
+    }
+
+    /// Record a shelf's result (0 = Continue Watching, 1 = Next Up, 2 = Latest)
+    /// and commit the winning spotlight once higher-priority shelves settle.
+    fn settle(
+        &self,
+        api: &Api,
+        priority: u8,
+        kicker: &'static str,
+        items: Option<&[Arc<BaseItemDto>]>,
+    ) {
+        {
+            let mut s = self.state.borrow_mut();
+            if priority < 2 {
+                s.settled_mask |= 1 << priority;
+            } else if let Some(rem) = s.latest_remaining.as_mut() {
+                *rem = rem.saturating_sub(1);
+            }
+            if let Some(item) = items
+                .into_iter()
+                .flatten()
+                .find(|i| i.id.as_deref().is_some_and(|id| !id.is_empty()))
+            {
+                if s.best.as_ref().is_none_or(|(p, _, _)| priority < *p) {
+                    s.best = Some((priority, kicker, Arc::clone(item)));
+                }
+            }
+        }
+        self.commit_if_ready(api);
+    }
+
+    fn commit_if_ready(&self, api: &Api) {
+        let action = {
+            let mut s = self.state.borrow_mut();
+            if let Some((priority, kicker, item)) = s.best.clone() {
+                let needed = (1u8 << priority) - 1;
+                if (s.settled_mask & needed) == needed && s.committed.is_none_or(|c| priority < c) {
+                    s.committed = Some(priority);
+                    Some(Some((kicker, item)))
+                } else {
+                    None
+                }
+            } else if s.settled_mask == 0b11 && s.latest_remaining == Some(0) {
+                Some(None)
+            } else {
+                None
+            }
+        };
+        match action {
+            Some(Some((kicker, item))) => self.apply_candidate(api, kicker, &item),
+            Some(None) => self.clear_display(),
+            None => {}
+        }
+    }
+
+    fn apply_candidate(&self, api: &Api, kicker: &str, item: &Arc<BaseItemDto>) {
+        let item_type = item.item_type();
         let display_name = if item_type == "Episode" {
             item.series_name
-                .clone()
+                .as_deref()
                 .filter(|s| !s.is_empty())
-                .or_else(|| item.name.clone())
-                .unwrap_or_default()
+                .or(item.name.as_deref())
+                .unwrap_or("")
         } else {
-            item.name.clone().unwrap_or_default()
+            item.name.as_deref().unwrap_or("")
         };
 
         let subtitle = if item_type == "Episode" {
@@ -145,14 +209,18 @@ impl HeroSpotlight {
             });
 
         self.kicker.set_text(kicker);
-        self.title.set_text(&display_name);
+        self.title.set_text(display_name);
         self.title.load_logo_for_item(api, item);
         self.subtitle.set_text(&subtitle);
         self.subtitle.set_visible(!subtitle.is_empty());
         set_play_button_content(&self.play_button, resume_label.as_deref().unwrap_or("Play"));
 
-        let nav_name = item.name.clone().unwrap_or_else(|| display_name.clone());
-        *self.target.borrow_mut() = Some((id, nav_name, item_type));
+        let id = item.id.clone().unwrap_or_default();
+        let nav_name = item
+            .name
+            .clone()
+            .unwrap_or_else(|| display_name.to_string());
+        *self.target.borrow_mut() = Some((id, nav_name, item_type.to_string()));
         self.page.set_backdrop_for_item(api, item);
         self.container.set_visible(true);
     }
@@ -418,7 +486,7 @@ impl HomeView {
     pub fn refresh(&self) {
         self.shelf_tasks.clear();
         self.layout.remove_latest();
-        self.spotlight.priority.set(u8::MAX);
+        self.spotlight.begin_refresh();
         self.refresh_continue_watching();
         self.refresh_next_up();
         self.refresh_libraries();
@@ -434,11 +502,7 @@ impl HomeView {
             &self.api,
             |api, _, _| async move { api.continue_watching(15).await },
             move |_, result| {
-                if let Ok(items) = &result {
-                    if let Some(first) = items.first() {
-                        spotlight.propose(&api_card, 0, "CONTINUE WATCHING", first);
-                    }
-                }
+                spotlight.settle(&api_card, 0, "CONTINUE WATCHING", result.as_deref().ok());
                 populate_landscape_shelf(&handles, &api_card, &layout, result, true);
             },
         );
@@ -454,11 +518,7 @@ impl HomeView {
             &self.api,
             |api, _, _| async move { api.next_up(15).await },
             move |_, result| {
-                if let Ok(items) = &result {
-                    if let Some(first) = items.first() {
-                        spotlight.propose(&api_card, 1, "NEXT UP", first);
-                    }
-                }
+                spotlight.settle(&api_card, 1, "NEXT UP", result.as_deref().ok());
                 populate_landscape_shelf(&handles, &api_card, &layout, result, false);
             },
         );
@@ -474,17 +534,20 @@ impl HomeView {
             |api, _, _| async move { api.views().await },
             move |_, result| {
                 let Ok(views) = result else {
+                    spotlight.set_latest_count(&api_card, 0);
                     return;
                 };
-                for view in views {
-                    if !is_movie_or_show_library(&view) {
-                        continue;
-                    }
+                let eligible: Vec<_> = views
+                    .into_iter()
+                    .filter(|view| {
+                        is_movie_or_show_library(view)
+                            && view.id.as_deref().is_some_and(|id| !id.is_empty())
+                    })
+                    .collect();
+                spotlight.set_latest_count(&api_card, eligible.len());
+                for view in eligible {
                     let name = view.name.clone().unwrap_or_default();
                     let view_id = view.id.clone().unwrap_or_default();
-                    if view_id.is_empty() {
-                        continue;
-                    }
                     library_shelf(
                         &api_card,
                         &layout,
@@ -504,7 +567,7 @@ fn populate_landscape_shelf(
     handles: &ShelfHandles,
     api: &Api,
     layout: &HomeLayoutState,
-    result: anyhow::Result<Vec<BaseItemDto>>,
+    result: anyhow::Result<Vec<Arc<BaseItemDto>>>,
     is_continue: bool,
 ) {
     let Ok(items) = result else {
@@ -534,6 +597,7 @@ fn populate_landscape_shelf(
             title: &title,
             subtitle: &subtitle,
             show_progress: is_continue,
+            track_watched: false,
             navigate: navigate.clone(),
             play: play.clone(),
             image_source: CardImageSource::Landscape { use_episode_images },
@@ -578,6 +642,7 @@ fn library_shelf(
             .await
         },
         move |_, result| {
+            spotlight.settle(&api_card, 2, "RECENTLY ADDED", result.as_deref().ok());
             let Ok(items) = result else {
                 handles.finish_empty();
                 layout.apply();
@@ -587,9 +652,6 @@ fn library_shelf(
                 handles.finish_empty();
                 layout.apply();
                 return;
-            }
-            if let Some(first) = items.first() {
-                spotlight.propose(&api_card, 2, "RECENTLY ADDED", first);
             }
             let navigate = layout.navigate.borrow().clone();
             let play = layout.play.borrow().clone();
@@ -741,5 +803,129 @@ fn library_item_types(collection_type: Option<&str>) -> &'static [&'static str] 
         "boxsets" | "collections" => &["BoxSet"],
         "movies" => &["Movie"],
         _ => &["Movie", "Series", "Video", "MusicVideo", "BoxSet"],
+    }
+}
+
+#[cfg(test)]
+mod spotlight_tests {
+    use super::*;
+    use crate::api::session_contract_tests::{read_request, respond};
+    use crate::ui::runtime;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncWriteExt;
+    use tokio::sync::watch;
+
+    const PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+        0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    fn pump_until(timeout: Duration, cond: impl Fn() -> bool) {
+        let ctx = adw::glib::MainContext::default();
+        let end = Instant::now() + timeout;
+        while Instant::now() < end && !cond() {
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(cond(), "timed out waiting for GTK condition");
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn hero_spotlight_waits_for_higher_priority_shelves_before_downloading_artwork() {
+        let tmp = std::env::temp_dir().join(format!("plenka-hero-{}", std::process::id()));
+        std::env::set_var("XDG_CACHE_HOME", &tmp);
+        adw::init().unwrap();
+        let listener = runtime()
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (rel_tx, rel_rx) = watch::channel(false);
+        let (latest_hit, empty_hi) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let imgs = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let (lh, eh, im) = (latest_hit.clone(), empty_hi.clone(), imgs.clone());
+        let server = runtime().spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let (mut rel, lh, eh, im) = (rel_rx.clone(), lh.clone(), eh.clone(), im.clone());
+                runtime().spawn(async move {
+                    let t = read_request(&mut s).await.target;
+                    if t.contains("/Images/") {
+                        if t.contains("/Backdrop") || t.contains("/Logo") {
+                            im.lock().unwrap().push(t);
+                        }
+                        let h = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", PNG.len());
+                        let _ = s.write_all(h.as_bytes()).await;
+                        let _ = s.write_all(PNG).await;
+                        return;
+                    }
+                    let body = if t.contains("/Views") {
+                        r#"{"Items":[{"Id":"lib-m","Name":"Movies","Type":"CollectionFolder","CollectionType":"movies"}]}"#
+                    } else if t.contains("ParentId=lib-m") {
+                        lh.store(true, Ordering::SeqCst);
+                        r#"{"Items":[{"Id":"latest-1","Name":"Latest","Type":"Movie","BackdropImageTags":["b1"],"ImageTags":{"Logo":"l1"}}]}"#
+                    } else if t.contains("Filters=IsResumable") {
+                        let _ = rel.wait_for(|v| *v).await;
+                        if eh.load(Ordering::SeqCst) {
+                            r#"{"Items":[]}"#
+                        } else {
+                            r#"{"Items":[{"Id":"cw-1","Name":"CW","Type":"Movie","BackdropImageTags":["b2"],"ImageTags":{"Logo":"l2"}}]}"#
+                        }
+                    } else if t.contains("/Shows/NextUp") {
+                        let _ = rel.wait_for(|v| *v).await;
+                        r#"{"Items":[]}"#
+                    } else {
+                        r#"{"Items":[]}"#
+                    };
+                    respond(&mut s, body).await;
+                });
+            }
+        });
+
+        let (api, _) = Api::new(crate::api::Client::new(&base, "test".into()));
+        let mut s = api.snapshot();
+        (s.user_id, s.token) = (Some("u1".into()), Some("t1".into()));
+        api.set_session(s);
+        let home = HomeView::new(api);
+
+        home.refresh();
+        pump_until(Duration::from_secs(5), || latest_hit.load(Ordering::SeqCst));
+        let wait = Instant::now() + Duration::from_millis(100);
+        pump_until(Duration::from_secs(1), || Instant::now() >= wait);
+        assert!(imgs.lock().unwrap().is_empty());
+
+        let _ = rel_tx.send(true);
+        pump_until(Duration::from_secs(5), || imgs.lock().unwrap().len() == 2);
+        assert!(imgs
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|p| p.contains("/Items/cw-1/")));
+
+        imgs.lock().unwrap().clear();
+        let _ = rel_tx.send(false);
+        latest_hit.store(false, Ordering::SeqCst);
+        empty_hi.store(true, Ordering::SeqCst);
+        home.refresh();
+        pump_until(Duration::from_secs(5), || latest_hit.load(Ordering::SeqCst));
+        let _ = rel_tx.send(true);
+        pump_until(Duration::from_secs(5), || imgs.lock().unwrap().len() == 2);
+        assert!(imgs
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|p| p.contains("/Items/latest-1/")));
+        server.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use adw::glib;
 use adw::gtk;
@@ -104,25 +105,8 @@ impl SeasonView {
         crate::ui::style::ensure_registered();
 
         let poster = AsyncImage::new();
-        let wide_poster = ArtworkFrame::new(&poster.picture);
-        wide_poster.set_shape(180, 2.0 / 3.0);
-        wide_poster.set_min_width(180);
-        let narrow_picture = gtk::Picture::new();
-        poster
-            .picture
-            .bind_property("paintable", &narrow_picture, "paintable")
-            .sync_create()
-            .build();
-        let narrow_poster = ArtworkFrame::new(&narrow_picture);
-        narrow_poster.set_shape(150, 2.0 / 3.0);
-        let poster_stack = gtk::Stack::new();
-        poster_stack.set_hhomogeneous(false);
-        poster_stack.set_vhomogeneous(false);
-        poster_stack.set_halign(gtk::Align::Start);
-        poster_stack.set_valign(gtk::Align::Center);
-        poster_stack.add_named(&wide_poster, Some("wide"));
-        poster_stack.add_named(&narrow_poster, Some("narrow"));
-        poster_stack.set_visible_child_name("wide");
+        let poster_frame = ArtworkFrame::new(&poster.picture);
+        poster_frame.set_responsive_shape(180, 180, 150, 2.0 / 3.0);
 
         let crumb_icon = gtk::Image::from_icon_name("go-previous-symbolic");
         crumb_icon.set_pixel_size(14);
@@ -186,14 +170,14 @@ impl SeasonView {
 
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 24);
         header.set_hexpand(true);
-        header.append(&poster_stack);
+        header.append(&poster_frame);
         header.append(&info);
 
         let body = gtk::Box::new(gtk::Orientation::Vertical, 16);
         body.append(&episodes_header);
         body.append(&episodes);
 
-        let page = MediaPage::new(&header, &body, PageLayout::Illustrated(poster_stack));
+        let page = MediaPage::new(&header, &body, PageLayout::Illustrated(poster_frame));
         let compact_thumbs = CompactThumbnails::new(&page);
 
         let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -379,7 +363,7 @@ pub(super) struct EpisodeRowMedia<'a> {
 
 pub(super) fn episode_row(
     api: &Api,
-    episode: &BaseItemDto,
+    episode: &Arc<BaseItemDto>,
     navigate: Option<Navigate>,
     media: EpisodeRowMedia<'_>,
 ) -> gtk::ListBoxRow {
@@ -501,10 +485,13 @@ pub(super) fn episode_row(
     button.set_halign(gtk::Align::Fill);
     button.set_cursor_from_name(Some("pointer"));
     if let Some(nav) = navigate {
-        let item_id = episode.id.clone().unwrap_or_default();
-        let item_name = episode.name.clone().unwrap_or_default();
+        let ep = Arc::clone(episode);
         button.connect_clicked(move |_| {
-            nav(item_id.clone(), item_name.clone(), "Episode".into());
+            nav(
+                ep.id.clone().unwrap_or_default(),
+                ep.name.clone().unwrap_or_default(),
+                "Episode".into(),
+            );
         });
     }
 
@@ -517,11 +504,11 @@ pub(super) fn episode_row(
     let indicator_widget = indicator.widget.clone();
     let on_watch_change = media.on_watch_change;
     let watch_change = {
-        let id = episode.id.clone().unwrap_or_default();
+        let ep = Arc::clone(episode);
         Rc::new(move |watched| {
             indicator.set_watched(watched);
             if let Some(on_change) = &on_watch_change {
-                on_change(id.clone(), watched);
+                on_change(ep.id.clone().unwrap_or_default(), watched);
             }
         }) as Rc<dyn Fn(bool)>
     };
@@ -549,12 +536,12 @@ pub(super) fn episode_row(
     row
 }
 
-pub(super) fn episode_image_width(episodes: &[BaseItemDto]) -> i32 {
+pub(super) fn episode_image_width(episodes: &[Arc<BaseItemDto>]) -> i32 {
     const IMAGE_HEIGHT: i32 = 112;
     (IMAGE_HEIGHT as f64 * episode_image_aspect_ratio(episodes) as f64).round() as i32
 }
 
-pub(super) fn episode_image_aspect_ratio(episodes: &[BaseItemDto]) -> f32 {
+pub(super) fn episode_image_aspect_ratio(episodes: &[Arc<BaseItemDto>]) -> f32 {
     episodes
         .iter()
         .filter_map(|episode| episode.primary_image_aspect_ratio)
@@ -594,7 +581,7 @@ mod thumbnail_tests {
         for (width, height) in [(1600, 900), (800, 600)] {
             let row = episode_row(
                 &api,
-                &BaseItemDto::default(),
+                &Arc::new(BaseItemDto::default()),
                 None,
                 EpisodeRowMedia {
                     image_width: 160,
@@ -647,6 +634,19 @@ mod thumbnail_tests {
             assert_eq!((picture.width(), picture.height()), (160, 120));
             assert_eq!(picture.content_fit(), gtk::ContentFit::Cover);
         }
+        let season_view = SeasonView::new(api);
+        fn count_pictures(w: &gtk::Widget) -> usize {
+            let mut n = usize::from(w.is::<gtk::Picture>());
+            for child in crate::ui::children(w) {
+                n += count_pictures(&child);
+            }
+            n
+        }
+        assert_eq!(
+            count_pictures(season_view.widget.upcast_ref()),
+            1,
+            "SeasonView must share a single poster gtk::Picture without wide/narrow duplication"
+        );
         window.close();
     }
 }

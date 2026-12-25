@@ -372,7 +372,7 @@ async fn negotiate_deferred_chunk(
                     &api,
                     &session,
                     generation,
-                    pending.item,
+                    &pending.item,
                     &tracks,
                     None,
                     false,
@@ -1107,10 +1107,10 @@ mod tests {
     fn deferred_chunking_prioritizes_adjacent_episodes_and_preserves_exact_order() {
         let make = |id: usize| PendingPlaylistEpisode {
             entry_id: id,
-            item: crate::api::models::BaseItemDto {
+            item: Arc::new(crate::api::models::BaseItemDto {
                 id: Some(format!("ep-{id}")),
                 ..Default::default()
-            },
+            }),
         };
         let before: Vec<_> = (0..11).map(make).collect();
         let after: Vec<_> = (12..23).map(make).collect();
@@ -1206,23 +1206,23 @@ mod tests {
         let deferred = DeferredEpisodeQueue {
             before: vec![PendingPlaylistEpisode {
                 entry_id: 0,
-                item: crate::api::models::BaseItemDto {
+                item: Arc::new(crate::api::models::BaseItemDto {
                     id: Some("ep-1".into()),
                     name: Some("One".into()),
                     type_field: Some("Episode".into()),
                     index_number: Some(1),
                     ..Default::default()
-                },
+                }),
             }],
             after: vec![PendingPlaylistEpisode {
                 entry_id: 2,
-                item: crate::api::models::BaseItemDto {
+                item: Arc::new(crate::api::models::BaseItemDto {
                     id: Some("ep-3".into()),
                     name: Some("Three".into()),
                     type_field: Some("Episode".into()),
                     index_number: Some(3),
                     ..Default::default()
-                },
+                }),
             }],
             tracks: TrackPreferences::default(),
         };

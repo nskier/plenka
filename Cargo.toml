@@ -9,7 +9,7 @@ adw = { package = "libadwaita", version = "0.9", features = ["v1_9"] }
 gtk = { package = "gtk4", version = "0.11", features = ["v4_22"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "process", "macros", "sync", "io-util"] }
 reqwest = { version = "0.13", features = ["json", "query"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 anyhow = "1"
 keyring = { version = "3", features = ["linux-native"] }

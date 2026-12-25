@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use adw::glib;
 use adw::gtk;
@@ -52,8 +53,8 @@ struct SeriesInner {
     season_abort: RefCell<Option<AbortHandle>>,
     season_indicators: RefCell<HashMap<String, WatchedIndicator>>,
     episode_indicators: RefCell<HashMap<String, WatchedIndicator>>,
-    seasons_state: RefCell<Vec<BaseItemDto>>,
-    episode_state: RefCell<Vec<BaseItemDto>>,
+    seasons_state: RefCell<Vec<Arc<BaseItemDto>>>,
+    episode_state: RefCell<Vec<Arc<BaseItemDto>>>,
     active_season_episodes: RefCell<Vec<String>>,
 }
 
@@ -70,10 +71,10 @@ impl Drop for SeriesInner {
 
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 struct SeriesCache {
-    series: BaseItemDto,
-    seasons: Vec<BaseItemDto>,
-    next_up: Vec<BaseItemDto>,
-    episodes: HashMap<String, Vec<BaseItemDto>>,
+    series: Arc<BaseItemDto>,
+    seasons: Vec<Arc<BaseItemDto>>,
+    next_up: Vec<Arc<BaseItemDto>>,
+    episodes: HashMap<String, Vec<Arc<BaseItemDto>>>,
 }
 
 pub(super) fn set_watched_icon(button: &gtk::Button, watched: bool) {
@@ -97,20 +98,21 @@ pub(super) fn set_watched_icon(button: &gtk::Button, watched: bool) {
 pub(super) fn configure_watched_button_with_change(
     button: &gtk::Button,
     api: &Api,
-    item: &BaseItemDto,
+    item: &Arc<BaseItemDto>,
     on_change: Option<Rc<dyn Fn(bool)>>,
 ) -> (Rc<Cell<bool>>, Option<glib::SignalHandlerId>) {
     let watched = fully_watched(item);
     let state = Rc::new(Cell::new(watched));
-    let Some(id) = item.id.clone().filter(|id| !id.is_empty()) else {
+    if !item.id.as_deref().is_some_and(|id| !id.is_empty()) {
         button.set_visible(false);
         return (state, None);
-    };
+    }
     set_watched_icon(button, watched);
     button.set_visible(true);
     button.set_sensitive(true);
     let state_ref = state.clone();
     let api = api.clone();
+    let item = Arc::clone(item);
     let handler = button.connect_clicked(move |button| {
         let next = !state.get();
         let generation = api.generation();
@@ -124,12 +126,13 @@ pub(super) fn configure_watched_button_with_change(
 
         let (tx, rx) = bounded(1);
         let api_task = api.clone();
-        let id = id.clone();
+        let item_task = Arc::clone(&item);
         runtime().spawn(async move {
             let result = if api_task.generation() != generation {
                 Err(anyhow::anyhow!("session changed"))
             } else {
-                api_task.mark_watched(&id, next).await
+                let id = item_task.id.as_deref().unwrap_or_default();
+                api_task.mark_watched(id, next).await
             };
             let _ = tx.send(result).await;
         });
@@ -497,7 +500,8 @@ impl SeriesInner {
         self.subtitle.set_text(&sub);
         self.subtitle.set_visible(!sub.is_empty());
 
-        let flat_episodes: Vec<BaseItemDto> = cached_episodes.values().flatten().cloned().collect();
+        let flat_episodes: Vec<Arc<BaseItemDto>> =
+            cached_episodes.values().flatten().cloned().collect();
         self.populate_specs(&series, seasons.len(), &flat_episodes);
 
         let overview_text = series.overview.as_deref().unwrap_or("").trim();
@@ -522,7 +526,9 @@ impl SeriesInner {
         } else {
             None
         };
-        let selected = next.or(fallback.as_ref().map(|(episode, _)| episode));
+        let selected = next
+            .map(Arc::as_ref)
+            .or(fallback.as_ref().map(|(episode, _)| episode.as_ref()));
         self.configure_series_actions(
             &series,
             selected,
@@ -542,7 +548,12 @@ impl SeriesInner {
         );
     }
 
-    fn populate_specs(&self, series: &BaseItemDto, season_count: usize, episodes: &[BaseItemDto]) {
+    fn populate_specs(
+        &self,
+        series: &BaseItemDto,
+        season_count: usize,
+        episodes: &[Arc<BaseItemDto>],
+    ) {
         let mut specs: Vec<(String, String)> = Vec::new();
         if let Some(studio) = series
             .studios
@@ -619,7 +630,7 @@ impl SeriesInner {
 
     fn configure_series_actions(
         &self,
-        series: &BaseItemDto,
+        series: &Arc<BaseItemDto>,
         selected: Option<&BaseItemDto>,
         rewatch: bool,
     ) {
@@ -690,7 +701,7 @@ impl SeriesInner {
     fn populate_season_buttons(
         &self,
         series_id: &str,
-        seasons: Vec<BaseItemDto>,
+        seasons: Vec<Arc<BaseItemDto>>,
         next_season_id: Option<&str>,
         load: &super::media_page::PageLoad,
         self_weak: &Weak<SeriesInner>,
@@ -831,7 +842,7 @@ impl SeriesInner {
         });
     }
 
-    fn render_episodes(&self, mut items: Vec<BaseItemDto>, self_weak: &Weak<SeriesInner>) {
+    fn render_episodes(&self, mut items: Vec<Arc<BaseItemDto>>, self_weak: &Weak<SeriesInner>) {
         items.sort_by_key(|episode| episode.index_number.unwrap_or(0));
         self.status.set_text("No episodes available.");
         self.status.set_visible(items.is_empty());
@@ -878,7 +889,7 @@ impl SeriesInner {
         }
     }
 
-    fn update_season_summary(&self, items: &[BaseItemDto]) {
+    fn update_season_summary(&self, items: &[Arc<BaseItemDto>]) {
         if items.is_empty() {
             self.episodes_summary.set_text("");
             self.episodes_summary.set_visible(false);
@@ -900,7 +911,10 @@ impl SeriesInner {
                 .iter_mut()
                 .find(|episode| episode.id.as_deref() == Some(episode_id))
             {
-                episode.user_data.get_or_insert_default().played = Some(watched);
+                Arc::make_mut(episode)
+                    .user_data
+                    .get_or_insert_default()
+                    .played = Some(watched);
             }
             episodes.sort_by_key(|episode| {
                 (
@@ -918,7 +932,7 @@ impl SeriesInner {
                 })
                 .collect::<Vec<_>>();
 
-            let all_watched = !episodes.is_empty() && episodes.iter().all(fully_watched);
+            let all_watched = !episodes.is_empty() && episodes.iter().all(|ep| fully_watched(ep));
             let selected = episodes
                 .iter()
                 .find(|episode| !fully_watched(episode))
@@ -1019,7 +1033,7 @@ fn series_tags(series: &BaseItemDto) -> String {
     parts.join("   /   ")
 }
 
-fn pick_fallback_episode(mut episodes: Vec<BaseItemDto>) -> Option<(BaseItemDto, bool)> {
+fn pick_fallback_episode(mut episodes: Vec<Arc<BaseItemDto>>) -> Option<(Arc<BaseItemDto>, bool)> {
     episodes.sort_by_key(|episode| {
         (
             episode.parent_index_number.unwrap_or(0),
@@ -1041,7 +1055,7 @@ pub async fn refresh_cached_series(api: &Api) {
     let cached_ids: Vec<String> = cache::list_json::<SeriesCache>(&scope, "series")
         .await
         .into_iter()
-        .filter_map(|cache| cache.series.id)
+        .filter_map(|cache| cache.series.id.clone())
         .filter(|id| !id.is_empty())
         .collect();
 
@@ -1081,7 +1095,7 @@ pub async fn refresh_cached_series(api: &Api) {
     }
 }
 
-fn episodes_by_season(episodes: Vec<BaseItemDto>) -> HashMap<String, Vec<BaseItemDto>> {
+fn episodes_by_season(episodes: Vec<Arc<BaseItemDto>>) -> HashMap<String, Vec<Arc<BaseItemDto>>> {
     let mut grouped = HashMap::new();
     for episode in episodes {
         if let Some(season_id) = episode.parent_id.clone().filter(|id| !id.is_empty()) {

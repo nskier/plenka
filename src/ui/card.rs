@@ -1,4 +1,6 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
 
 #[cfg(test)]
 use adw::glib;
@@ -32,7 +34,7 @@ fn card_text_xalign() -> f32 {
 
 pub struct MediaCard {
     pub widget: gtk::Box,
-    pub watched: WatchedIndicator,
+    pub watched: Option<WatchedIndicator>,
 }
 
 #[derive(Clone, Copy)]
@@ -49,12 +51,13 @@ pub enum CardImageSource {
 
 pub struct CardOptions<'a> {
     pub api: &'a Api,
-    pub item: &'a BaseItemDto,
+    pub item: &'a Arc<BaseItemDto>,
     pub aspect: CardAspect,
     pub width: i32,
     pub title: &'a str,
     pub subtitle: &'a str,
     pub show_progress: bool,
+    pub track_watched: bool,
     pub navigate: Option<Navigate>,
     pub play: Option<Play>,
     pub image_source: CardImageSource,
@@ -100,7 +103,7 @@ pub fn episode_label(item: &BaseItemDto) -> String {
 /// progress bar beneath.
 pub fn build(
     api: &Api,
-    item: &BaseItemDto,
+    item: &Arc<BaseItemDto>,
     width: i32,
     show_progress: bool,
     navigate: Option<Navigate>,
@@ -116,6 +119,7 @@ pub fn build(
         title,
         subtitle: &subtitle,
         show_progress,
+        track_watched: false,
         navigate,
         play,
         image_source: CardImageSource::Primary,
@@ -128,7 +132,7 @@ pub fn build(
 #[allow(clippy::too_many_arguments)]
 pub fn build_landscape(
     api: &Api,
-    item: &BaseItemDto,
+    item: &Arc<BaseItemDto>,
     title_text: &str,
     subtitle_text: &str,
     width: i32,
@@ -144,12 +148,73 @@ pub fn build_landscape(
         title: title_text,
         subtitle: subtitle_text,
         show_progress,
+        track_watched: true,
         navigate,
         play,
         image_source: CardImageSource::Landscape {
             use_episode_images: true,
         },
     })
+}
+
+fn wrap_play_button(frame: &gtk::Overlay, play: Play, item: Arc<BaseItemDto>) -> gtk::Button {
+    let button = gtk::Button::new();
+    button.set_has_frame(false);
+    button.add_css_class("flat");
+    button.add_css_class("media-card-image-button");
+    button.set_halign(gtk::Align::Start);
+    button.set_hexpand(false);
+    button.set_focus_on_click(false);
+    button.set_cursor_from_name(Some("pointer"));
+    button.set_tooltip_text(Some("Play"));
+    button.update_property(&[gtk::accessible::Property::Label("Play")]);
+    button.set_child(Some(frame));
+    button.connect_clicked(move |_| {
+        play(
+            item.id.clone().unwrap_or_default(),
+            item.name.clone().unwrap_or_default(),
+            item.item_type().to_string(),
+        );
+    });
+
+    let shade: Rc<RefCell<Option<gtk::Box>>> = Rc::new(RefCell::new(None));
+    button.connect_state_flags_changed(move |button, _| {
+        let Some(frame) = button.child().and_downcast::<gtk::Overlay>() else {
+            return;
+        };
+        let active = button
+            .state_flags()
+            .intersects(gtk::StateFlags::PRELIGHT | gtk::StateFlags::FOCUS_VISIBLE);
+        if active {
+            if shade.borrow().is_some() {
+                return;
+            }
+            let icon = gtk::Image::from_icon_name("media-playback-start-symbolic");
+            icon.set_pixel_size(20);
+            icon.add_css_class("media-card-play");
+            icon.set_halign(gtk::Align::Center);
+            icon.set_valign(gtk::Align::Center);
+            icon.set_hexpand(true);
+            icon.set_vexpand(true);
+            icon.set_can_target(false);
+
+            let box_ = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            box_.add_css_class("media-card-hover-shade");
+            box_.set_hexpand(true);
+            box_.set_vexpand(true);
+            box_.set_can_target(false);
+            box_.append(&icon);
+            *shade.borrow_mut() = Some(box_.clone());
+            frame.add_overlay(&box_);
+            frame.set_measure_overlay(&box_, false);
+        } else {
+            let existing = shade.borrow_mut().take();
+            if let Some(existing) = existing {
+                frame.remove_overlay(&existing);
+            }
+        }
+    });
+    button
 }
 
 pub fn build_card(options: CardOptions<'_>) -> MediaCard {
@@ -162,17 +227,10 @@ pub fn build_card(options: CardOptions<'_>) -> MediaCard {
 
     let image = AsyncImage::new();
     let picture = image.picture.clone();
-    picture.set_content_fit(gtk::ContentFit::Cover);
-    picture.set_halign(gtk::Align::Fill);
-    picture.set_valign(gtk::Align::Fill);
     picture.set_hexpand(false);
-    picture.add_css_class("media-card-image");
 
     let frame = rounded_image_frame(&picture, options.width, height);
     frame.add_css_class("media-card-frame");
-    frame.set_overflow(gtk::Overflow::Hidden);
-    frame.set_size_request(options.width, height);
-    frame.set_halign(gtk::Align::Start);
     frame.set_hexpand(false);
 
     let progress_pct = options
@@ -181,70 +239,26 @@ pub fn build_card(options: CardOptions<'_>) -> MediaCard {
         .flatten()
         .map(|pct| pct.clamp(0.0, 100.0));
 
-    let hover_shade = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    hover_shade.add_css_class("media-card-hover-shade");
-    hover_shade.set_hexpand(true);
-    hover_shade.set_vexpand(true);
-    hover_shade.set_can_target(false);
-    hover_shade.set_visible(options.play.is_some());
-    frame.add_overlay(&hover_shade);
-
-    let play_button = gtk::Button::from_icon_name("media-playback-start-symbolic");
-    play_button.add_css_class("media-card-play");
-    play_button.add_css_class("circular");
-    play_button.set_halign(gtk::Align::Center);
-    play_button.set_valign(gtk::Align::Center);
-    play_button.set_tooltip_text(Some("Play"));
-    frame.add_overlay(&play_button);
-
     if let Some(pct) = progress_pct {
         add_progress_overlay(&frame, pct);
     }
-    let watched = WatchedIndicator::add_to(&frame, fully_watched(options.item));
-
-    if let Some(play) = options.play {
-        frame.add_css_class("media-card-image-button");
-        frame.set_cursor_from_name(Some("pointer"));
-
-        let item_id = options.item.id.clone().unwrap_or_default();
-        let item_name = options.item.name.clone().unwrap_or_default();
-        let item_type = options.item.item_type().to_string();
-
-        {
-            let play = play.clone();
-            let item_id = item_id.clone();
-            let item_name = item_name.clone();
-            let item_type = item_type.clone();
-            play_button.connect_clicked(move |_| {
-                play(item_id.clone(), item_name.clone(), item_type.clone());
-            });
-        }
-
-        let click = gtk::GestureClick::new();
-        click.set_button(gtk::gdk::BUTTON_PRIMARY);
-        let frame_weak = frame.downgrade();
-        let play_weak = play_button.downgrade();
-        click.connect_released(move |gesture, _, x, y| {
-            if let (Some(frame), Some(play_btn)) = (frame_weak.upgrade(), play_weak.upgrade()) {
-                if let Some(target) = frame.pick(x, y, gtk::PickFlags::DEFAULT) {
-                    if target == play_btn || target.is_ancestor(&play_btn) {
-                        return;
-                    }
-                }
-            }
-            gesture.set_state(gtk::EventSequenceState::Claimed);
-            play(item_id.clone(), item_name.clone(), item_type.clone());
-        });
-        frame.add_controller(click);
+    let is_watched = fully_watched(options.item);
+    let watched = if is_watched || options.track_watched {
+        Some(WatchedIndicator::add_to(&frame, is_watched))
     } else {
-        play_button.set_visible(false);
-    }
+        None
+    };
 
     let boxed = gtk::Box::new(gtk::Orientation::Vertical, box_spacing);
     boxed.set_size_request(options.width, -1);
     boxed.set_halign(gtk::Align::Start);
     boxed.set_hexpand(false);
-    boxed.append(&frame);
+    if let Some(play) = options.play {
+        let button = wrap_play_button(&frame, play, Arc::clone(options.item));
+        boxed.append(&button);
+    } else {
+        boxed.append(&frame);
+    }
 
     let text_xalign = card_text_xalign();
     let title = gtk::Label::new(Some(options.title));
@@ -268,11 +282,13 @@ pub fn build_card(options: CardOptions<'_>) -> MediaCard {
     title_button.set_child(Some(&title));
     if let Some(navigate) = options.navigate {
         title_button.set_cursor_from_name(Some("pointer"));
-        let item_id = options.item.id.clone().unwrap_or_default();
-        let item_name = options.item.name.clone().unwrap_or_default();
-        let item_type = options.item.item_type().to_string();
+        let item = Arc::clone(options.item);
         title_button.connect_clicked(move |_| {
-            navigate(item_id.clone(), item_name.clone(), item_type.clone());
+            navigate(
+                item.id.clone().unwrap_or_default(),
+                item.name.clone().unwrap_or_default(),
+                item.item_type().to_string(),
+            );
         });
     }
     boxed.append(&title_button);
@@ -287,7 +303,6 @@ pub fn build_card(options: CardOptions<'_>) -> MediaCard {
         subtitle.set_ellipsize(gtk::pango::EllipsizeMode::End);
         subtitle.set_hexpand(true);
         subtitle.set_halign(gtk::Align::Fill);
-        subtitle.add_css_class("dim-label");
         subtitle.add_css_class("media-card-subtitle");
         boxed.append(&subtitle);
     }
@@ -397,10 +412,10 @@ mod layout_tests {
         let flow = gtk::FlowBox::new();
         flow.set_halign(gtk::Align::Start);
         flow.set_max_children_per_line(8);
-        let item = BaseItemDto {
+        let item = Arc::new(BaseItemDto {
             name: Some("A very long movie title that must not widen the card".repeat(3)),
             ..Default::default()
-        };
+        });
         let mut cards = Vec::new();
         for (w, h) in [(600, 900), (1200, 600), (300, 900)] {
             let card = build(&api, &item, CARD_WIDTH, false, None, None);
@@ -471,7 +486,7 @@ mod layout_tests {
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2,
         );
         let (api, _) = Api::new(crate::api::Client::new("http://127.0.0.1:1", "test".into()));
-        let item = BaseItemDto {
+        let item = Arc::new(BaseItemDto {
             id: Some("ep1".into()),
             name: Some("Episode".into()),
             type_field: Some("Episode".into()),
@@ -481,7 +496,7 @@ mod layout_tests {
                 ..Default::default()
             }),
             ..Default::default()
-        };
+        });
         let card = build_landscape(&api, &item, "Episode", "S1E01", 224, true, None, None);
         let frame = card
             .widget
@@ -564,5 +579,135 @@ mod layout_tests {
             "unfilled trough bottom row leaked photo underneath: rgb=({tr},{tg},{tb})"
         );
         window.close();
+    }
+
+    fn count_widgets(root: &impl IsA<gtk::Widget>) -> usize {
+        1 + crate::ui::children(root)
+            .iter()
+            .map(count_widgets)
+            .sum::<usize>()
+    }
+
+    fn inspect_gsk(node: &gtk::gsk::RenderNode, depth: usize, stats: &mut (usize, usize, usize)) {
+        use gtk::gsk::{self, RenderNodeType as T};
+        stats.0 += 1;
+        if matches!(
+            node.node_type(),
+            T::OutsetShadowNode | T::BlurNode | T::OpacityNode
+        ) {
+            stats.1 += 1;
+        }
+        let next = if node.is::<gsk::RoundedClipNode>() {
+            stats.2 = stats.2.max(depth + 1);
+            depth + 1
+        } else {
+            depth
+        };
+        if let Some(c) = node.downcast_ref::<gsk::ContainerNode>() {
+            for i in 0..c.n_children() {
+                inspect_gsk(&c.child(i), next, stats);
+            }
+        } else if let Some(ch) = node
+            .downcast_ref::<gsk::ClipNode>()
+            .map(|n| n.child())
+            .or_else(|| {
+                node.downcast_ref::<gsk::RoundedClipNode>()
+                    .map(|n| n.child())
+            })
+            .or_else(|| node.downcast_ref::<gsk::TransformNode>().map(|n| n.child()))
+            .or_else(|| node.downcast_ref::<gsk::OpacityNode>().map(|n| n.child()))
+            .or_else(|| node.downcast_ref::<gsk::ShadowNode>().map(|n| n.child()))
+            .or_else(|| node.downcast_ref::<gsk::BlurNode>().map(|n| n.child()))
+        {
+            inspect_gsk(&ch, next, stats);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn lean_idle_media_cards_avoid_dummy_box_blur_shadows_and_eager_hover_widgets() {
+        adw::init().unwrap();
+        let (api, _) = Api::new(crate::api::Client::new("http://127.0.0.1:1", "test".into()));
+        let played = Rc::new(Cell::new(0u32));
+        let played_cb = played.clone();
+        let nav: Navigate = Rc::new(|_, _, _| {});
+        let play: Play = Rc::new(move |_, _, _| played_cb.set(played_cb.get() + 1));
+        let item = Arc::new(BaseItemDto {
+            id: Some("movie-1".into()),
+            name: Some("Dune: Part Two".into()),
+            type_field: Some("Movie".into()),
+            production_year: Some(2024),
+            ..Default::default()
+        });
+        let tex = gtk::gdk::MemoryTexture::new(
+            180,
+            270,
+            gtk::gdk::MemoryFormat::R8g8b8a8,
+            &glib::Bytes::from_owned(vec![128u8; 180 * 270 * 4]),
+            180 * 4,
+        );
+        let ctx = glib::MainContext::default();
+        for editorial in [false, true] {
+            let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            if editorial {
+                root.add_css_class("editorial-page");
+                root.add_css_class("canvas-dark");
+            }
+            let c = build(
+                &api,
+                &item,
+                CARD_WIDTH,
+                false,
+                Some(nav.clone()),
+                Some(play.clone()),
+            );
+            let btn = c.first_child().unwrap().downcast::<gtk::Button>().unwrap();
+            let frame = btn.child().unwrap().downcast::<gtk::Overlay>().unwrap();
+            assert_eq!(btn.accessible_role(), gtk::AccessibleRole::Button);
+            assert!(frame.child().is_none() && count_widgets(&c) <= 7);
+            crate::ui::children(&frame)[0]
+                .clone()
+                .downcast::<gtk::Picture>()
+                .unwrap()
+                .set_paintable(Some(&tex));
+            root.append(&c);
+            let win = gtk::Window::builder()
+                .default_width(400)
+                .default_height(400)
+                .child(&root)
+                .build();
+            win.present();
+            gtk::prelude::GtkWindowExt::set_focus(&win, gtk::Widget::NONE);
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            root.allocate(400, 400, -1, None);
+            c.allocate(CARD_WIDTH, 320, -1, None);
+            let snap = gtk::Snapshot::new();
+            root.snapshot_child(&c, &snap);
+            let mut stats = (0, 0, 0);
+            inspect_gsk(&snap.to_node().unwrap(), 0, &mut stats);
+            assert_eq!(
+                stats.1, 0,
+                "idle blur/shadow/opacity (editorial={editorial})"
+            );
+            assert!(stats.2 <= 1 && stats.0 <= 12, "gsk stats={stats:?}");
+            if !editorial {
+                btn.set_state_flags(gtk::StateFlags::PRELIGHT, false);
+                assert_eq!(crate::ui::children(&frame).len(), 2);
+                btn.unset_state_flags(gtk::StateFlags::PRELIGHT);
+                assert_eq!(crate::ui::children(&frame).len(), 1);
+                assert!(btn.activate());
+                let end = std::time::Instant::now() + std::time::Duration::from_millis(600);
+                while played.get() == 0 && std::time::Instant::now() < end {
+                    while ctx.pending() {
+                        ctx.iteration(false);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert_eq!(played.get(), 1);
+            }
+            win.close();
+        }
     }
 }

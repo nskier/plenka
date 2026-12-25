@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use adw::glib;
 use adw::gtk;
@@ -332,7 +333,7 @@ pub(super) struct EpisodeRowMedia<'a> {
 
 pub(super) fn episode_row(
     api: &Api,
-    episode: &BaseItemDto,
+    episode: &Arc<BaseItemDto>,
     navigate: Option<Navigate>,
     media: EpisodeRowMedia<'_>,
 ) -> gtk::Box {
@@ -453,10 +454,13 @@ pub(super) fn episode_row(
     button.set_halign(gtk::Align::Fill);
     button.set_cursor_from_name(Some("pointer"));
     if let Some(nav) = navigate {
-        let item_id = episode.id.clone().unwrap_or_default();
-        let item_name = episode.name.clone().unwrap_or_default();
+        let ep = Arc::clone(episode);
         button.connect_clicked(move |_| {
-            nav(item_id.clone(), item_name.clone(), "Episode".into());
+            nav(
+                ep.id.clone().unwrap_or_default(),
+                ep.name.clone().unwrap_or_default(),
+                "Episode".into(),
+            );
         });
     }
 
@@ -469,11 +473,11 @@ pub(super) fn episode_row(
     let indicator_widget = indicator.widget.clone();
     let on_watch_change = media.on_watch_change;
     let watch_change = {
-        let id = episode.id.clone().unwrap_or_default();
+        let ep = Arc::clone(episode);
         Rc::new(move |watched| {
             indicator.set_watched(watched);
             if let Some(on_change) = &on_watch_change {
-                on_change(id.clone(), watched);
+                on_change(ep.id.clone().unwrap_or_default(), watched);
             }
         }) as Rc<dyn Fn(bool)>
     };
@@ -497,12 +501,12 @@ pub(super) fn episode_row(
     row
 }
 
-pub(super) fn episode_image_width(episodes: &[BaseItemDto]) -> i32 {
+pub(super) fn episode_image_width(episodes: &[Arc<BaseItemDto>]) -> i32 {
     const IMAGE_HEIGHT: i32 = 108;
     (IMAGE_HEIGHT as f64 * episode_image_aspect_ratio(episodes) as f64).round() as i32
 }
 
-pub(super) fn episode_image_aspect_ratio(episodes: &[BaseItemDto]) -> f32 {
+pub(super) fn episode_image_aspect_ratio(episodes: &[Arc<BaseItemDto>]) -> f32 {
     episodes
         .iter()
         .filter_map(|episode| episode.primary_image_aspect_ratio)
@@ -542,7 +546,7 @@ mod thumbnail_tests {
         for (width, height) in [(1600, 900), (800, 600)] {
             let row = episode_row(
                 &api,
-                &BaseItemDto::default(),
+                &Arc::new(BaseItemDto::default()),
                 None,
                 EpisodeRowMedia {
                     image_width: 160,

@@ -659,11 +659,14 @@ impl LogoFrame {
 
 /// Editorial hero headline that displays a bounded Jellyfin Clear Logo when
 /// available and falls back seamlessly to bold display typography.
+type ImageSource = (String, Option<String>);
+
 #[derive(Clone)]
 pub struct HeroTitle {
     pub widget: gtk::Stack,
     logo: AsyncImage,
     logo_frame: LogoFrame,
+    logo_source: Rc<RefCell<Option<ImageSource>>>,
     label: gtk::Label,
 }
 
@@ -706,6 +709,7 @@ impl HeroTitle {
             widget: stack,
             logo,
             logo_frame,
+            logo_source: Rc::new(RefCell::new(None)),
             label,
         }
     }
@@ -767,15 +771,21 @@ impl HeroTitle {
     }
 
     pub fn clear_logo(&self) {
+        *self.logo_source.borrow_mut() = None;
         self.logo.clear();
         self.widget.set_visible_child_name("text");
     }
 
     pub fn load_logo_for_item(&self, api: &Api, item: &BaseItemDto) {
-        self.clear_logo();
-        if let Some((id, tag)) = logo_source(item) {
-            self.logo.load_item_image(api, &id, "Logo", tag, 640);
+        let source = logo_source(item);
+        if *self.logo_source.borrow() == source {
+            return;
         }
+        self.clear_logo();
+        if let Some((id, tag)) = &source {
+            self.logo.load_item_image(api, id, "Logo", tag.clone(), 640);
+        }
+        *self.logo_source.borrow_mut() = source;
     }
 
     pub fn label(&self) -> &gtk::Label {

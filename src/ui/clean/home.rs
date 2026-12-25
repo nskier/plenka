@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use adw::gtk;
 use adw::gtk::prelude::*;
@@ -285,7 +286,7 @@ fn populate_landscape_shelf(
     handles: &ShelfHandles,
     api: &Api,
     layout: &HomeLayoutState,
-    result: anyhow::Result<Vec<BaseItemDto>>,
+    result: anyhow::Result<Vec<Arc<BaseItemDto>>>,
     is_continue: bool,
 ) {
     let Ok(items) = result else {
@@ -315,6 +316,7 @@ fn populate_landscape_shelf(
             title: &title,
             subtitle: &subtitle,
             show_progress: is_continue,
+            track_watched: false,
             navigate: navigate.clone(),
             play: play.clone(),
             image_source: CardImageSource::Landscape { use_episode_images },

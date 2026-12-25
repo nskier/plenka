@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use adw::gio;
@@ -111,7 +112,7 @@ struct App {
     root_page: adw::NavigationPage,
     root_stack: adw::ViewStack,
     home_view: HomeView,
-    libraries: Vec<crate::api::models::BaseItemDto>,
+    libraries: Vec<Arc<crate::api::models::BaseItemDto>>,
     library_views: HashMap<String, LibraryView>,
     nav_targets: HashMap<String, String>,
     login_page: LoginPage,
@@ -127,6 +128,10 @@ struct App {
 }
 
 pub fn register_views(app: &adw::Application) {
+    if let Some(window) = app.active_window() {
+        window.present();
+        return;
+    }
     build_views(app);
 }
 
@@ -903,7 +908,7 @@ impl App {
         self.library_views.insert(id.to_string(), view);
     }
 
-    fn ordered_libraries(&self) -> Vec<crate::api::models::BaseItemDto> {
+    fn ordered_libraries(&self) -> Vec<Arc<crate::api::models::BaseItemDto>> {
         crate::ui::order_by_saved(
             self.libraries.clone(),
             &self.config.library_order,
@@ -1453,7 +1458,7 @@ fn show_preferences(app: &AppRef, parent: &adw::ApplicationWindow) {
 }
 
 fn build_library_preference_entries(
-    libraries: &[crate::api::models::BaseItemDto],
+    libraries: &[Arc<crate::api::models::BaseItemDto>],
     config: &StoredConfig,
 ) -> Vec<preferences::PreferenceEntry> {
     let entries = libraries
@@ -1472,7 +1477,7 @@ fn build_library_preference_entries(
 }
 
 fn build_home_preference_entries(
-    libraries: &[crate::api::models::BaseItemDto],
+    libraries: &[Arc<crate::api::models::BaseItemDto>],
     config: &StoredConfig,
 ) -> Vec<preferences::PreferenceEntry> {
     let mut home_entries = vec![
@@ -1739,33 +1744,37 @@ mod ui_mode_tests {
         }
     }
 
+    fn run_isolated(test_name: &str, env_flag: &str) -> bool {
+        if std::env::var_os(env_flag).is_some() {
+            return false;
+        }
+        let root = std::env::temp_dir().join(format!("plenka-ui-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--ignored", "--nocapture"])
+            .env(env_flag, "1")
+            .env("XDG_CONFIG_HOME", &root)
+            .env("XDG_CACHE_HOME", &root)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(root);
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
     #[test]
     #[ignore = "requires a GTK display"]
     fn toggling_immersive_ui_switches_chrome_and_active_views_live() {
-        if std::env::var_os("JELLYFIN_UI_MODE_CHILD").is_none() {
-            let root =
-                std::env::temp_dir().join(format!("jellyfin-ui-mode-test-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
-            std::fs::create_dir(&root).unwrap();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "ui::app::ui_mode_tests::toggling_immersive_ui_switches_chrome_and_active_views_live",
-                    "--ignored",
-                    "--nocapture",
-                ])
-                .env("JELLYFIN_UI_MODE_CHILD", "1")
-                .env("XDG_CONFIG_HOME", &root)
-                .env("XDG_CACHE_HOME", &root)
-                .output()
-                .unwrap();
-            let _ = std::fs::remove_dir_all(root);
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if run_isolated(
+            "ui::app::ui_mode_tests::toggling_immersive_ui_switches_chrome_and_active_views_live",
+            "JELLYFIN_UI_MODE_CHILD",
+        ) {
             return;
         }
 
@@ -1839,5 +1848,36 @@ mod ui_mode_tests {
                 _ => panic!("expected Detail nav entry after switching back"),
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn repeated_activate_presents_existing_window_without_spawning_duplicates() {
+        if run_isolated(
+            "ui::app::ui_mode_tests::repeated_activate_presents_existing_window_without_spawning_duplicates",
+            "PLENKA_SINGLE_INSTANCE_CHILD",
+        ) {
+            return;
+        }
+
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .application_id("org.example.plenka.single_instance_test")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.connect_activate(register_views);
+        app.register(None::<&gio::Cancellable>).unwrap();
+
+        app.activate();
+        settle();
+        assert_eq!(app.windows().len(), 1);
+        let first_window = app.active_window().unwrap();
+
+        app.activate();
+        app.activate();
+        settle();
+        assert_eq!(app.windows().len(), 1);
+        assert_eq!(app.active_window().unwrap(), first_window);
+        first_window.close();
     }
 }

@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -6,6 +8,7 @@ use adw::gtk;
 use adw::gtk::prelude::ObjectExt;
 use async_channel::bounded;
 use tokio::sync::Semaphore;
+use tokio::task::AbortHandle;
 
 use crate::api::Api;
 use crate::ui::cache::{self, CacheScope};
@@ -22,6 +25,7 @@ static IMAGE_DECODE_SEMAPHORE: Semaphore = Semaphore::const_new(MAX_CONCURRENT_I
 pub struct AsyncImage {
     pub picture: gtk::Picture,
     generation: Arc<AtomicU64>,
+    active_task: Rc<RefCell<Option<AbortHandle>>>,
 }
 
 impl AsyncImage {
@@ -31,11 +35,20 @@ impl AsyncImage {
         AsyncImage {
             picture,
             generation: Arc::new(AtomicU64::new(0)),
+            active_task: Rc::new(RefCell::new(None)),
+        }
+    }
+
+    fn replace_task(&self, next: Option<AbortHandle>) {
+        let prev = std::mem::replace(&mut *self.active_task.borrow_mut(), next);
+        if let Some(handle) = prev {
+            handle.abort();
         }
     }
 
     pub fn clear(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
+        self.replace_task(None);
         self.picture.set_paintable(gtk::gdk::Paintable::NONE);
     }
 
@@ -59,7 +72,7 @@ impl AsyncImage {
         let (tx, rx) = bounded(1);
         let fetch_api = api.clone();
         let generation_check = self.generation.clone();
-        runtime().spawn(async move {
+        let join = runtime().spawn(async move {
             let tag_key = tag.as_deref().unwrap_or_default();
             let bytes = if let Some(scope) = &scope {
                 cache::read_bytes(
@@ -126,6 +139,7 @@ impl AsyncImage {
                 let _ = tx.send(texture).await;
             }
         });
+        self.replace_task(Some(join.abort_handle()));
 
         apply_received_texture(
             rx,
@@ -147,7 +161,7 @@ impl AsyncImage {
         let (tx, rx) = bounded(1);
         let fetch_api = api.clone();
         let generation_check = self.generation.clone();
-        runtime().spawn(async move {
+        let join = runtime().spawn(async move {
             let Ok(_permit) = IMAGE_FETCH_SEMAPHORE.acquire().await else {
                 return;
             };
@@ -177,6 +191,7 @@ impl AsyncImage {
                 let _ = tx.send(texture).await;
             }
         });
+        self.replace_task(Some(join.abort_handle()));
 
         apply_received_texture(
             rx,
