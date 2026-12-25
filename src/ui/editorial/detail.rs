@@ -15,7 +15,7 @@ use crate::api::models::{BaseItemDto, MediaSourceInfo, MediaStream};
 use crate::api::Api;
 use crate::playback::{self, PlaybackManager, PlaybackRequest, TrackPreferences};
 use crate::ui::async_image::AsyncImage;
-use crate::ui::cache::{self, CacheScope};
+use crate::ui::detail::{self, DetailEvent, DetailRenderCache};
 use crate::ui::media::{rounded_image_frame, WatchedIndicator};
 use crate::ui::style;
 use crate::ui::{runtime, set_play_button_content, Navigate, Play};
@@ -72,10 +72,23 @@ struct DetailInner {
     season_strip: gtk::Box,
     season_cards: HashMap<String, gtk::Box>,
     season_indicators: HashMap<String, WatchedIndicator>,
+    render_cache: DetailRenderCache,
     busy: Cell<bool>,
 }
 
 impl DetailInner {
+    fn populate_if_changed(
+        &mut self,
+        api: &Api,
+        item: &BaseItemDto,
+        play_state: &Rc<RefCell<PlayState>>,
+    ) -> bool {
+        if !self.render_cache.should_render_item(item) {
+            return false;
+        }
+        self.populate(api, item, play_state);
+        true
+    }
     fn populate(&mut self, api: &Api, item: &BaseItemDto, play_state: &Rc<RefCell<PlayState>>) {
         self.page.set_item(api, item);
 
@@ -257,6 +270,7 @@ impl DetailInner {
     }
 
     fn clear_season_shelf(&mut self) {
+        self.render_cache.season_shelf = None;
         self.season_cards.clear();
         self.season_indicators.clear();
         self.season_band.set_visible(false);
@@ -686,6 +700,7 @@ impl DetailView {
             season_strip,
             season_cards: HashMap::new(),
             season_indicators: HashMap::new(),
+            render_cache: DetailRenderCache::default(),
             busy: Cell::new(false),
         }));
 
@@ -743,14 +758,18 @@ impl DetailView {
     }
 
     pub fn load(&self, item_id: &str, name: &str) {
-        self.load_internal(item_id, name, false);
+        self.load_internal(item_id, name, false, false);
     }
 
     pub fn load_and_play(&self, item_id: &str, name: &str) {
-        self.load_internal(item_id, name, true);
+        self.load_internal(item_id, name, true, false);
     }
 
-    fn load_internal(&self, item_id: &str, name: &str, autoplay: bool) {
+    pub fn refresh(&self, item_id: &str, name: &str) {
+        self.load_internal(item_id, name, false, true);
+    }
+
+    fn load_internal(&self, item_id: &str, name: &str, autoplay: bool, force_refresh: bool) {
         let load = self.page.begin(&self.api, item_id);
         self.autoplay.set(autoplay);
         let preserve_episode_title = self
@@ -759,41 +778,28 @@ impl DetailView {
             .item
             .as_ref()
             .is_some_and(|item| item.item_type() == "Episode");
-        let previous_season_id = self
-            .play_state
-            .borrow()
-            .item
-            .as_ref()
-            .filter(|item| item.item_type() == "Episode")
-            .and_then(|item| item.season_id.clone());
         let same_item = self.play_state.borrow().item_id == item_id;
         self.play_state.borrow_mut().item_id = item_id.to_string();
 
         {
-            let b = self.inner.borrow();
-            if !preserve_episode_title || !same_item {
+            let mut b = self.inner.borrow_mut();
+            if !same_item {
+                b.render_cache.item = None;
+            }
+            if !force_refresh && (!preserve_episode_title || !same_item) {
                 b.hero_title.clear_logo();
                 b.hero_title.set_text(name);
             }
-            b.play_button.set_sensitive(false);
-            b.resume_button.set_sensitive(false);
-            b.restart_button.set_sensitive(false);
-            b.watched_button.set_sensitive(false);
+            if !same_item || b.render_cache.item.is_none() {
+                b.play_button.set_sensitive(false);
+                b.resume_button.set_sensitive(false);
+                b.restart_button.set_sensitive(false);
+                b.watched_button.set_sensitive(false);
+            }
             b.spinner.start();
         }
 
-        let network_done = Rc::new(Cell::new(false));
-        spawn_detail_cache_load(
-            &self.api,
-            item_id,
-            &self.inner,
-            &self.play_state,
-            &load,
-            &network_done,
-        );
-
         let api = self.api.clone();
-        let api_fetch = api.clone();
         let inner_weak = Rc::downgrade(&self.inner);
         let play_state = self.play_state.clone();
         let autoplay_flag = self.autoplay.clone();
@@ -802,160 +808,74 @@ impl DetailView {
         let play_item = self.play_item.borrow().clone();
         let play_whole_series = self.play_whole_series.clone();
         let playback = self.playback.clone();
-        let item_id = item_id.to_string();
-        let (tx, rx) = bounded(1);
-        runtime().spawn(async move {
-            let result = api_fetch.item(&item_id, crate::api::FIELD_DETAIL).await;
-            let _ = tx.send(result).await;
-        });
+        let current_id = item_id.to_string();
 
-        glib::spawn_future_local(async move {
-            let result = rx.recv().await;
-            if !load.is_current(&api) {
-                return;
-            }
-            network_done.set(true);
-            let Some(inner_rc) = inner_weak.upgrade() else {
-                return;
-            };
-            match result {
-                Ok(Ok(item)) => {
-                    if let Some(scope) = CacheScope::from_session(&api.snapshot()) {
-                        if let Some(id) = item.id.clone().filter(|id| !id.is_empty()) {
-                            let item_to_save = item.clone();
-                            runtime().spawn(async move {
-                                cache::write_json(&scope, "details", &[&id], item_to_save).await;
-                            });
-                        }
-                    }
-
-                    let should_autoplay = {
-                        let mut b = inner_rc.borrow_mut();
-                        b.populate(&api, &item, &play_state);
-                        b.spinner.stop();
-
-                        if item.item_type() == "Episode"
-                            && previous_season_id.as_deref() != item.season_id.as_deref()
-                        {
-                            load_episode_season_shelf(
-                                &api,
-                                &item,
-                                &inner_weak,
-                                open_item,
-                                play_item,
-                                &load,
+        detail::run_detail_load(
+            &self.api,
+            item_id,
+            force_refresh,
+            move |api| load.is_current(api),
+            move |event| {
+                let Some(inner_rc) = inner_weak.upgrade() else {
+                    return;
+                };
+                match event {
+                    DetailEvent::Item {
+                        item,
+                        allow_autoplay,
+                    } => {
+                        let should_autoplay = {
+                            let mut b = inner_rc.borrow_mut();
+                            b.populate_if_changed(&api, &item, &play_state);
+                            if item.item_type() != "Episode" {
+                                b.clear_season_shelf();
+                            }
+                            b.spinner.stop();
+                            allow_autoplay && autoplay_flag.replace(false)
+                        };
+                        if should_autoplay {
+                            trigger_play(
+                                api.clone(),
+                                playback.clone(),
+                                inner_weak.clone(),
+                                play_state.clone(),
+                                on_error.clone(),
+                                false,
+                                play_whole_series.get(),
                             );
-                        } else if item.item_type() != "Episode" {
-                            b.clear_season_shelf();
                         }
-                        autoplay_flag.replace(false)
-                    };
-
-                    if should_autoplay {
-                        trigger_play(
-                            api,
-                            playback,
-                            inner_weak,
-                            play_state,
-                            on_error,
-                            false,
-                            play_whole_series.get(),
-                        );
+                    }
+                    DetailEvent::SeasonEpisodes(mut shelf) => {
+                        detail::sort_shelf(&mut shelf);
+                        let mut b = inner_rc.borrow_mut();
+                        if b.render_cache
+                            .should_render_season(&shelf.season_id, &shelf.episodes)
+                        {
+                            b.populate_season(
+                                &api,
+                                &current_id,
+                                shelf.season_name.as_deref(),
+                                shelf.episodes,
+                                open_item.clone(),
+                                play_item.clone(),
+                            );
+                        } else {
+                            b.highlight_season_card(&current_id);
+                        }
+                    }
+                    DetailEvent::Done => {
+                        autoplay_flag.set(false);
+                        inner_rc.borrow().spinner.stop();
+                    }
+                    DetailEvent::Error(e) => {
+                        autoplay_flag.set(false);
+                        inner_rc.borrow().spinner.stop();
+                        eprintln!("detail load error: {e}");
                     }
                 }
-                Ok(Err(e)) => {
-                    inner_rc.borrow().spinner.stop();
-                    eprintln!("detail load error: {e}");
-                }
-                Err(_) => {
-                    inner_rc.borrow().spinner.stop();
-                }
-            }
-        });
+            },
+        );
     }
-}
-
-fn spawn_detail_cache_load(
-    api: &Api,
-    item_id: &str,
-    inner: &Rc<RefCell<DetailInner>>,
-    play_state: &Rc<RefCell<PlayState>>,
-    load: &super::media_page::PageLoad,
-    network_done: &Rc<Cell<bool>>,
-) {
-    let Some(scope) = CacheScope::from_session(&api.snapshot()) else {
-        return;
-    };
-    let cache_item_id = item_id.to_string();
-    let (tx, rx) = bounded(1);
-    runtime().spawn(async move {
-        let cached: Option<BaseItemDto> =
-            cache::read_json(&scope, "details", &[&cache_item_id]).await;
-        let _ = tx.send(cached).await;
-    });
-
-    let api = api.clone();
-    let inner_weak = Rc::downgrade(inner);
-    let play_state = play_state.clone();
-    let load = load.clone();
-    let network_done = network_done.clone();
-    glib::spawn_future_local(async move {
-        let Ok(Some(item)) = rx.recv().await else {
-            return;
-        };
-        if network_done.get() || !load.is_current(&api) {
-            return;
-        }
-        let Some(inner_rc) = inner_weak.upgrade() else {
-            return;
-        };
-        let mut detail = inner_rc.borrow_mut();
-        detail.populate(&api, &item, &play_state);
-        detail.spinner.stop();
-    });
-}
-
-fn load_episode_season_shelf(
-    api: &Api,
-    item: &BaseItemDto,
-    inner_weak: &InnerWeak,
-    open_item: Option<Navigate>,
-    play_item: Option<Play>,
-    load: &super::media_page::PageLoad,
-) {
-    let (Some(series_id), Some(season_id)) = (item.series_id.clone(), item.season_id.clone())
-    else {
-        return;
-    };
-    let season_name = item.season_name.clone();
-    let current_id = item.id.clone().unwrap_or_default();
-    let shelf_api = api.clone();
-    let shelf_detail_api = api.clone();
-    let shelf_inner = inner_weak.clone();
-    let shelf_load = load.clone();
-    let (shelf_tx, shelf_rx) = bounded(1);
-    runtime().spawn(async move {
-        let result = shelf_api.episodes(&series_id, Some(&season_id)).await;
-        let _ = shelf_tx.send(result).await;
-    });
-    glib::spawn_future_local(async move {
-        let Ok(Ok(episodes)) = shelf_rx.recv().await else {
-            return;
-        };
-        if !shelf_load.is_current(&shelf_detail_api) {
-            return;
-        }
-        if let Some(detail) = shelf_inner.upgrade() {
-            detail.borrow_mut().populate_season(
-                &shelf_detail_api,
-                &current_id,
-                season_name.as_deref(),
-                episodes,
-                open_item,
-                play_item,
-            );
-        }
-    });
 }
 
 fn hero_subtitle(item: &BaseItemDto) -> String {
@@ -1371,16 +1291,12 @@ fn wire_detail_actions(
             let api_request = api.clone();
             let (tx, rx) = bounded(1);
             runtime().spawn(async move {
-                let result = async {
-                    if api_request.generation() != generation {
-                        anyhow::bail!("session changed");
-                    }
-                    api_request.mark_watched(&item_id, !watched).await?;
-                    if api_request.generation() != generation {
-                        anyhow::bail!("session changed");
-                    }
-                    api_request.item(&item_id, crate::api::FIELD_DETAIL).await
-                }
+                let result = crate::ui::detail::toggle_watched_and_fetch_detail(
+                    &api_request,
+                    generation,
+                    &item_id,
+                    !watched,
+                )
                 .await;
                 let _ = tx.send((item_id, result)).await;
             });
@@ -1400,7 +1316,9 @@ fn wire_detail_actions(
                 };
                 match result {
                     Ok(item) => {
-                        inner_rc.borrow_mut().populate(&api, &item, &play_state);
+                        inner_rc
+                            .borrow_mut()
+                            .populate_if_changed(&api, &item, &play_state);
                     }
                     Err(error) => {
                         inner_rc.borrow().watched_button.set_sensitive(true);
@@ -1503,31 +1421,6 @@ fn trigger_play(
             }
         }
     });
-}
-
-pub async fn refresh_cached_details(api: &Api) {
-    let (session, generation) = api.snapshot_with_generation();
-    let Some(scope) = CacheScope::from_session(&session) else {
-        return;
-    };
-    let item_ids: Vec<String> = cache::list_json::<BaseItemDto>(&scope, "details")
-        .await
-        .into_iter()
-        .filter_map(|item| item.id)
-        .filter(|id| !id.is_empty())
-        .collect();
-
-    for item_id in item_ids {
-        if api.generation() != generation {
-            break;
-        }
-        if let Ok(item) = api.item(&item_id, crate::api::FIELD_DETAIL).await {
-            if api.generation() != generation {
-                break;
-            }
-            cache::write_json(&scope, "details", &[&item_id], item).await;
-        }
-    }
 }
 
 #[cfg(test)]

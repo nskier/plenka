@@ -158,6 +158,17 @@ impl PlaybackManager {
         false
     }
 
+    /// Non-blocking check for whether mpv playback is starting or currently running.
+    pub fn is_active_sync(&self) -> bool {
+        match self.inner.try_lock() {
+            Ok(state) => state
+                .active
+                .as_ref()
+                .is_some_and(|active| !*active.finished_rx.borrow()),
+            Err(_) => true,
+        }
+    }
+
     fn begin_startup(&self) -> (u64, watch::Receiver<bool>) {
         let mut startup = self.startup.lock().unwrap();
         startup.generation = startup.generation.wrapping_add(1);
@@ -576,6 +587,7 @@ mod tests {
         api.set_session(session);
 
         let manager = PlaybackManager::new();
+        assert!(!manager.is_active_sync());
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -601,6 +613,7 @@ mod tests {
             .await
             .unwrap();
         assert!(manager.is_active().await);
+        assert!(manager.is_active_sync());
         assert!(dir1.exists());
 
         // Starting playback 2 must stop playback 1, report Stopped, and clean dir1.
@@ -630,6 +643,7 @@ mod tests {
 
         manager.stop().await;
         assert!(!manager.is_active().await);
+        assert!(!manager.is_active_sync());
         assert!(
             !dir2.exists(),
             "second playback resources must be cleaned up on stop"
@@ -666,6 +680,7 @@ mod tests {
         api.set_session(session);
 
         let manager = PlaybackManager::new();
+        assert!(!manager.is_active_sync());
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -694,6 +709,7 @@ mod tests {
 
         manager.stop().await;
         assert!(!manager.is_active().await);
+        assert!(!manager.is_active_sync());
         assert!(!dir.exists());
 
         let seen = reports.await.unwrap();

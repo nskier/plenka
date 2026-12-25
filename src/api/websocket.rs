@@ -6,6 +6,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
+use super::models::UserDataDto;
 use super::{Api, Session};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -26,6 +27,14 @@ enum WsOutcome {
 
 enum ParsedWsMessage {
     ContentChanged,
+    UserDataChanged {
+        user_id: Option<String>,
+        updates: Vec<(String, UserDataDto)>,
+    },
+    LibraryChanged {
+        removed: Vec<String>,
+        has_delta: bool,
+    },
     ForceKeepAlive(Duration),
     KeepAlive,
     Other,
@@ -182,6 +191,16 @@ impl Api {
                             ParsedWsMessage::ContentChanged => {
                                 self.emit_content_changed_if_current(generation);
                             }
+                            ParsedWsMessage::UserDataChanged { user_id, updates } => {
+                                self.emit_user_data_changed_if_current(
+                                    generation, user_id, updates,
+                                );
+                            }
+                            ParsedWsMessage::LibraryChanged { removed, has_delta } => {
+                                self.emit_library_changed_if_current(
+                                    generation, removed, has_delta,
+                                );
+                            }
                             ParsedWsMessage::ForceKeepAlive(interval) => {
                                 keepalive_interval = Some(interval);
                                 next_keepalive = Some(Instant::now() + interval);
@@ -256,14 +275,83 @@ fn build_websocket_request(
     Ok(request)
 }
 
+fn json_string_array(val: Option<&serde_json::Value>) -> Option<Vec<String>> {
+    val?.as_array().map(|arr| {
+        arr.iter()
+            .filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string))
+            .collect()
+    })
+}
+
 fn parse_websocket_message(message: &str) -> ParsedWsMessage {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(message) else {
         return ParsedWsMessage::Other;
     };
+    let data = value.get("Data");
     match value.get("MessageType").and_then(|kind| kind.as_str()) {
-        Some(
-            "UserDataChanged" | "LibraryChanged" | "ItemAdded" | "ItemRemoved" | "ItemUpdated",
-        ) => ParsedWsMessage::ContentChanged,
+        Some("UserDataChanged") => {
+            let user_id = data
+                .and_then(|d| d.get("UserId"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let updates: Vec<(String, UserDataDto)> = data
+                .and_then(|d| d.get("UserDataList"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|entry| {
+                            let id = entry
+                                .get("ItemId")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())?
+                                .to_string();
+                            let ud = serde_json::from_value::<UserDataDto>(entry.clone()).ok()?;
+                            Some((id, ud))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if updates.is_empty() {
+                ParsedWsMessage::ContentChanged
+            } else {
+                ParsedWsMessage::UserDataChanged { user_id, updates }
+            }
+        }
+        Some("LibraryChanged") => {
+            let added = json_string_array(data.and_then(|d| d.get("ItemsAdded")));
+            let updated = json_string_array(data.and_then(|d| d.get("ItemsUpdated")));
+            let removed = json_string_array(data.and_then(|d| d.get("ItemsRemoved")));
+            if added.is_none() && updated.is_none() && removed.is_none() {
+                ParsedWsMessage::ContentChanged
+            } else {
+                let removed = removed.unwrap_or_default();
+                let has_delta =
+                    added.is_some_and(|v| !v.is_empty()) || updated.is_some_and(|v| !v.is_empty());
+                if removed.is_empty() && !has_delta {
+                    ParsedWsMessage::Other
+                } else {
+                    ParsedWsMessage::LibraryChanged { removed, has_delta }
+                }
+            }
+        }
+        Some("ItemRemoved") => {
+            let id = data
+                .and_then(|d| d.as_str().or_else(|| d.get("Id").and_then(|v| v.as_str())))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            match id {
+                Some(id) => ParsedWsMessage::LibraryChanged {
+                    removed: vec![id],
+                    has_delta: false,
+                },
+                None => ParsedWsMessage::ContentChanged,
+            }
+        }
+        Some("ItemAdded" | "ItemUpdated") => ParsedWsMessage::LibraryChanged {
+            removed: Vec::new(),
+            has_delta: true,
+        },
         Some("ForceKeepAlive") => {
             let secs = value
                 .get("Data")
@@ -310,6 +398,8 @@ mod websocket_contract_tests {
         matches!(
             parse_websocket_message(message),
             ParsedWsMessage::ContentChanged
+                | ParsedWsMessage::UserDataChanged { .. }
+                | ParsedWsMessage::LibraryChanged { .. }
         )
     }
 
@@ -318,8 +408,22 @@ mod websocket_contract_tests {
         assert!(websocket_message_changes_content(
             r#"{"MessageType":"UserDataChanged","Data":{}}"#
         ));
+        assert!(matches!(
+            parse_websocket_message(
+                r#"{"MessageType":"UserDataChanged","Data":{"UserId":"u1","UserDataList":[{"ItemId":"m1","Played":true}]}}"#
+            ),
+            ParsedWsMessage::UserDataChanged { ref user_id, ref updates }
+                if user_id.as_deref() == Some("u1") && updates.len() == 1 && updates[0].0 == "m1" && updates[0].1.played == Some(true)
+        ));
         assert!(websocket_message_changes_content(
             r#"{"MessageType":"LibraryChanged","Data":{}}"#
+        ));
+        assert!(matches!(
+            parse_websocket_message(
+                r#"{"MessageType":"LibraryChanged","Data":{"ItemsAdded":[],"ItemsUpdated":[],"ItemsRemoved":["m1"]}}"#
+            ),
+            ParsedWsMessage::LibraryChanged { ref removed, has_delta: false }
+                if removed == &["m1"]
         ));
         assert!(!websocket_message_changes_content(
             r#"{"MessageType":"ForceKeepAlive","Data":30}"#
@@ -386,7 +490,7 @@ mod websocket_contract_tests {
         ));
         assert!(matches!(
             events.recv().await,
-            Some(ApiEvent::ContentChanged)
+            Some(ApiEvent::ContentChanged { .. })
         ));
         server.await.unwrap();
     }
@@ -493,7 +597,7 @@ mod websocket_contract_tests {
             ));
             assert!(matches!(
                 events.recv().await,
-                Some(ApiEvent::ContentChanged)
+                Some(ApiEvent::ContentChanged { .. })
             ));
 
             // Dropping events receiver stops websocket_sync_loop cleanly.

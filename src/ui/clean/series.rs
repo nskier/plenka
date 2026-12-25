@@ -13,11 +13,11 @@ use super::media_page::{
     MediaPage, PageLayout,
 };
 use super::season::{CompactThumbnails, EpisodeRowMedia};
-use crate::api::models::BaseItemDto;
-use crate::api::{Api, Session};
+use crate::api::models::{items_content_eq, BaseItemDto};
+use crate::api::Api;
 use crate::ui::async_image::AsyncImage;
-use crate::ui::cache::{self, CacheScope};
 use crate::ui::media::{fully_watched, season_fully_watched, WatchedIndicator};
+use crate::ui::series::{SeriesBundle, SeriesEvent};
 use crate::ui::{card, runtime, set_play_button_content, Navigate, Play};
 
 pub struct SeriesView {
@@ -55,6 +55,9 @@ struct SeriesInner {
     seasons_state: RefCell<Vec<BaseItemDto>>,
     episode_state: RefCell<Vec<BaseItemDto>>,
     active_season_episodes: RefCell<Vec<String>>,
+    selected_season: RefCell<Option<String>>,
+    rendered_bundle: RefCell<Option<SeriesBundle>>,
+    rendered_season_episodes: RefCell<Option<(String, Vec<BaseItemDto>)>>,
 }
 
 impl Drop for SeriesInner {
@@ -66,14 +69,6 @@ impl Drop for SeriesInner {
             handle.abort();
         }
     }
-}
-
-#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
-struct SeriesCache {
-    series: BaseItemDto,
-    seasons: Vec<BaseItemDto>,
-    next_up: Vec<BaseItemDto>,
-    episodes: HashMap<String, Vec<BaseItemDto>>,
 }
 
 fn section_heading(text: &str) -> gtk::Label {
@@ -135,11 +130,8 @@ pub(super) fn configure_watched_button_with_change(
         let api_task = api.clone();
         let id = id.clone();
         runtime().spawn(async move {
-            let result = if api_task.generation() != generation {
-                Err(anyhow::anyhow!("session changed"))
-            } else {
-                api_task.mark_watched(&id, next).await
-            };
+            let result =
+                crate::ui::series::mark_watched_with_cache(&api_task, generation, &id, next).await;
             let _ = tx.send(result).await;
         });
 
@@ -321,6 +313,9 @@ impl SeriesView {
             seasons_state: RefCell::new(Vec::new()),
             episode_state: RefCell::new(Vec::new()),
             active_season_episodes: RefCell::new(Vec::new()),
+            selected_season: RefCell::new(None),
+            rendered_bundle: RefCell::new(None),
+            rendered_season_episodes: RefCell::new(None),
         });
 
         let weak = Rc::downgrade(&inner);
@@ -372,6 +367,9 @@ impl SeriesView {
             self.inner.season_indicators.borrow_mut().clear();
             self.inner.episode_indicators.borrow_mut().clear();
             self.inner.active_season_episodes.borrow_mut().clear();
+            *self.inner.selected_season.borrow_mut() = None;
+            *self.inner.rendered_bundle.borrow_mut() = None;
+            *self.inner.rendered_season_episodes.borrow_mut() = None;
             self.inner.episodes_summary.set_text("");
             self.inner.status.set_text("Loading series…");
             for child in crate::ui::children(&self.inner.seasons) {
@@ -384,97 +382,104 @@ impl SeriesView {
             self.inner.watched.set_visible(false);
         }
 
-        let api = self.inner.api.clone();
-        let session = api.snapshot();
-        let id = series_id.to_string();
-        let (tx, rx) = bounded(1);
-        let join = runtime().spawn(async move {
-            let result = fetch_series_data(&api, &session, &id, !preserve_episode_content).await;
-            let _ = tx.send(result).await;
-        });
-        *self.inner.series_abort.borrow_mut() = Some(join.abort_handle());
+        let (rx, abort) = crate::ui::series::spawn_series_load(
+            &self.inner.api,
+            series_id,
+            preserve_episode_content,
+        );
+        *self.inner.series_abort.borrow_mut() = Some(abort);
 
         let inner_weak = Rc::downgrade(&self.inner);
         let id = series_id.to_string();
         glib::spawn_future_local(async move {
-            let Ok(result) = rx.recv().await else {
-                return;
-            };
-            let Some(inner) = inner_weak.upgrade() else {
-                return;
-            };
-            if !load.is_current(&inner.api) {
-                return;
-            }
-            inner.loaded_once.set(true);
-            let cache = match result {
-                Ok(value) => value,
-                Err(_) => {
-                    inner.autoplay.set(false);
-                    inner
-                        .status
-                        .set_text("Could not load this series. Reopen the page to retry.");
+            while let Ok(event) = rx.recv().await {
+                let Some(inner) = inner_weak.upgrade() else {
+                    return;
+                };
+                if !load.is_current(&inner.api) {
                     return;
                 }
-            };
-            inner.apply_loaded_series(&id, cache, preserve_episode_content, &load, &inner_weak);
+                match event {
+                    SeriesEvent::Preview(series) => {
+                        if inner.rendered_bundle.borrow().is_none() {
+                            inner.apply_header_preview(&series);
+                        }
+                    }
+                    SeriesEvent::Bundle(bundle) => {
+                        inner.loaded_once.set(true);
+                        if inner
+                            .rendered_bundle
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|cur| cur.content_eq(&bundle))
+                        {
+                            continue;
+                        }
+                        let (had_bundle, seasons_same) = {
+                            let prev = inner.rendered_bundle.borrow();
+                            match prev.as_ref() {
+                                Some(cur) => {
+                                    (true, items_content_eq(&cur.seasons, &bundle.seasons))
+                                }
+                                None => (false, false),
+                            }
+                        };
+                        *inner.rendered_bundle.borrow_mut() = Some(bundle.clone());
+                        let keep_seasons = (preserve_episode_content || had_bundle) && seasons_same;
+                        let selected = inner.selected_season.borrow().clone();
+                        let selected_eps = selected
+                            .as_deref()
+                            .and_then(|sid| bundle.episodes.get(sid).cloned());
+                        inner.apply_loaded_series(&id, bundle, keep_seasons, &load, &inner_weak);
+                        if keep_seasons {
+                            if let (Some(sid), Some(eps)) = (selected, selected_eps) {
+                                inner.render_episodes(&sid, eps, &inner_weak);
+                            }
+                        }
+                    }
+                    SeriesEvent::Done => {}
+                    SeriesEvent::Error => {
+                        inner.loaded_once.set(true);
+                        inner.autoplay.set(false);
+                        if inner.rendered_bundle.borrow().is_none() {
+                            inner
+                                .status
+                                .set_text("Could not load this series. Reopen the page to retry.");
+                        }
+                    }
+                }
+            }
         });
     }
 }
 
-async fn fetch_series_data(
-    api: &Api,
-    session: &Session,
-    id: &str,
-    use_cache: bool,
-) -> anyhow::Result<SeriesCache> {
-    let scope = CacheScope::from_session(session);
-    if use_cache {
-        if let Some(scope) = scope.as_ref() {
-            if let Some(mut cache) = cache::read_json::<SeriesCache>(scope, "series", &[id]).await {
-                if cache.episodes.len() < cache.seasons.len() || cache.episodes.is_empty() {
-                    let episodes = api.episodes(id, None).await?;
-                    cache.episodes = episodes_by_season(episodes);
-                    cache::write_json(scope, "series", &[id], cache.clone()).await;
-                }
-                return Ok(cache);
-            }
-        }
-    }
-
-    let (series, seasons, next_up, episodes) = tokio::try_join!(
-        api.item(id, crate::api::FIELD_DETAIL),
-        api.seasons(id),
-        api.next_up(100),
-        api.episodes(id, None),
-    )?;
-    let cache = SeriesCache {
-        series,
-        seasons,
-        next_up,
-        episodes: episodes_by_season(episodes),
-    };
-    if let Some(scope) = scope.as_ref() {
-        cache::write_json(scope, "series", &[id], cache.clone()).await;
-    }
-    Ok(cache)
-}
-
 impl SeriesInner {
+    fn apply_header_preview(&self, series: &BaseItemDto) {
+        self.page.set_item(&self.api, series);
+        if let Some(id) = series.id.as_deref().filter(|id| !id.is_empty()) {
+            self.poster
+                .load_item_image(&self.api, id, "Primary", series.image_tag("Primary"), 480);
+        }
+        self.title
+            .set_text(series.name.as_deref().unwrap_or_default());
+        let overview_text = series.overview.as_deref().unwrap_or("").trim();
+        self.overview.set_text(overview_text);
+        self.overview_clamp.set_visible(!overview_text.is_empty());
+    }
+
     fn apply_loaded_series(
         &self,
         series_id: &str,
-        cache: SeriesCache,
+        cache: SeriesBundle,
         preserve_episode_content: bool,
         load: &super::media_page::PageLoad,
         self_weak: &Weak<SeriesInner>,
     ) {
-        let SeriesCache {
+        let SeriesBundle {
             series,
             seasons,
             next_up,
             episodes: cached_episodes,
-            ..
         } = cache;
 
         self.page.set_item(&self.api, &series);
@@ -516,7 +521,14 @@ impl SeriesInner {
         if preserve_episode_content {
             return;
         }
-        let next_season_id = next.and_then(|ep| ep.parent_id.clone());
+        self.season_indicators.borrow_mut().clear();
+        for child in crate::ui::children(&self.seasons) {
+            self.seasons.remove(&child);
+        }
+        let next_season_id =
+            self.selected_season.borrow().clone().or_else(|| {
+                next.and_then(|ep| ep.season_id.clone().or_else(|| ep.parent_id.clone()))
+            });
         self.populate_season_buttons(
             series_id,
             seasons,
@@ -779,48 +791,30 @@ impl SeriesInner {
         if let Some(handle) = self.season_abort.borrow_mut().take() {
             handle.abort();
         }
-        self.compact_thumbs.clear();
-        self.episode_indicators.borrow_mut().clear();
-        for child in crate::ui::children(&self.episodes) {
-            self.episodes.remove(&child);
+        let same_season = self
+            .rendered_season_episodes
+            .borrow()
+            .as_ref()
+            .is_some_and(|(sid, _)| sid == season_id);
+        *self.selected_season.borrow_mut() = Some(season_id.to_string());
+        if !same_season {
+            *self.rendered_season_episodes.borrow_mut() = None;
+            self.compact_thumbs.clear();
+            self.episode_indicators.borrow_mut().clear();
+            for child in crate::ui::children(&self.episodes) {
+                self.episodes.remove(&child);
+            }
+            self.status.set_text("Loading episodes…");
+            self.status.set_visible(true);
         }
-        self.status.set_text("Loading episodes…");
-        self.status.set_visible(true);
 
-        let api_task = self.api.clone();
-        let session = api_task.snapshot();
-        let id = series_id.to_string();
-        let season_id = season_id.to_string();
-        let (tx, rx) = bounded(1);
-        let join = runtime().spawn(async move {
-            let scope = CacheScope::from_session(&session);
-            let cached = if let Some(scope) = scope.as_ref() {
-                cache::read_json::<SeriesCache>(scope, "series", &[&id])
-                    .await
-                    .and_then(|cached| cached.episodes.get(&season_id).cloned())
-            } else {
-                None
-            };
-            let result = if let Some(items) = cached {
-                Ok(items)
-            } else {
-                let res = api_task.episodes(&id, Some(&season_id)).await;
-                if let (Ok(items), Some(scope)) = (&res, scope.as_ref()) {
-                    if let Some(mut cached) =
-                        cache::read_json::<SeriesCache>(scope, "series", &[&id]).await
-                    {
-                        cached.episodes.insert(season_id.clone(), items.clone());
-                        cache::write_json(scope, "series", &[&id], cached).await;
-                    }
-                }
-                res
-            };
-            let _ = tx.send(result).await;
-        });
-        *self.season_abort.borrow_mut() = Some(join.abort_handle());
+        let (rx, abort) =
+            crate::ui::series::spawn_season_episodes_load(&self.api, series_id, season_id);
+        *self.season_abort.borrow_mut() = Some(abort);
 
         let weak = self_weak.clone();
         let load = load.clone();
+        let season_id = season_id.to_string();
         glib::spawn_future_local(async move {
             let Ok(result) = rx.recv().await else {
                 return;
@@ -832,7 +826,7 @@ impl SeriesInner {
                 return;
             }
             match result {
-                Ok(items) => inner.render_episodes(items, &weak),
+                Ok(items) => inner.render_episodes(&season_id, items, &weak),
                 Err(_) => inner
                     .status
                     .set_text("Could not load episodes. Select another season and try again."),
@@ -840,8 +834,27 @@ impl SeriesInner {
         });
     }
 
-    fn render_episodes(&self, mut items: Vec<BaseItemDto>, self_weak: &Weak<SeriesInner>) {
+    fn render_episodes(
+        &self,
+        season_id: &str,
+        mut items: Vec<BaseItemDto>,
+        self_weak: &Weak<SeriesInner>,
+    ) {
         items.sort_by_key(|episode| episode.index_number.unwrap_or(0));
+        if self
+            .rendered_season_episodes
+            .borrow()
+            .as_ref()
+            .is_some_and(|(sid, cur)| sid == season_id && items_content_eq(cur, &items))
+        {
+            return;
+        }
+        *self.rendered_season_episodes.borrow_mut() = Some((season_id.to_string(), items.clone()));
+        self.compact_thumbs.clear();
+        self.episode_indicators.borrow_mut().clear();
+        for child in crate::ui::children(&self.episodes) {
+            self.episodes.remove(&child);
+        }
         self.status.set_text("No episodes available.");
         self.status.set_visible(items.is_empty());
         self.episodes.set_visible(!items.is_empty());
@@ -993,67 +1006,6 @@ fn pick_fallback_episode(mut episodes: Vec<BaseItemDto>) -> Option<(BaseItemDto,
         .cloned()
         .map(|episode| (episode, false))
         .or_else(|| episodes.into_iter().next().map(|episode| (episode, true)))
-}
-
-pub async fn refresh_cached_series(api: &Api) {
-    let (session, generation) = api.snapshot_with_generation();
-    let Some(scope) = CacheScope::from_session(&session) else {
-        return;
-    };
-    let cached_ids: Vec<String> = cache::list_json::<SeriesCache>(&scope, "series")
-        .await
-        .into_iter()
-        .filter_map(|cache| cache.series.id)
-        .filter(|id| !id.is_empty())
-        .collect();
-
-    if cached_ids.is_empty() || api.generation() != generation {
-        return;
-    }
-    let Ok(next_up) = api.next_up(100).await else {
-        return;
-    };
-    for id in cached_ids {
-        if api.generation() != generation {
-            break;
-        }
-        let result = tokio::try_join!(
-            api.item(&id, crate::api::FIELD_DETAIL),
-            api.seasons(&id),
-            api.episodes(&id, None),
-        );
-        let Ok((series, seasons, episodes)) = result else {
-            continue;
-        };
-        if api.generation() != generation {
-            break;
-        }
-        let next_up = next_up
-            .iter()
-            .filter(|episode| episode.series_id.as_deref() == Some(&id))
-            .cloned()
-            .collect();
-        let cache = SeriesCache {
-            series,
-            seasons,
-            next_up,
-            episodes: episodes_by_season(episodes),
-        };
-        cache::write_json(&scope, "series", &[&id], cache).await;
-    }
-}
-
-fn episodes_by_season(episodes: Vec<BaseItemDto>) -> HashMap<String, Vec<BaseItemDto>> {
-    let mut grouped = HashMap::new();
-    for episode in episodes {
-        if let Some(season_id) = episode.parent_id.clone().filter(|id| !id.is_empty()) {
-            grouped
-                .entry(season_id)
-                .or_insert_with(Vec::new)
-                .push(episode);
-        }
-    }
-    grouped
 }
 
 #[cfg(test)]

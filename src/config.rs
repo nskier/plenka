@@ -266,11 +266,22 @@ pub fn enforce_cache_limit(limit_mb: u32) {
             return;
         }
     }
-    enforce_cache_limit_in(&dir, limit_mb);
+    crate::ui::cache::enforce_tracked_cache_limit_in(&dir, limit_mb);
     *guard = Some((dir, limit_mb, Instant::now()));
 }
 
-fn enforce_cache_limit_in(dir: &Path, limit_mb: u32) {
+pub(crate) fn is_protected_cache_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    name.starts_with(".tmp.")
+        || name.ends_with(".sqlite3")
+        || name.ends_with(".sqlite3-wal")
+        || name.ends_with(".sqlite3-shm")
+        || name.ends_with(".sqlite3-journal")
+}
+
+pub(crate) fn enforce_cache_limit_in(dir: &Path, limit_mb: u32) {
     let limit = u64::from(limit_mb) * 1024 * 1024;
     let mut files = Vec::new();
     collect_cache_files(dir, &mut files);
@@ -289,7 +300,7 @@ fn enforce_cache_limit_in(dir: &Path, limit_mb: u32) {
     }
 }
 
-fn collect_cache_files(dir: &Path, files: &mut Vec<(PathBuf, u64, SystemTime)>) {
+pub(crate) fn collect_cache_files(dir: &Path, files: &mut Vec<(PathBuf, u64, SystemTime)>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -300,7 +311,7 @@ fn collect_cache_files(dir: &Path, files: &mut Vec<(PathBuf, u64, SystemTime)>) 
         };
         if metadata.is_dir() {
             collect_cache_files(&path, files);
-        } else if metadata.is_file() {
+        } else if metadata.is_file() && !is_protected_cache_file(&path) {
             files.push((
                 path,
                 metadata.len(),

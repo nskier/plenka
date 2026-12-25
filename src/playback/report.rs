@@ -474,6 +474,7 @@ pub async fn report_loop(mut ctx: ReportContext) {
         .expect("initial entry must exist");
     let initial_resume_ticks = initial_entry.options.resume_ticks.take();
     let mut opts = initial_entry.options.clone();
+    let mut played_ids = vec![opts.item_id.clone()];
     let mut media_source_id = initial_entry.decision.media_source.id.clone();
     let mut position = initial_resume_ticks.unwrap_or(0) as f64 / 10_000_000.0;
     let mut paused = false;
@@ -616,6 +617,9 @@ pub async fn report_loop(mut ctx: ReportContext) {
                         active = true;
                         let resume_ticks = entry.options.resume_ticks.take();
                         opts = entry.options.clone();
+                        if !played_ids.contains(&opts.item_id) {
+                            played_ids.push(opts.item_id.clone());
+                        }
                         media_source_id = entry.decision.media_source.id.clone();
                         position = resume_ticks.unwrap_or(0) as f64 / 10_000_000.0;
                         paused = false;
@@ -740,7 +744,8 @@ pub async fn report_loop(mut ctx: ReportContext) {
         )
     });
     reporter.finish(final_stopped).await;
-    ctx.api.emit_content_changed_if_current(ctx.generation);
+    ctx.api
+        .emit_content_changed_for_items_if_current(ctx.generation, played_ids);
 
     drop(ctx.trickplay_buffers);
     drop(ctx.resources);
@@ -991,7 +996,7 @@ mod tests {
 
         assert!(matches!(
             api_events.try_recv(),
-            Ok(ApiEvent::ContentChanged)
+            Ok(ApiEvent::ContentChanged { .. })
         ));
     }
 
