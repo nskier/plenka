@@ -282,7 +282,9 @@ pub fn spawn_mpv(
 
 /// Poll until the mpv socket accepts connections, failing fast if mpv exits.
 pub async fn wait_for_socket(path: &Path, child: &mut tokio::process::Child) -> Result<UnixStream> {
-    for _ in 0..100 {
+    let start = tokio::time::Instant::now();
+    let deadline = start + Duration::from_secs(10);
+    loop {
         if let Ok(stream) = UnixStream::connect(path).await {
             return Ok(stream);
         }
@@ -291,7 +293,19 @@ pub async fn wait_for_socket(path: &Path, child: &mut tokio::process::Child) -> 
                 "mpv exited before opening its IPC socket ({status})"
             ));
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let elapsed = now.saturating_duration_since(start);
+        let interval = if elapsed < Duration::from_millis(250) {
+            Duration::from_millis(10)
+        } else if elapsed < Duration::from_secs(1) {
+            Duration::from_millis(20)
+        } else {
+            Duration::from_millis(50)
+        };
+        tokio::time::sleep(interval.min(deadline - now)).await;
     }
     Err(anyhow!("mpv did not open its IPC socket"))
 }
@@ -315,6 +329,7 @@ mod tests {
             play_method: PLAY_DIRECT_STREAM.into(),
             play_session_id: Some("play-session".into()),
             trickplay: None,
+            trickplay_pending: false,
         }
     }
 
@@ -521,11 +536,37 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn wait_for_socket_attaches_quickly_once_socket_appears() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("plenka-fast-{}-{unique}.sock", std::process::id()));
+        let mut child = Command::new("sleep").arg("10").spawn().unwrap();
+        let bind_path = path.clone();
+        let (bound_tx, bound_rx) = tokio::sync::oneshot::channel();
+        let binder = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            let listener = tokio::net::UnixListener::bind(&bind_path).unwrap();
+            let _ = bound_tx.send(std::time::Instant::now());
+            let _ = listener.accept().await;
+        });
+
+        let stream = wait_for_socket(&path, &mut child).await.unwrap();
+        let delay = std::time::Instant::now().saturating_duration_since(bound_rx.await.unwrap());
+        drop(stream);
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        let _ = binder.await;
+        let _ = std::fs::remove_file(&path);
+        assert!(delay < Duration::from_millis(25), "attached in {delay:?}");
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn trickplay_memfds_are_inherited_only_when_configured_for_mpv() {
-        use std::os::fd::AsRawFd;
-
         let buffers = crate::playback::trickplay::create_trickplay_buffers()
             .unwrap()
             .unwrap();
@@ -577,7 +618,7 @@ mod tests {
             "configured child did not inherit memfd"
         );
         // Verify parent descriptors still keep FD_CLOEXEC.
-        for fd in [buffers.files[0].as_raw_fd(), buffers.files[1].as_raw_fd()] {
+        for fd in buffers.raw_fds() {
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
             assert_ne!(flags & libc::FD_CLOEXEC, 0);
         }

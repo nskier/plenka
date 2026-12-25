@@ -6,13 +6,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use bytes::Bytes;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 use crate::api::models::{BaseItemDto, UserDataDto, LIBRARY_BROWSE_ITEM_TYPES};
 use crate::api::{Api, ItemsQuery, Session, FIELD_LIBRARY_SYNC};
 use crate::config::{
     cache_dir, cache_key, collect_cache_files, enforce_cache_limit, is_protected_cache_file,
-    StoredConfig,
+    DEFAULT_CACHE_SIZE_MB,
 };
 use crate::ui::runtime;
 
@@ -26,7 +27,8 @@ const LIBRARY_SYNC_MAX_PAGES: u32 = 200;
 pub const BACKGROUND_SYNC_DELAY: Duration = Duration::from_secs(2);
 const BACKGROUND_SYNC_MAX_PAGES: u32 = 10;
 
-/// Account/server identity that isolates disk cache entries across logins.
+/// Account/server identity that isolates disk and in-memory cache entries
+/// across logins.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CacheScope {
     pub server_url: String,
@@ -80,6 +82,17 @@ impl CacheScope {
 }
 
 static NEXT_CACHE_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+static CACHE_SIZE_MB: AtomicU32 = AtomicU32::new(DEFAULT_CACHE_SIZE_MB);
+
+/// Store the active disk cache size budget (in MiB) in memory so cache writes
+/// never need to re-read and parse `config.json`.
+pub fn set_cache_size_mb(limit_mb: u32) {
+    CACHE_SIZE_MB.store(limit_mb, Ordering::Release);
+}
+
+pub fn cache_size_mb() -> u32 {
+    CACHE_SIZE_MB.load(Ordering::Acquire)
+}
 
 fn write_atomic_with_store(
     path: &Path,
@@ -107,19 +120,32 @@ fn write_atomic_with_store(
     write_res
 }
 
-/// Read raw bytes from a scoped cache path on Tokio's blocking pool.
+/// Refresh `mtime` on cache hits so size-based eviction removes least-recently
+/// used files rather than evicting hot Home/Library assets in FIFO order.
+fn touch_mtime(path: &Path) {
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
+}
+
+/// Read raw bytes from a scoped cache path on Tokio's blocking pool, updating
+/// its `mtime` on hit for true LRU eviction.
 pub async fn read_bytes(
     scope: &CacheScope,
     namespace: &str,
     key_parts: &[&str],
     ext: &str,
-) -> Option<Vec<u8>> {
+) -> Option<Bytes> {
     let (root, path) = (cache_dir(), scope.path(namespace, key_parts, ext));
     let touch = path.clone();
-    let bytes = tokio::task::spawn_blocking(move || std::fs::read(path).ok())
-        .await
-        .ok()
-        .flatten()?;
+    let bytes = tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::read(&path).ok()?;
+        touch_mtime(&path);
+        Some(Bytes::from(bytes))
+    })
+    .await
+    .ok()
+    .flatten()?;
     let ts = now_ms();
     runtime().spawn_blocking(move || {
         let _ = store_for_dir(&root).and_then(|s| s.touch_blob(&touch, None, ts));
@@ -128,27 +154,25 @@ pub async fn read_bytes(
 }
 
 /// Write raw bytes atomically to a scoped cache path on Tokio's blocking pool
-/// and schedule a debounced cache eviction pass.
+/// and schedule a debounced cache eviction pass using the in-memory size cap.
 pub async fn write_bytes(
     scope: &CacheScope,
     namespace: &str,
     key_parts: &[&str],
     ext: &str,
-    bytes: Vec<u8>,
+    bytes: impl AsRef<[u8]> + Send + 'static,
 ) {
     let (root, path) = (cache_dir(), scope.path(namespace, key_parts, ext));
-    let limit = tokio::task::spawn_blocking(move || {
+    let wrote = tokio::task::spawn_blocking(move || {
         let store = store_for_dir(&root).ok();
-        let _ = write_atomic_with_store(&path, &bytes, store.as_ref());
-        StoredConfig::load().cache_size_mb
+        write_atomic_with_store(&path, bytes.as_ref(), store.as_ref()).is_ok()
     })
     .await
-    .ok();
-    if let Some(limit_mb) = limit {
-        schedule_cache_eviction(limit_mb);
+    .unwrap_or(false);
+    if wrote {
+        schedule_cache_eviction(cache_size_mb());
     }
 }
-
 struct EvictionCoordinator {
     pending_limit_mb: AtomicU32,
     dirty: AtomicBool,
@@ -185,7 +209,11 @@ fn spawn_eviction_worker(coord: &'static EvictionCoordinator) {
             tokio::time::sleep(Duration::from_millis(400)).await;
             while coord.dirty.swap(false, Ordering::AcqRel) {
                 let limit_mb = coord.pending_limit_mb.load(Ordering::Acquire);
-                let _ = tokio::task::spawn_blocking(move || enforce_cache_limit(limit_mb)).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    enforce_cache_limit(limit_mb);
+                    crate::ui::trim_c_heap();
+                })
+                .await;
             }
             coord.running.store(false, Ordering::Release);
             if coord.dirty.load(Ordering::Acquire)
@@ -1488,9 +1516,73 @@ pub(crate) fn enforce_tracked_cache_limit_in(dir: &Path, limit_mb: u32) {
 }
 
 #[cfg(test)]
+pub(crate) static CACHE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use std::sync::MutexGuard;
+
+    pub(crate) struct TestCacheEnv {
+        _lock: MutexGuard<'static, ()>,
+        pub(crate) root: PathBuf,
+        prev_cache: Option<std::ffi::OsString>,
+        prev_config: Option<std::ffi::OsString>,
+        prev_size: u32,
+    }
+
+    impl TestCacheEnv {
+        pub(crate) fn new(name: &str) -> Self {
+            let lock = CACHE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let root = std::env::temp_dir()
+                .join(format!("plenka-cache-test-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let env = Self {
+                _lock: lock,
+                prev_cache: std::env::var_os("XDG_CACHE_HOME"),
+                prev_config: std::env::var_os("XDG_CONFIG_HOME"),
+                prev_size: cache_size_mb(),
+                root: root.clone(),
+            };
+            std::env::set_var("XDG_CACHE_HOME", &root);
+            std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
+            env
+        }
+    }
+
+    impl Drop for TestCacheEnv {
+        fn drop(&mut self) {
+            set_cache_size_mb(self.prev_size);
+            for (var, prev) in [
+                ("XDG_CACHE_HOME", &self.prev_cache),
+                ("XDG_CONFIG_HOME", &self.prev_config),
+            ] {
+                match prev {
+                    Some(v) => std::env::set_var(var, v),
+                    None => std::env::remove_var(var),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_support::TestCacheEnv;
     use super::*;
     use crate::api::models::{MediaSourceInfo, NameIdDto, UserDataDto};
+    use crate::config::{config_load_call_count, enforce_cache_limit_in};
+
+    fn set_age_secs(path: &Path, secs: u64) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(secs))
+            .unwrap();
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
@@ -1507,7 +1599,7 @@ mod tests {
         BaseItemDto {
             id: Some(id.into()),
             name: Some(name.into()),
-            sort_name: Some(name.to_lowercase()),
+            sort_name: Some(name.to_lowercase().into_boxed_str()),
             type_field: Some(kind.into()),
             ..Default::default()
         }
@@ -1515,14 +1607,17 @@ mod tests {
 
     fn movie(id: &str, name: &str, saved: &str) -> BaseItemDto {
         let mut m = dto(id, name, "Movie");
-        m.etag = Some(format!("e-{id}-{saved}"));
+        m.etag = Some(format!("e-{id}-{saved}").into_boxed_str());
         m.date_last_saved = Some(saved.into());
-        m.overview = Some(format!("Overview for {name}"));
+        m.overview = Some(format!("Overview for {name}").into_boxed_str());
         m.genres = Some(vec!["Sci-Fi".into()]);
-        m.studios = Some(vec![NameIdDto {
-            name: Some("A24".into()),
-            id: None,
-        }]);
+        m.studios = Some(
+            vec![NameIdDto {
+                name: Some("A24".into()),
+                id: None,
+            }]
+            .into(),
+        );
         m
     }
 
@@ -1586,7 +1681,7 @@ mod tests {
 
         let mut s_new = movie("m1", "Dune 4K", "2025-05-02T10:00:00Z");
         s_new.etag = Some("e2".into());
-        s_new.overview = Some(String::new());
+        s_new.overview = Some("".into());
         s_new.genres = Some(Vec::new());
         store.upsert_items(&alice, &[s_new], false).unwrap();
         let c2 = store.get_item(&alice, "m1").unwrap().unwrap();
@@ -1676,10 +1771,13 @@ mod tests {
         amelie.original_title = Some("Le Fabuleux Destin d'Amélie Poulain".into());
         amelie.overview = Some("Montmartre".into());
         amelie.genres = Some(vec!["Romance".into()]);
-        amelie.studios = Some(vec![NameIdDto {
-            name: Some("Studio Ghibli".into()),
-            id: None,
-        }]);
+        amelie.studios = Some(
+            vec![NameIdDto {
+                name: Some("Studio Ghibli".into()),
+                id: None,
+            }]
+            .into(),
+        );
         items.extend([amelie, dto("ted", "Тед Лассо", "Series")]);
         store.upsert_items(&scope, &items, false).unwrap();
         for (q, id) in [
@@ -2048,5 +2146,61 @@ mod tests {
         });
         drop(store);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn writes_skip_config_reads_and_reads_refresh_lru_eviction() {
+        let env = TestCacheEnv::new("lru-no-config");
+        set_cache_size_mb(128);
+        let scope_a = CacheScope::new("https://server-a.test/", "alice").unwrap();
+        let scope_b = CacheScope::new("https://server-a.test", "bob").unwrap();
+        let loads_before = config_load_call_count();
+
+        let hot_img = scope_a.path("images", &["hot"], "img");
+        let cold_img = scope_a.path("images", &["cold"], "img");
+
+        runtime().block_on(async {
+            write_bytes(
+                &scope_a,
+                "images",
+                &["item1", "Primary", "tag1", "360"],
+                "img",
+                Bytes::from_static(&[1, 2, 3]),
+            )
+            .await;
+            assert_eq!(
+                read_bytes(
+                    &scope_a,
+                    "images",
+                    &["item1", "Primary", "tag1", "360"],
+                    "img"
+                )
+                .await,
+                Some(Bytes::from_static(&[1, 2, 3]))
+            );
+            assert_eq!(
+                read_bytes(
+                    &scope_b,
+                    "images",
+                    &["item1", "Primary", "tag1", "360"],
+                    "img"
+                )
+                .await,
+                None
+            );
+
+            let chunk = vec![b'x'; 700 * 1024];
+            write_bytes(&scope_a, "images", &["hot"], "img", chunk.clone()).await;
+            write_bytes(&scope_a, "images", &["cold"], "img", chunk).await;
+            set_age_secs(&hot_img, 600);
+            set_age_secs(&cold_img, 300);
+            assert!(read_bytes(&scope_a, "images", &["hot"], "img")
+                .await
+                .is_some());
+        });
+        enforce_cache_limit_in(&cache_dir(), 1);
+        assert!(hot_img.exists() && !cold_img.exists());
+        assert_eq!(config_load_call_count(), loads_before);
+        assert!(!env.root.join("config/plenka/config.json").exists());
     }
 }

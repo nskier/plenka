@@ -44,7 +44,7 @@ struct SeriesInner {
     status: gtk::Label,
     navigate: RefCell<Option<Navigate>>,
     play: RefCell<Option<Play>>,
-    action_target: RefCell<Option<(String, String)>>,
+    action_target: RefCell<Option<BaseItemDto>>,
     autoplay: Cell<bool>,
     loaded_once: Cell<bool>,
     season_request: Cell<u64>,
@@ -325,8 +325,8 @@ impl SeriesView {
             };
             let target = inner.action_target.borrow().clone();
             let play = inner.play.borrow().clone();
-            if let (Some((id, name)), Some(play)) = (target, play) {
-                play(id, name, "Episode".into());
+            if let (Some(episode), Some(play)) = (target, play) {
+                play(episode);
             }
         });
 
@@ -483,9 +483,14 @@ impl SeriesInner {
         } = cache;
 
         self.page.set_item(&self.api, &series);
-        if let Some(id) = series.id.as_deref().filter(|id| !id.is_empty()) {
+        if let (Some(id), Some(tag)) = (
+            series.id.as_deref().filter(|id| !id.is_empty()),
+            series.image_tag("Primary"),
+        ) {
             self.poster
-                .load_item_image(&self.api, id, "Primary", series.image_tag("Primary"), 480);
+                .load_item_image(&self.api, id, "Primary", Some(tag), 480);
+        } else {
+            self.poster.clear();
         }
         self.title
             .set_text(series.name.as_deref().unwrap_or_default());
@@ -694,13 +699,19 @@ impl SeriesInner {
                 );
             }
             self.action.set_visible(true);
-            let episode_id = episode.id.clone().unwrap_or_default();
-            let name = episode.name.clone().unwrap_or_default();
-            *self.action_target.borrow_mut() = Some((episode_id.clone(), name.clone()));
+            let mut target_episode = episode.clone();
+            if target_episode
+                .type_field
+                .as_deref()
+                .is_none_or(str::is_empty)
+            {
+                target_episode.type_field = Some("Episode".into());
+            }
+            *self.action_target.borrow_mut() = Some(target_episode.clone());
             if self.autoplay.replace(false) {
                 let play = self.play.borrow().clone();
                 if let Some(play) = play {
-                    play(episode_id, name, "Episode".into());
+                    play(target_episode);
                 }
             }
         } else {
@@ -941,11 +952,12 @@ impl SeriesInner {
                 .find(|episode| !fully_watched(episode))
                 .or_else(|| episodes.first())
                 .map(|episode| {
-                    (
-                        episode.id.clone().unwrap_or_default(),
-                        episode.name.clone().unwrap_or_default(),
-                        card::episode_label(episode),
-                    )
+                    let mut target = episode.clone();
+                    if target.type_field.as_deref().is_none_or(str::is_empty) {
+                        target.type_field = Some("Episode".into());
+                    }
+                    let label = card::episode_label(episode);
+                    (target, label)
                 });
             let active_ids = self.active_season_episodes.borrow();
             let active_summary = if active_ids.is_empty() {
@@ -981,14 +993,14 @@ impl SeriesInner {
         }
 
         set_watched_icon(&self.watched, all_watched);
-        if let Some((id, name, ep_label)) = next_target {
+        if let Some((episode, ep_label)) = next_target {
             let label = if all_watched {
                 "Rewatch".to_string()
             } else {
                 format!("Next up: {ep_label}")
             };
             set_play_button_content(&self.action, &label);
-            *self.action_target.borrow_mut() = Some((id, name));
+            *self.action_target.borrow_mut() = Some(episode);
             self.action.set_visible(true);
         }
     }

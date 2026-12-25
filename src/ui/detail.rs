@@ -320,3 +320,75 @@ pub(crate) fn sort_shelf(shelf: &mut SeasonShelfUpdate) {
         .episodes
         .sort_by_key(|ep| ep.index_number.unwrap_or(0));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::models::BaseItemDto;
+    use crate::api::session_contract_tests::{read_request, respond};
+    use crate::ui::cache::{self, CacheScope};
+    use crate::ui::runtime;
+    use adw::glib;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn load_and_play_triggers_autoplay_on_warm_disk_cache_hit_in_both_modes() {
+        adw::init().unwrap();
+        let listener = runtime()
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let item_id = format!("movie-warm-{}", std::process::id());
+        let expected_target = format!("/Items/{item_id}/PlaybackInfo");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let server = runtime().spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut s, _)) = listener.accept().await {
+                if read_request(&mut s).await.target == expected_target {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    respond(&mut s, "{}").await;
+                } else {
+                    held.push(s);
+                }
+            }
+        });
+        let (api, _) = Api::new(crate::api::Client::new(&base, "test".into()));
+        let mut session = api.snapshot();
+        session.user_id = Some("user-a".into());
+        session.token = Some("token-a".into());
+        api.set_session(session.clone());
+        let scope = CacheScope::from_session(&session).unwrap();
+        let seeded = BaseItemDto {
+            id: Some(item_id.clone()),
+            name: Some("Warm".into()),
+            type_field: Some("Movie".into()),
+            ..Default::default()
+        };
+        let sc = scope.clone();
+        runtime().block_on(async move {
+            let _ = cache::with_store(move |s| s.upsert_items(&sc, &[seeded], true)).await;
+        });
+        for (i, editorial) in [false, true].into_iter().enumerate() {
+            let view = DetailView::new(api.clone(), PlaybackManager::new(), editorial);
+            view.load_and_play(&item_id, "Warm");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let ctx = glib::MainContext::default();
+            while std::time::Instant::now() < deadline && hits.load(Ordering::SeqCst) <= i {
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(hits.load(Ordering::SeqCst), i + 1);
+        }
+        server.abort();
+        let sc = scope;
+        let id = item_id;
+        runtime().block_on(async move {
+            let _ = cache::with_store(move |s| s.remove_items(&sc, &[id])).await;
+        });
+    }
+}

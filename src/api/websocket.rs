@@ -1,7 +1,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
-use futures::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt};
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
@@ -116,7 +116,17 @@ impl Api {
             Err(_) => return WsOutcome::Disconnected(DisconnectKind::BeforeConnect),
         };
 
-        let connect_fut = tokio_tungstenite::connect_async(request);
+        let is_tls = request.uri().scheme_str() == Some("wss");
+        let connect_fut = async move {
+            let connector = if is_tls {
+                Some(tokio_tungstenite::Connector::Rustls(
+                    super::shared_tls_config_async().await,
+                ))
+            } else {
+                Some(tokio_tungstenite::Connector::Plain)
+            };
+            tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector).await
+        };
         tokio::pin!(connect_fut);
         let connect_timeout = tokio::time::sleep(CONNECT_TIMEOUT);
         tokio::pin!(connect_timeout);
@@ -380,7 +390,7 @@ fn jittered_backoff(base: Duration) -> Duration {
 mod websocket_contract_tests {
     use std::time::Duration;
 
-    use futures::{SinkExt, StreamExt};
+    use futures_util::{SinkExt, StreamExt};
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
     use tokio_tungstenite::{
