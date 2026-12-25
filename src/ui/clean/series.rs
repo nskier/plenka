@@ -445,7 +445,7 @@ async fn fetch_series_data(
     let (series, seasons, next_up, episodes) = tokio::try_join!(
         api.item(id, crate::api::FIELD_DETAIL),
         api.seasons(id),
-        api.next_up(100),
+        api.next_up_for_series(id, 1),
         api.episodes(id, None),
     )?;
     let cache = SeriesCache {
@@ -1010,9 +1010,6 @@ pub async fn refresh_cached_series(api: &Api) {
     if cached_ids.is_empty() || api.generation() != generation {
         return;
     }
-    let Ok(next_up) = api.next_up(100).await else {
-        return;
-    };
     for id in cached_ids {
         if api.generation() != generation {
             break;
@@ -1020,19 +1017,15 @@ pub async fn refresh_cached_series(api: &Api) {
         let result = tokio::try_join!(
             api.item(&id, crate::api::FIELD_DETAIL),
             api.seasons(&id),
+            api.next_up_for_series(&id, 1),
             api.episodes(&id, None),
         );
-        let Ok((series, seasons, episodes)) = result else {
+        let Ok((series, seasons, next_up, episodes)) = result else {
             continue;
         };
         if api.generation() != generation {
             break;
         }
-        let next_up = next_up
-            .iter()
-            .filter(|episode| episode.series_id.as_deref() == Some(&id))
-            .cloned()
-            .collect();
         let cache = SeriesCache {
             series,
             seasons,

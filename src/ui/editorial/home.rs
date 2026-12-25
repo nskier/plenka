@@ -564,19 +564,7 @@ fn library_shelf(
     let item_types = library_item_types(collection_type);
     shelf_tasks.spawn_with(
         api,
-        move |api, _, _| async move {
-            api.items(
-                Some(&library_id),
-                item_types,
-                true,
-                Some("DateCreated"),
-                Some("Descending"),
-                None,
-                None,
-                Some(15),
-            )
-            .await
-        },
+        move |api, _, _| async move { api.latest(Some(&library_id), 15, item_types).await },
         move |_, result| {
             let Ok(items) = result else {
                 handles.finish_empty();
@@ -735,7 +723,7 @@ fn library_item_types(collection_type: Option<&str>) -> &'static [&'static str] 
         .to_ascii_lowercase()
         .as_str()
     {
-        "tvshows" => &["Series"],
+        "tvshows" => &["Episode"],
         "musicvideos" => &["MusicVideo"],
         "homevideos" | "trailers" => &["Video"],
         "boxsets" | "collections" => &["BoxSet"],

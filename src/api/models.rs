@@ -55,62 +55,112 @@ pub struct UserDto {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct BaseItemDto {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub original_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub server_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub overview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub genres: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub studios: Option<Vec<NameIdDto>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
-    #[serde(rename = "Type")]
+    #[serde(rename = "Type", skip_serializing_if = "Option::is_none")]
     pub type_field: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub collection_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub production_year: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub community_rating: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub official_rating: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub premiere_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub date_last_saved: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub run_time_ticks: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub play_access: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub series_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub season_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_index_number: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub index_number: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub index_number_end: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_index_number_end: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub container: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub width: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub primary_image_aspect_ratio: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub image_tags: Option<HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub backdrop_image_tags: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_backdrop_image_tags: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub user_data: Option<UserDataDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub media_sources: Option<Vec<MediaSourceInfo>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub media_streams: Option<Vec<MediaStream>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub chapters: Option<Vec<ChapterInfo>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub trickplay: Option<HashMap<String, HashMap<String, TrickplayInfo>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub child_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub season_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub series_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub is_folder: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_trailers: Option<Vec<MediaUrl>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_backdrop_item_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_logo_item_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_logo_image_tag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub local_trailer_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub series_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub movie_count: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct NameIdDto {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
 }
 
@@ -174,32 +224,54 @@ pub const LIBRARY_BROWSE_ITEM_TYPES: &[&str] =
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct UserDataDto {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub played: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub playback_position_ticks: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub play_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub played_percentage: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub unplayed_item_count: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct MediaSourceInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub container: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bitrate: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub run_time_ticks: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_direct_play: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_direct_stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_transcoding: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub transcoding_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub media_streams: Option<Vec<MediaStream>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub default_audio_stream_index: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub default_subtitle_stream_index: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub live_stream_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub video_type: Option<String>,
 }
 
@@ -208,21 +280,37 @@ pub struct MediaSourceInfo {
 pub struct MediaStream {
     #[serde(rename = "Type", default)]
     pub stream_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub index: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub codec: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub channels: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bit_rate: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub is_default: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub is_external: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub is_forced: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub is_external_url: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub delivery_method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub delivery_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub display_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub width: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub is_analyzed: Option<bool>,
 }
 
@@ -268,13 +356,21 @@ pub struct ChapterInfo {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct TrickplayInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub width: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub interval: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tile_width: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tile_height: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tile_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub thumbnail_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bandwidth: Option<i64>,
 }
 
@@ -413,5 +509,24 @@ mod tests {
         ] {
             assert!(!library(removed).is_video_library(), "removed {removed:?}");
         }
+    }
+
+    #[test]
+    fn serializing_models_skips_none_fields_and_round_trips() {
+        let item = BaseItemDto {
+            id: Some("movie-1".into()),
+            name: Some("Example".into()),
+            type_field: Some("Movie".into()),
+            user_data: Some(UserDataDto {
+                played: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&item).unwrap();
+        assert!(!json.contains("null"), "serialized JSON had nulls: {json}");
+        let decoded: BaseItemDto = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.id.as_deref(), Some("movie-1"));
+        assert_eq!(decoded.user_data.unwrap().played, Some(false));
     }
 }
