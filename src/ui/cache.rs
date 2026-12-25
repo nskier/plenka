@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use bytes::Bytes;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::api::Session;
@@ -88,9 +89,9 @@ pub async fn read_bytes(
     namespace: &str,
     key_parts: &[&str],
     ext: &str,
-) -> Option<Vec<u8>> {
+) -> Option<Bytes> {
     let path = scope.path(namespace, key_parts, ext);
-    tokio::task::spawn_blocking(move || std::fs::read(path).ok())
+    tokio::task::spawn_blocking(move || std::fs::read(path).ok().map(Bytes::from))
         .await
         .ok()
         .flatten()
@@ -103,7 +104,7 @@ pub async fn write_bytes(
     namespace: &str,
     key_parts: &[&str],
     ext: &str,
-    bytes: Vec<u8>,
+    bytes: Bytes,
 ) {
     let path = scope.path(namespace, key_parts, ext);
     let limit = tokio::task::spawn_blocking(move || {
@@ -303,7 +304,7 @@ mod tests {
                 "images",
                 &["item1", "Primary", "tag1", "360"],
                 "img",
-                vec![1, 2, 3],
+                Bytes::from_static(&[1, 2, 3]),
             )
             .await;
             assert_eq!(
@@ -314,7 +315,7 @@ mod tests {
                     "img"
                 )
                 .await,
-                Some(vec![1, 2, 3])
+                Some(Bytes::from_static(&[1, 2, 3]))
             );
             assert_eq!(
                 read_bytes(
