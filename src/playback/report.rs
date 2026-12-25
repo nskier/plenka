@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,6 +31,27 @@ const GRACEFUL_QUIT_TIMEOUT: Duration = Duration::from_millis(1500);
 const IPC_EXIT_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_DEFERRED_FAILURES: usize = 3;
 
+pub struct ActiveSessionGuard {
+    counter: Option<Arc<AtomicUsize>>,
+}
+
+impl ActiveSessionGuard {
+    pub fn enter(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self {
+            counter: Some(counter),
+        }
+    }
+}
+
+impl Drop for ActiveSessionGuard {
+    fn drop(&mut self) {
+        if let Some(counter) = self.counter.take() {
+            counter.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 pub struct ReportContext {
     pub api: Api,
     pub session: Session,
@@ -44,6 +66,7 @@ pub struct ReportContext {
     pub trickplay_buffers: Option<TrickplayBuffers>,
     pub shutdown_rx: oneshot::Receiver<()>,
     pub finished_tx: Option<watch::Sender<bool>>,
+    pub active_session: Option<ActiveSessionGuard>,
 }
 
 fn seconds_to_ticks(seconds: f64) -> i64 {
@@ -943,6 +966,9 @@ pub async fn report_loop(mut ctx: ReportContext) {
         )
     });
     reporter.finish(final_stopped).await;
+    // Release active-playback status before emitting ContentChanged so the UI
+    // treats the post-playback refresh as ready to run immediately.
+    drop(ctx.active_session.take());
     ctx.api
         .emit_content_changed_for_items_if_current(ctx.generation, played_ids);
 
@@ -1194,6 +1220,7 @@ mod tests {
             trickplay_buffers,
             shutdown_rx,
             finished_tx: Some(finished_tx),
+            active_session: None,
         }));
 
         // Verify Ended(Some(12.5)) preserves ep1's stop position even when
@@ -1305,6 +1332,7 @@ mod tests {
             trickplay_buffers: None,
             shutdown_rx,
             finished_tx: Some(finished_tx),
+            active_session: None,
         }));
 
         ev_tx.send(ipc::MpvEvent::Closed).await.unwrap();
@@ -1354,6 +1382,7 @@ mod tests {
             trickplay_buffers,
             shutdown_rx,
             finished_tx: Some(finished_tx),
+            active_session: None,
         }));
 
         // Even with /Sessions/Playing hung, IPC events & transitions process immediately.
@@ -1512,6 +1541,7 @@ mod tests {
             trickplay_buffers: None,
             shutdown_rx,
             finished_tx: Some(finished_tx),
+            active_session: None,
         }));
 
         let (ep11_id, f11) = recv_ep(&mut cmd_rx, true, "ep-11").await;
@@ -1595,6 +1625,7 @@ mod tests {
             trickplay_buffers: None,
             shutdown_rx,
             finished_tx: None,
+            active_session: None,
         }));
 
         // Child exits immediately, before IPC delivers the frozen final position.
@@ -1706,6 +1737,7 @@ mod tests {
             trickplay_buffers: create_trickplay_buffers().unwrap(),
             shutdown_rx,
             finished_tx: Some(finished_tx),
+            active_session: None,
         }));
 
         async fn recv_tp(rx: &mut mpsc::Receiver<ipc::MpvCommand>) -> Vec<String> {

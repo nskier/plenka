@@ -88,6 +88,27 @@ impl HomeView {
         }
     }
 
+    pub fn refresh_user_data_shelves(&self) {
+        match &self.inner {
+            HomeViewInner::Clean(view) => view.refresh_user_data_shelves(),
+            HomeViewInner::Editorial(view) => view.refresh_user_data_shelves(),
+        }
+    }
+
+    pub fn refresh_with_views(&self, views: Option<Vec<BaseItemDto>>) {
+        match &self.inner {
+            HomeViewInner::Clean(view) => view.refresh_with_views(views),
+            HomeViewInner::Editorial(view) => view.refresh_with_views(views),
+        }
+    }
+
+    pub fn refresh_latest_shelves(&self, views: Option<Vec<BaseItemDto>>) {
+        match &self.inner {
+            HomeViewInner::Clean(view) => view.refresh_latest_shelves(views),
+            HomeViewInner::Editorial(view) => view.refresh_latest_shelves(views),
+        }
+    }
+
     pub fn clear(&self) {
         match &self.inner {
             HomeViewInner::Clean(view) => view.clear(),
@@ -360,23 +381,14 @@ pub(crate) fn refresh_latest_shelves(
     shelf_tasks: &TaskGroupWeak,
     api: &Api,
     layout: &HomeLayoutState,
-    poster_width: i32,
-    min_height: i32,
+    (poster_width, min_height): (i32, i32),
     on_first: Option<OnFirstItem>,
+    known_views: Option<Vec<BaseItemDto>>,
 ) {
-    let (api_card, layout, shelf_tasks) = (api.clone(), layout.clone(), shelf_tasks.clone());
     let spawned: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
-    spawn_slot_collection(
-        slot,
-        api,
-        "home:views",
-        |api, _, _| async move { api.views().await },
-        move |event| {
-            let (views, is_fresh) = match event {
-                HomeItemsEvent::Cached(v) => (v, false),
-                HomeItemsEvent::Fresh(Ok(v)) => (v, true),
-                HomeItemsEvent::Fresh(Err(_)) => return,
-            };
+    let apply = {
+        let (api_card, layout, shelf_tasks) = (api.clone(), layout.clone(), shelf_tasks.clone());
+        move |views: Vec<BaseItemDto>, is_fresh: bool| {
             let mut keep = HashSet::new();
             for view in views {
                 if !is_movie_or_show_library(&view) {
@@ -461,6 +473,25 @@ pub(crate) fn refresh_latest_shelves(
                 layout.prune_latest_except(&keep);
                 layout.apply();
             }
+        }
+    };
+    if let Some(views) = known_views {
+        slot.cancel();
+        apply(views, true);
+        return;
+    }
+    spawn_slot_collection(
+        slot,
+        api,
+        "home:views",
+        |api, _, _| async move { api.views().await },
+        move |event| {
+            let (views, is_fresh) = match event {
+                HomeItemsEvent::Cached(v) => (v, false),
+                HomeItemsEvent::Fresh(Ok(v)) => (v, true),
+                HomeItemsEvent::Fresh(Err(_)) => return,
+            };
+            apply(views, is_fresh);
         },
     );
 }

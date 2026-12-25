@@ -13,11 +13,12 @@ use super::media_page::{
     MediaPage, PageLayout,
 };
 use super::season::{CompactThumbnails, EpisodeRowMedia};
-use crate::api::models::{items_content_eq, BaseItemDto};
+use crate::api::models::{items_content_eq, BaseItemDto, UserDataChangeItem};
 use crate::api::Api;
 use crate::ui::async_image::AsyncImage;
+use crate::ui::detail::DetailSeed;
 use crate::ui::media::{fully_watched, season_fully_watched, WatchedIndicator};
-use crate::ui::series::{SeriesBundle, SeriesEvent};
+use crate::ui::series::{SeriesBundle, SeriesDelta, SeriesEvent};
 use crate::ui::{card, runtime, set_play_button_content, Navigate, Play};
 
 pub struct SeriesView {
@@ -123,7 +124,6 @@ pub(super) fn configure_watched_button_with_change(
         if let Some(on_change) = &on_change {
             on_change(next);
         }
-        api.emit_local_content_changed();
         button.set_sensitive(false);
 
         let (tx, rx) = bounded(1);
@@ -352,6 +352,54 @@ impl SeriesView {
 
     pub fn refresh(&self, series_id: &str, name: &str) {
         self.load_internal(series_id, name, true);
+    }
+
+    pub(crate) fn episode_seed(&self, episode_id: &str) -> Option<DetailSeed> {
+        self.inner
+            .rendered_bundle
+            .borrow()
+            .as_ref()
+            .and_then(|bundle| bundle.episode_seed(episode_id))
+    }
+
+    pub fn apply_user_data_updates(&self, updates: &[UserDataChangeItem]) -> bool {
+        let delta = {
+            let mut bundle_ref = self.inner.rendered_bundle.borrow_mut();
+            let Some(bundle) = bundle_ref.as_mut() else {
+                return false;
+            };
+            let mut episode_state = self.inner.episode_state.borrow_mut();
+            bundle.apply_user_data_updates(updates, &mut episode_state)
+        };
+        match delta {
+            SeriesDelta::Unchanged => false,
+            SeriesDelta::SeriesRootChanged => true,
+            SeriesDelta::EpisodesUpdated => {
+                self.inner.sync_watched_indicators();
+                let summary_count = {
+                    let active = self.inner.active_season_episodes.borrow();
+                    let all_eps = self.inner.episode_state.borrow();
+                    (!active.is_empty()).then(|| {
+                        let watched = all_eps
+                            .iter()
+                            .filter(|ep| {
+                                ep.id
+                                    .as_deref()
+                                    .is_some_and(|id| active.iter().any(|a| a == id))
+                                    && fully_watched(ep)
+                            })
+                            .count();
+                        (active.len(), watched)
+                    })
+                };
+                if let Some((total, watched)) = summary_count {
+                    self.inner
+                        .episodes_summary
+                        .set_text(&format!("{watched}/{total} watched"));
+                }
+                false
+            }
+        }
     }
 
     fn load_internal(&self, series_id: &str, name: &str, preserve_episode_content: bool) {

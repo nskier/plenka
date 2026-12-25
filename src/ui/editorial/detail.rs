@@ -11,10 +11,14 @@ use super::media_page::{
     make_spec_strip, populate_spec_strip, wrap_details_column, EditorialBand, EditorialSection,
     HeroTitle, MediaPage,
 };
-use crate::api::models::{BaseItemDto, MediaSourceInfo, MediaStream};
+use crate::api::models::{
+    BaseItemDto, MediaSourceInfo, MediaStream, UserDataChangeItem, UserDataDto,
+};
 use crate::api::Api;
 use crate::playback::{self, PlaybackManager, PlaybackRequest, TrackPreferences};
-use crate::ui::detail::{self, DetailEvent, DetailRenderCache};
+use crate::ui::detail::{
+    self, find_user_data_update, sync_season_indicators, DetailEvent, DetailRenderCache, DetailSeed,
+};
 use crate::ui::media::WatchedIndicator;
 use crate::ui::scenes::SceneStrip;
 use crate::ui::style;
@@ -68,6 +72,37 @@ struct DetailInner {
 }
 
 impl DetailInner {
+    fn apply_user_data_to_current(
+        &mut self,
+        api: &Api,
+        user_data: &UserDataDto,
+        play_state: &Rc<RefCell<PlayState>>,
+    ) {
+        let updated = {
+            let mut state = play_state.borrow_mut();
+            let Some(item) = state.item.as_mut() else {
+                self.set_watched(user_data.played.unwrap_or(false));
+                return;
+            };
+            item.user_data = Some(user_data.clone());
+            item.clone()
+        };
+        self.populate_if_changed(api, &updated, play_state);
+    }
+
+    fn apply_user_data_updates(
+        &mut self,
+        api: &Api,
+        updates: &[UserDataChangeItem],
+        play_state: &Rc<RefCell<PlayState>>,
+    ) {
+        let current_id = play_state.borrow().item_id.clone();
+        if let Some(ud) = find_user_data_update(updates, &current_id) {
+            self.apply_user_data_to_current(api, ud, play_state);
+        }
+        sync_season_indicators(&self.season_indicators, updates);
+    }
+
     fn populate_if_changed(
         &mut self,
         api: &Api,
@@ -651,18 +686,41 @@ impl DetailView {
     }
 
     pub fn load(&self, item_id: &str, name: &str) {
-        self.load_internal(item_id, name, false, false);
+        self.load_internal(item_id, name, false, false, DetailSeed::default());
     }
 
     pub fn load_and_play(&self, item_id: &str, name: &str) {
-        self.load_internal(item_id, name, true, false);
+        self.load_internal(item_id, name, true, false, DetailSeed::default());
+    }
+
+    pub(crate) fn load_with_seed(
+        &self,
+        item_id: &str,
+        name: &str,
+        autoplay: bool,
+        seed: DetailSeed,
+    ) {
+        self.load_internal(item_id, name, autoplay, false, seed);
+    }
+
+    pub fn apply_user_data_updates(&self, updates: &[UserDataChangeItem]) {
+        self.inner
+            .borrow_mut()
+            .apply_user_data_updates(&self.api, updates, &self.play_state);
     }
 
     pub fn refresh(&self, item_id: &str, name: &str) {
-        self.load_internal(item_id, name, false, true);
+        self.load_internal(item_id, name, false, true, DetailSeed::default());
     }
 
-    fn load_internal(&self, item_id: &str, name: &str, autoplay: bool, force_refresh: bool) {
+    fn load_internal(
+        &self,
+        item_id: &str,
+        name: &str,
+        autoplay: bool,
+        force_refresh: bool,
+        seed: DetailSeed,
+    ) {
         let load = self.page.begin(&self.api, item_id);
         self.autoplay.set(autoplay);
         let preserve_episode_title = self
@@ -673,6 +731,10 @@ impl DetailView {
             .is_some_and(|item| item.item_type() == "Episode");
         let same_item = self.play_state.borrow().item_id == item_id;
         self.play_state.borrow_mut().item_id = item_id.to_string();
+
+        let open_item = self.open_item.borrow().clone();
+        let play_item = self.play_item.borrow().clone();
+        let skip_season_fetch = seed.season.is_some();
 
         {
             let mut b = self.inner.borrow_mut();
@@ -689,6 +751,25 @@ impl DetailView {
                 b.restart_button.set_sensitive(false);
                 b.watched_button.set_sensitive(false);
             }
+            if let Some(seeded_item) = seed.item.as_ref() {
+                b.populate_if_changed(&self.api, seeded_item, &self.play_state);
+            }
+            if let Some((season_id, season_name, mut episodes)) = seed.season {
+                episodes.sort_by_key(|ep| ep.index_number.unwrap_or(0));
+                if b.render_cache.should_render_season(&season_id, &episodes) {
+                    b.populate_season(
+                        &self.api,
+                        item_id,
+                        season_name.as_deref(),
+                        episodes.clone(),
+                        open_item.clone(),
+                        play_item.clone(),
+                    );
+                    b.render_cache.season_shelf = Some((season_id, episodes));
+                } else {
+                    b.highlight_season_card(item_id);
+                }
+            }
             b.spinner.start();
         }
 
@@ -697,8 +778,6 @@ impl DetailView {
         let play_state = self.play_state.clone();
         let autoplay_flag = self.autoplay.clone();
         let on_error = self.on_error.clone();
-        let open_item = self.open_item.borrow().clone();
-        let play_item = self.play_item.borrow().clone();
         let play_whole_series = self.play_whole_series.clone();
         let playback = self.playback.clone();
         let current_id = item_id.to_string();
@@ -707,6 +786,7 @@ impl DetailView {
             &self.api,
             item_id,
             force_refresh,
+            skip_season_fetch,
             move |api| load.is_current(api),
             move |event| {
                 let Some(inner_rc) = inner_weak.upgrade() else {
@@ -1188,12 +1268,11 @@ fn wire_detail_actions(
                 return;
             }
             let generation = api.generation();
-            api.emit_local_content_changed();
             button.set_sensitive(false);
             let api_request = api.clone();
             let (tx, rx) = bounded(1);
             runtime().spawn(async move {
-                let result = crate::ui::detail::toggle_watched_and_fetch_detail(
+                let result = crate::ui::detail::toggle_watched_user_data(
                     &api_request,
                     generation,
                     &item_id,
@@ -1217,10 +1296,12 @@ fn wire_detail_actions(
                     return;
                 };
                 match result {
-                    Ok(item) => {
-                        inner_rc
-                            .borrow_mut()
-                            .populate_if_changed(&api, &item, &play_state);
+                    Ok(user_data) => {
+                        inner_rc.borrow_mut().apply_user_data_to_current(
+                            &api,
+                            &user_data,
+                            &play_state,
+                        );
                     }
                     Err(error) => {
                         inner_rc.borrow().watched_button.set_sensitive(true);

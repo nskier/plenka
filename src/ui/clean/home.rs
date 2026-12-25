@@ -1,6 +1,7 @@
 use adw::gtk;
 use adw::gtk::prelude::*;
 
+use crate::api::models::BaseItemDto;
 use crate::api::Api;
 use crate::ui::home::{
     populate_landscape_shelf, refresh_latest_shelves, scroll_step, spawn_slot_collection,
@@ -96,10 +97,31 @@ impl HomeView {
     }
 
     pub fn refresh(&self) {
+        self.refresh_with_views(None);
+    }
+
+    pub fn refresh_user_data_shelves(&self) {
+        self.refresh_continue_watching();
+        self.refresh_next_up();
+    }
+
+    pub fn refresh_with_views(&self, views: Option<Vec<BaseItemDto>>) {
         self.shelf_tasks.clear();
         self.refresh_continue_watching();
         self.refresh_next_up();
-        self.refresh_libraries();
+        self.refresh_latest_shelves(views);
+    }
+
+    pub fn refresh_latest_shelves(&self, views: Option<Vec<BaseItemDto>>) {
+        refresh_latest_shelves(
+            &self.libraries_slot,
+            &self.shelf_tasks.downgrade(),
+            &self.api,
+            &self.layout,
+            (POSTER_WIDTH, 310),
+            None,
+            views,
+        );
     }
 
     fn refresh_continue_watching(&self) {
@@ -147,18 +169,6 @@ impl HomeView {
                     " - ",
                 )
             },
-        );
-    }
-
-    fn refresh_libraries(&self) {
-        refresh_latest_shelves(
-            &self.libraries_slot,
-            &self.shelf_tasks.downgrade(),
-            &self.api,
-            &self.layout,
-            POSTER_WIDTH,
-            310,
-            None,
         );
     }
 }

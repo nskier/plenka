@@ -11,19 +11,20 @@ use adw::prelude::*;
 use async_channel::bounded;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::api::models::BaseItemDto;
+use crate::api::models::{BaseItemDto, LibraryChangeDelta, UserDataChangeItem};
 use crate::api::{Api, ApiEvent, Client, Session};
 use crate::config::{SavedAccount, SavedServer, StoredConfig};
 use crate::playback::{self, PlaybackManager, PlaybackRequest};
-use crate::ui::detail::DetailView;
-use crate::ui::home;
-use crate::ui::home::HomeView;
+use crate::ui::cache::{self, CacheScope};
+use crate::ui::detail::{DetailSeed, DetailView};
+use crate::ui::home::{self, HomeView};
 use crate::ui::library::LibraryView;
 use crate::ui::login::{LoginAction, LoginPage};
 use crate::ui::preferences;
 use crate::ui::search::SearchView;
 use crate::ui::season::SeasonView;
 use crate::ui::series::SeriesView;
+use crate::ui::sync::{SyncCoalescer, CONTENT_CHANGE_DEBOUNCE};
 use crate::ui::task::TaskSlot;
 use crate::ui::{runtime, Navigate, Play};
 
@@ -208,8 +209,11 @@ struct App {
     nav_entries: Vec<NavEntry>,
     suppress_tab_notify: Rc<Cell<bool>>,
     cache_debounce: Option<glib::SourceId>,
-    local_content_change_until: Option<Instant>,
     catalog_sync_slot: TaskSlot,
+    sync_coalescer: SyncCoalescer,
+    sync_debounce: Option<glib::SourceId>,
+    home_dirty: bool,
+    home_user_data_dirty: bool,
 }
 
 pub fn register_views(app: &adw::Application) {
@@ -590,8 +594,11 @@ fn create_app(
         nav_entries: Vec::new(),
         suppress_tab_notify: Rc::new(Cell::new(false)),
         cache_debounce: None,
-        local_content_change_until: None,
         catalog_sync_slot: TaskSlot::new(),
+        sync_coalescer: SyncCoalescer::new(),
+        sync_debounce: None,
+        home_dirty: false,
+        home_user_data_dirty: false,
     }))
 }
 
@@ -655,16 +662,13 @@ fn wire_header_controls(app: &AppRef, shell: &NavigationShell) {
         shell.resync_button.connect_clicked(move |_| {
             if let Some(rc) = weak.upgrade() {
                 let session = rc.borrow().api.snapshot();
-                if let Some(scope) = crate::ui::cache::CacheScope::from_session(&session) {
+                if let Some(scope) = CacheScope::from_session(&session) {
                     runtime().spawn(async move {
-                        let _ = crate::ui::cache::with_store(move |s| {
-                            s.mark_libraries_need_reconcile(&scope)
-                        })
-                        .await;
+                        let _ = cache::with_store(move |s| s.mark_libraries_need_reconcile(&scope))
+                            .await;
                     });
                 }
-                rc.borrow_mut()
-                    .refresh_content(true, LibraryRefresh::FullReconcile);
+                rc.borrow_mut().resync_all(&weak);
             }
         });
     }
@@ -729,75 +733,9 @@ fn schedule_chrome_palette_sync(weak: &AppWeak) {
     glib::idle_add_local_once(move || {
         if let Some(rc) = weak.upgrade() {
             rc.borrow().sync_chrome_palette();
+            rc.borrow_mut().flush_home_if_dirty(&weak);
         }
     });
-}
-
-#[derive(Clone, Copy)]
-enum LibraryRefresh {
-    CacheOnly,
-    Incremental,
-    FullReconcile,
-}
-
-fn apply_library_refresh(
-    view: &LibraryView,
-    id: &str,
-    name: &str,
-    mode: LibraryRefresh,
-    was_loading: bool,
-) {
-    match mode {
-        LibraryRefresh::CacheOnly if !was_loading => view.reload_from_cache(id, name),
-        LibraryRefresh::CacheOnly | LibraryRefresh::Incremental => view.refresh(id, name),
-        LibraryRefresh::FullReconcile => view.refresh_full(id, name),
-    }
-}
-
-fn run_cache_update_and_refresh<F, Fut>(
-    app_weak: AppWeak,
-    api: Api,
-    session: crate::api::Session,
-    generation: u64,
-    refresh_open_pages: bool,
-    mode: LibraryRefresh,
-    work: F,
-) where
-    F: FnOnce(Api, crate::api::Session, u64, crate::ui::cache::CacheScope) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
-{
-    glib::spawn_future_local(async move {
-        if let Some(scope) = crate::ui::cache::CacheScope::from_session(&session) {
-            let (tx, rx) = async_channel::bounded(1);
-            let (api_bg, sess_bg) = (api.clone(), session.clone());
-            runtime().spawn(async move {
-                work(api_bg, sess_bg, generation, scope).await;
-                let _ = tx.send(()).await;
-            });
-            let _ = rx.recv().await;
-        }
-        if api.generation() != generation {
-            return;
-        }
-        if let Some(rc) = app_weak.upgrade() {
-            rc.borrow_mut().refresh_content(refresh_open_pages, mode);
-        }
-    });
-}
-
-fn event_refresh_ctx(
-    rc: &AppRef,
-    expected_generation: u64,
-) -> Option<(Api, crate::api::Session, u64, bool)> {
-    let app = rc.borrow();
-    let (session, generation) = app.api.snapshot_with_generation();
-    if generation != expected_generation || !session.is_authenticated() {
-        return None;
-    }
-    let refresh_open = app
-        .local_content_change_until
-        .is_none_or(|until| Instant::now() >= until);
-    Some((app.api.clone(), session, generation, refresh_open))
 }
 
 fn spawn_event_loop(
@@ -809,120 +747,116 @@ fn spawn_event_loop(
             let Some(rc) = events_app.upgrade() else {
                 break;
             };
+            let mut app = rc.borrow_mut();
             match ev {
                 ApiEvent::AuthFailed(generation) => {
-                    let mut a = rc.borrow_mut();
-                    if a.api.generation() == generation && a.api.is_authenticated() {
-                        a.logout();
-                        a.show_login("Session expired. Please log in again.");
+                    if app.api.generation() == generation && app.api.is_authenticated() {
+                        app.logout();
+                        app.show_login("Session expired. Please log in again.");
                     }
                 }
                 ApiEvent::ContentChanged {
-                    generation: ev_gen,
-                    item_ids: dirty_ids,
+                    generation,
+                    item_ids,
                 } => {
-                    let Some((api, session, generation, refresh_open)) =
-                        event_refresh_ctx(&rc, ev_gen)
-                    else {
+                    let (session, cur_gen) = app.api.snapshot_with_generation();
+                    if cur_gen != generation || !session.is_authenticated() {
                         continue;
-                    };
-                    let mode = if dirty_ids.is_empty() {
-                        LibraryRefresh::FullReconcile
-                    } else {
-                        LibraryRefresh::CacheOnly
-                    };
-                    run_cache_update_and_refresh(
-                        events_app.clone(),
-                        api,
-                        session,
-                        generation,
-                        refresh_open,
-                        mode,
-                        move |api, session, generation, scope| async move {
-                            if dirty_ids.is_empty() {
-                                let _ = crate::ui::cache::with_store(move |s| {
+                    }
+                    let api = app.api.clone();
+                    if let Some(scope) = CacheScope::from_session(&session) {
+                        runtime().spawn(async move {
+                            if item_ids.is_empty() {
+                                let _ = cache::with_store(move |s| {
                                     s.mark_libraries_need_reconcile(&scope)
                                 })
                                 .await;
                             } else {
-                                crate::ui::cache::refresh_items_user_data(
-                                    &api, &session, generation, &scope, dirty_ids,
+                                cache::refresh_items_user_data(
+                                    &api, &session, generation, &scope, item_ids,
                                 )
                                 .await;
                             }
-                        },
-                    );
+                        });
+                    }
+                    let playing = app.playback.is_active_sync();
+                    if app.sync_coalescer.push_content_changed(playing) {
+                        app.schedule_sync_flush(&events_app);
+                    }
                 }
-                ApiEvent::UserDataChanged {
-                    generation: ev_gen,
-                    user_id,
-                    updates,
-                } => {
-                    let Some((api, session, generation, refresh_open)) =
-                        event_refresh_ctx(&rc, ev_gen)
-                    else {
-                        continue;
-                    };
-                    if user_id
-                        .as_deref()
-                        .is_some_and(|uid| session.user_id.as_deref() != Some(uid))
-                    {
+                ApiEvent::UserDataChanged { generation, items } => {
+                    let (session, cur_gen) = app.api.snapshot_with_generation();
+                    if cur_gen != generation || !session.is_authenticated() {
                         continue;
                     }
-                    run_cache_update_and_refresh(
-                        events_app.clone(),
-                        api,
-                        session,
-                        generation,
-                        refresh_open,
-                        LibraryRefresh::CacheOnly,
-                        move |api, session, generation, scope| async move {
-                            crate::ui::cache::apply_ws_user_data(
-                                &api, &session, generation, &scope, updates,
-                            )
-                            .await;
-                        },
-                    );
-                }
-                ApiEvent::LibraryChanged {
-                    generation: ev_gen,
-                    removed,
-                    has_delta,
-                } => {
-                    let Some((api, session, generation, refresh_open)) =
-                        event_refresh_ctx(&rc, ev_gen)
-                    else {
-                        continue;
-                    };
-                    let mode = if has_delta {
-                        LibraryRefresh::Incremental
-                    } else {
-                        LibraryRefresh::CacheOnly
-                    };
-                    run_cache_update_and_refresh(
-                        events_app.clone(),
-                        api,
-                        session,
-                        generation,
-                        refresh_open,
-                        mode,
-                        move |_, _, _, scope| async move {
-                            if !removed.is_empty() {
-                                let _ = crate::ui::cache::with_store(move |s| {
-                                    s.remove_items(&scope, &removed)
-                                })
+                    if let Some(scope) = CacheScope::from_session(&session) {
+                        let api = app.api.clone();
+                        let updates: Vec<_> = items
+                            .iter()
+                            .map(|u| (u.item_id.clone(), u.user_data.clone()))
+                            .collect();
+                        runtime().spawn(async move {
+                            cache::apply_ws_user_data(&api, &session, generation, &scope, updates)
                                 .await;
-                            }
-                        },
-                    );
+                        });
+                    }
+                    let playing = app.playback.is_active_sync();
+                    if app
+                        .sync_coalescer
+                        .push_user_data(Instant::now(), items, playing)
+                    {
+                        app.schedule_sync_flush(&events_app);
+                    }
+                }
+                ApiEvent::LibraryChanged { generation, delta } => {
+                    let (session, cur_gen) = app.api.snapshot_with_generation();
+                    if cur_gen != generation || !session.is_authenticated() {
+                        continue;
+                    }
+                    if !delta.removed_ids.is_empty() {
+                        if let Some(scope) = CacheScope::from_session(&session) {
+                            let removed = delta.removed_ids.clone();
+                            runtime().spawn(async move {
+                                let _ =
+                                    cache::with_store(move |s| s.remove_items(&scope, &removed))
+                                        .await;
+                            });
+                        }
+                    }
+                    let playing = app.playback.is_active_sync();
+                    if app.sync_coalescer.push_library_changed(delta, playing) {
+                        app.schedule_sync_flush(&events_app);
+                    }
+                }
+                ApiEvent::LocalUserDataChanged {
+                    generation,
+                    item_id,
+                    user_data,
+                } => {
+                    let (session, cur_gen) = app.api.snapshot_with_generation();
+                    if cur_gen != generation || !session.is_authenticated() {
+                        continue;
+                    }
+                    if let Some(scope) = CacheScope::from_session(&session) {
+                        let (id, ud) = (item_id.clone(), user_data.clone());
+                        runtime().spawn(async move {
+                            let _ = cache::with_store(move |s| {
+                                s.apply_user_data_updates(&scope, &[(id, ud)])
+                            })
+                            .await;
+                        });
+                    }
+                    app.sync_coalescer
+                        .record_local_user_data(Instant::now(), &item_id, &user_data);
+                    let updates = [UserDataChangeItem { item_id, user_data }];
+                    app.apply_user_data_updates_in_place(&updates, false, true);
+                    app.sync_home(&events_app, false, false);
                 }
                 ApiEvent::LocalContentChanged(generation) => {
-                    let mut app = rc.borrow_mut();
                     if app.api.generation() != generation || !app.api.is_authenticated() {
                         continue;
                     }
-                    app.local_content_change_until = Some(Instant::now() + Duration::from_secs(2));
-                    app.refresh_content(false, LibraryRefresh::CacheOnly);
+                    app.sync_home(&events_app, false, false);
                 }
                 ApiEvent::WebSocketConnected => {}
             }
@@ -1041,108 +975,336 @@ impl App {
         self.stack.set_visible_child_name("main");
     }
 
-    fn refresh_after_login(
-        &mut self,
-        self_weak: &AppWeak,
-        preloaded_views: Option<Vec<crate::api::models::BaseItemDto>>,
-    ) {
-        self.home_view.refresh();
-        match preloaded_views {
-            Some(views) => {
-                if let Some(scope) =
-                    crate::ui::cache::CacheScope::from_session(&self.api.snapshot())
-                {
-                    let to_save = views.clone();
-                    runtime().spawn(async move {
-                        let _ = crate::ui::cache::with_store(move |s| {
-                            s.save_bundle(&scope, &[], &[("home:views", &to_save)])
-                        })
-                        .await;
-                    });
-                }
-                self.apply_loaded_libraries(views);
-            }
-            None => self.build_topbar_libraries(self_weak),
+    fn is_home_visible(&self) -> bool {
+        self.stack.visible_child_name().as_deref() == Some("main")
+            && self.nav.visible_page().as_ref() == Some(&self.root_page)
+            && self.root_stack.visible_child_name().as_deref() == Some("home")
+    }
+
+    fn flush_home_if_dirty(&mut self, self_weak: &AppWeak) {
+        if !self.api.is_authenticated() || self.playback.is_active_sync() || !self.is_home_visible()
+        {
+            return;
+        }
+        if self.home_dirty {
+            self.sync_home(self_weak, true, self.libraries.is_empty());
+        } else if self.home_user_data_dirty {
+            self.home_user_data_dirty = false;
+            self.home_view.refresh_user_data_shelves();
         }
     }
 
-    fn refresh_content(&mut self, refresh_open_pages: bool, library_refresh: LibraryRefresh) {
-        crate::ui::cache::invalidate_freshness();
-        self.home_view.refresh();
-        let visible_root_id = self
-            .root_stack
-            .visible_child_name()
-            .map(|name| name.to_string());
-        let visible_root_loading = visible_root_id
-            .as_deref()
-            .and_then(|id| self.library_views.get(id))
-            .is_some_and(LibraryView::is_loading);
-        let visible_page = self.nav.visible_page();
-        let visible_folder_loading = visible_page.as_ref().is_some_and(|visible| {
-            self.nav_entries.iter().any(|entry| match entry {
-                NavEntry::Folder { view, .. } if entry.page() == visible => view.is_loading(),
-                _ => false,
-            })
-        });
-        for view in self.library_views.values() {
-            view.invalidate();
+    fn sync_home(&mut self, self_weak: &AppWeak, include_latest: bool, refresh_views: bool) {
+        let visible = self.is_home_visible() && !self.playback.is_active_sync();
+        if !include_latest {
+            if visible {
+                self.home_user_data_dirty = false;
+                self.home_view.refresh_user_data_shelves();
+            } else {
+                self.home_user_data_dirty = true;
+            }
+            return;
         }
-        for entry in &self.nav_entries {
-            if let NavEntry::Folder { view, .. } = entry {
+        self.home_dirty = !visible;
+        if visible {
+            self.home_user_data_dirty = false;
+        }
+        if refresh_views {
+            if visible {
+                self.home_view.refresh_user_data_shelves();
+            }
+            self.fetch_views_and_update(self_weak, visible, None);
+        } else if visible {
+            self.home_view
+                .refresh_with_views(Some(self.libraries.clone()));
+        }
+    }
+
+    fn cancel_sync_debounce(&mut self) {
+        if let Some(source) = self.sync_debounce.take() {
+            source.remove();
+        }
+    }
+
+    fn schedule_sync_flush(&mut self, self_weak: &AppWeak) {
+        self.cancel_sync_debounce();
+        let generation = self.api.generation();
+        let weak = self_weak.clone();
+        self.sync_debounce = Some(glib::timeout_add_local_once(
+            CONTENT_CHANGE_DEBOUNCE,
+            move || {
+                if let Some(rc) = weak.upgrade() {
+                    let mut app = rc.borrow_mut();
+                    app.sync_debounce = None;
+                    if app.api.generation() == generation {
+                        app.flush_pending_sync(&weak);
+                    }
+                }
+            },
+        ));
+    }
+
+    fn flush_pending_sync(&mut self, self_weak: &AppWeak) {
+        if !self.api.is_authenticated() {
+            return;
+        }
+        let Some(pending) = self.sync_coalescer.take_pending() else {
+            return;
+        };
+        if self.playback.is_active_sync() {
+            self.sync_coalescer.requeue_while_playing(pending);
+            return;
+        }
+        if pending.full_refresh {
+            if !pending.user_data.is_empty() {
+                self.apply_user_data_updates_in_place(&pending.user_data, true, false);
+            }
+            self.refresh_content(self_weak, false, false);
+            return;
+        }
+        let mut refreshed_visible_lib = false;
+        if !pending.library.is_empty() {
+            self.sync_home(self_weak, true, !pending.library.folder_ids.is_empty());
+            refreshed_visible_lib = self.refresh_libraries_and_nav(Some(&pending.library), false);
+        }
+        if !pending.user_data.is_empty() {
+            if pending.library.is_empty() {
+                self.sync_home(self_weak, false, false);
+            }
+            self.apply_user_data_updates_in_place(&pending.user_data, true, !refreshed_visible_lib);
+        }
+    }
+
+    fn apply_user_data_updates_in_place(
+        &self,
+        updates: &[UserDataChangeItem],
+        refresh_series_on_root_match: bool,
+        refresh_visible_library: bool,
+    ) {
+        let visible_page = self.nav.visible_page();
+        let visible_root_lib = (visible_page.as_ref() == Some(&self.root_page))
+            .then(|| self.root_stack.visible_child_name().map(|n| n.to_string()))
+            .flatten();
+        for (id, view) in &self.library_views {
+            if visible_root_lib.as_deref() == Some(id.as_str()) {
+                if refresh_visible_library {
+                    if let Some(name) = self.nav_targets.get(id) {
+                        view.refresh(id, name);
+                    }
+                }
+            } else {
                 view.invalidate();
             }
         }
-        if let Some(id) = visible_root_id {
-            if let Some(name) = self.nav_targets.get(&id).cloned() {
-                if let Some(view) = self.library_views.get(&id) {
-                    apply_library_refresh(view, &id, &name, library_refresh, visible_root_loading);
-                }
-            }
-        }
-        if !refresh_open_pages {
-            return;
-        }
-        let Some(visible) = visible_page else {
-            return;
-        };
-        if let Some(entry) = self
-            .nav_entries
-            .iter()
-            .find(|entry| entry.page() == &visible)
-        {
+        for entry in &self.nav_entries {
             match entry {
-                NavEntry::Detail {
-                    view,
-                    item_id,
-                    item_name,
-                    ..
-                } => view.refresh(item_id, item_name),
+                NavEntry::Detail { view, .. } => view.apply_user_data_updates(updates),
                 NavEntry::Series {
                     view,
                     item_id,
                     item_name,
                     ..
-                } => view.refresh(item_id, item_name),
-                NavEntry::Season {
-                    view,
-                    item_id,
-                    item_name,
-                    ..
-                } => view.refresh(item_id, item_name),
+                } if view.apply_user_data_updates(updates) && refresh_series_on_root_match => {
+                    view.refresh(item_id, item_name);
+                }
                 NavEntry::Folder {
+                    page,
                     view,
                     item_id,
                     item_name,
-                    ..
-                } => apply_library_refresh(
-                    view,
-                    item_id,
-                    item_name,
-                    library_refresh,
-                    visible_folder_loading,
-                ),
+                } => {
+                    if visible_page.as_ref() == Some(page) {
+                        if refresh_visible_library {
+                            view.refresh(item_id, item_name);
+                        }
+                    } else {
+                        view.invalidate();
+                    }
+                }
+                _ => {}
             }
         }
+    }
+
+    fn refresh_after_login(&mut self, self_weak: &AppWeak, views: Option<Vec<BaseItemDto>>) {
+        self.home_dirty = false;
+        self.home_user_data_dirty = false;
+        match views {
+            Some(views) => {
+                self.apply_libraries(views.clone());
+                self.home_view.refresh_with_views(Some(views));
+            }
+            None => {
+                self.home_view.refresh_user_data_shelves();
+                self.fetch_views_and_update(self_weak, true, None);
+            }
+        }
+    }
+
+    fn resync_all(&mut self, self_weak: &AppWeak) {
+        self.cancel_sync_debounce();
+        self.sync_coalescer.clear();
+        cache::invalidate_freshness();
+        self.refresh_content(self_weak, true, true);
+    }
+
+    fn refresh_content(&mut self, self_weak: &AppWeak, refresh_views: bool, full_reconcile: bool) {
+        cache::invalidate_freshness();
+        self.sync_home(self_weak, true, refresh_views || self.libraries.is_empty());
+        self.refresh_libraries_and_nav(None, full_reconcile);
+    }
+
+    fn refresh_libraries_and_nav(
+        &mut self,
+        delta: Option<&LibraryChangeDelta>,
+        full_reconcile: bool,
+    ) -> bool {
+        let touches_folder =
+            |id: &str| delta.is_none_or(|d| d.folder_ids.is_empty() || d.touches_folder(id));
+        for (id, view) in &self.library_views {
+            if touches_folder(id) {
+                view.invalidate();
+            }
+        }
+        for entry in &self.nav_entries {
+            if let NavEntry::Folder { view, item_id, .. } = entry {
+                if touches_folder(item_id) {
+                    view.invalidate();
+                }
+            }
+        }
+        let Some(visible) = self.nav.visible_page() else {
+            return false;
+        };
+        if visible == self.root_page {
+            if let Some(id) = self.root_stack.visible_child_name().map(|n| n.to_string()) {
+                if touches_folder(&id) {
+                    if let (Some(name), Some(view)) = (
+                        self.nav_targets.get(&id).cloned(),
+                        self.library_views.get(&id),
+                    ) {
+                        if full_reconcile {
+                            view.refresh_full(&id, &name);
+                        } else {
+                            view.refresh(&id, &name);
+                        }
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        let Some(entry) = self.nav_entries.iter().find(|e| e.page() == &visible) else {
+            return false;
+        };
+        match entry {
+            NavEntry::Detail {
+                view,
+                item_id,
+                item_name,
+                ..
+            } if delta.is_none_or(|d| d.touches_item(item_id)) => {
+                view.refresh(item_id, item_name);
+            }
+            NavEntry::Series {
+                view,
+                item_id,
+                item_name,
+                ..
+            } => {
+                view.refresh(item_id, item_name);
+            }
+            NavEntry::Season {
+                view,
+                item_id,
+                item_name,
+                ..
+            } => view.refresh(item_id, item_name),
+            NavEntry::Folder {
+                view,
+                item_id,
+                item_name,
+                ..
+            } if touches_folder(item_id) => {
+                if full_reconcile {
+                    view.refresh_full(item_id, item_name);
+                } else {
+                    view.refresh(item_id, item_name);
+                }
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn fetch_views_and_update(
+        &mut self,
+        self_weak: &AppWeak,
+        update_home_latest: bool,
+        warm_auth: Option<(bool, SavedServer, String)>,
+    ) {
+        let api = self.api.clone();
+        let (session, generation) = api.snapshot_with_generation();
+        let weak = self_weak.clone();
+        let (tx, rx) = bounded(1);
+        runtime().spawn(async move {
+            let _ = tx.send(fetch_and_cache_views(&api, &session).await).await;
+        });
+        glib::spawn_future_local(async move {
+            let (Ok(res), Some(rc)) = (rx.recv().await, weak.upgrade()) else {
+                return;
+            };
+            let mut a = rc.borrow_mut();
+            if a.api.generation() != generation {
+                return;
+            }
+            match res {
+                Ok(views) => {
+                    a.apply_libraries(views.clone());
+                    if update_home_latest {
+                        a.home_view.refresh_latest_shelves(Some(views));
+                    }
+                }
+                Err(err) if warm_auth.is_some() && is_auth_error(&err) => {
+                    let (automatic, server, username) = warm_auth.unwrap();
+                    a.disconnect_session();
+                    a.prompt_relogin(automatic, server, username);
+                }
+                Err(_) if warm_auth.is_some() => a.toast.add_toast(adw::Toast::new(
+                    "Could not reach server; showing cached content.",
+                )),
+                Err(_) => {}
+            }
+        });
+    }
+
+    fn apply_libraries(&mut self, views: Vec<BaseItemDto>) {
+        let filtered: Vec<BaseItemDto> = views
+            .into_iter()
+            .filter(|v| v.is_video_library() && v.id.as_deref().is_some_and(|id| !id.is_empty()))
+            .collect();
+        let unchanged = !self.library_views.is_empty()
+            && self
+                .libraries
+                .iter()
+                .map(|l| (&l.id, &l.name, &l.collection_type))
+                .eq(filtered
+                    .iter()
+                    .map(|l| (&l.id, &l.name, &l.collection_type)));
+        if !unchanged {
+            self.libraries = filtered;
+            self.apply_library_preferences();
+        }
+        let visible_ids: Vec<String> = self
+            .ordered_libraries()
+            .into_iter()
+            .filter_map(|lib| {
+                let id = lib.id.filter(|id| !id.is_empty())?;
+                (!self.config.hidden_libraries.iter().any(|h| h == &id)).then_some(id)
+            })
+            .collect();
+        self.schedule_catalog_sync(visible_ids);
     }
 
     fn reset_topbar_libraries(&mut self) {
@@ -1237,11 +1399,12 @@ impl App {
         }
     }
 
-    fn select_home(&mut self) {
+    fn select_home(&mut self, self_weak: &AppWeak) {
         self.play_slot.cancel();
         self.set_root_tab("home");
         self.root_page.set_title("Home");
         self.nav_to_root();
+        self.flush_home_if_dirty(self_weak);
     }
 
     fn open_search(&mut self) {
@@ -1281,8 +1444,10 @@ impl App {
 
     fn apply_library_preferences(&mut self) {
         let _guard = SuppressTabNotify::enter(&self.suppress_tab_notify);
-        self.root_stack.set_visible_child_name("home");
-        self.root_page.set_title("Home");
+        let previous_tab = self
+            .root_stack
+            .visible_child_name()
+            .map(|name| name.to_string());
         for view in self.library_views.values() {
             let widget: gtk::Widget = view.widget.clone().upcast();
             self.root_stack.remove(&widget);
@@ -1301,6 +1466,19 @@ impl App {
             }
             let name = library.name.clone().unwrap_or_default();
             self.ensure_library_page(id, &name, crate::ui::library_icon(&library));
+        }
+        if let Some(prev) = previous_tab.filter(|tab| self.root_stack.child_by_name(tab).is_some())
+        {
+            self.root_stack.set_visible_child_name(&prev);
+            let title = self
+                .nav_targets
+                .get(&prev)
+                .cloned()
+                .unwrap_or_else(|| "Home".to_string());
+            self.root_page.set_title(&title);
+        } else {
+            self.root_stack.set_visible_child_name("home");
+            self.root_page.set_title("Home");
         }
     }
 
@@ -1350,7 +1528,7 @@ impl App {
         self.config.use_episode_images = enabled;
         self.save_config_async(None);
         self.home_view.set_use_episode_images(enabled);
-        self.home_view.refresh();
+        self.home_view.refresh_user_data_shelves();
     }
 
     fn set_play_whole_series(&mut self, enabled: bool) {
@@ -1451,7 +1629,8 @@ impl App {
         }
 
         if self.api.is_authenticated() {
-            self.home_view.refresh();
+            let views = (!self.libraries.is_empty()).then(|| self.libraries.clone());
+            self.home_view.refresh_with_views(views);
         }
 
         self.nav_to_root();
@@ -1524,9 +1703,21 @@ impl App {
         );
     }
 
+    fn episode_seed_from_open_series(&self, episode_id: &str) -> DetailSeed {
+        self.nav_entries
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                NavEntry::Series { view, .. } => view.episode_seed(episode_id),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
     fn open_item(&mut self, id: &str, name: &str, item_type: &str) {
         self.play_slot.cancel();
         if item_type == "Episode" {
+            let seed = self.episode_seed_from_open_series(id);
             let play_whole_series = self.config.play_whole_series;
             if let Some(visible) = self.nav.visible_page() {
                 if let Some(NavEntry::Detail {
@@ -1541,7 +1732,7 @@ impl App {
                 {
                     page.set_title(name);
                     view.set_play_whole_series(play_whole_series);
-                    view.load(id, name);
+                    view.load_with_seed(id, name, false, seed);
                     *item_id = id.to_string();
                     *item_name = name.to_string();
                     return;
@@ -1609,6 +1800,11 @@ impl App {
                 });
             }
             _ => {
+                let seed = if item_type == "Episode" {
+                    self.episode_seed_from_open_series(id)
+                } else {
+                    DetailSeed::default()
+                };
                 let view = DetailView::new(self.api.clone(), self.playback.clone(), editorial);
                 view.set_open_item(self.navigate());
                 view.set_play_item(self.play());
@@ -1625,7 +1821,7 @@ impl App {
                     .build();
                 self.watch_page_palette(&page, view.palette_page());
                 self.nav.push(&page);
-                view.load(id, name);
+                view.load_with_seed(id, name, false, seed);
                 self.nav_entries.push(NavEntry::Detail {
                     page,
                     view,
@@ -1659,11 +1855,14 @@ impl App {
 
     fn disconnect_session(&mut self) {
         self.stop_playback();
+        self.cancel_sync_debounce();
+        self.sync_coalescer.clear();
+        self.home_dirty = false;
+        self.home_user_data_dirty = false;
         let mut session = self.api.snapshot();
         session.token = None;
         session.user_id = None;
         self.api.set_session(session);
-        self.local_content_change_until = None;
         self.reset_authenticated_views();
     }
 
@@ -1692,61 +1891,6 @@ impl App {
         self.show_login("");
     }
 
-    fn apply_loaded_libraries(&mut self, views: Vec<crate::api::models::BaseItemDto>) {
-        self.reset_topbar_libraries();
-        self.libraries = views
-            .into_iter()
-            .filter(|view| {
-                view.is_video_library() && view.id.as_deref().is_some_and(|id| !id.is_empty())
-            })
-            .collect();
-        self.apply_library_preferences();
-        let visible_ids: Vec<String> = self
-            .ordered_libraries()
-            .into_iter()
-            .filter_map(|lib| {
-                let id = lib.id.filter(|id| !id.is_empty())?;
-                (!self.config.hidden_libraries.iter().any(|h| h == &id)).then_some(id)
-            })
-            .collect();
-        self.schedule_catalog_sync(visible_ids);
-    }
-
-    fn build_topbar_libraries(&mut self, self_weak: &AppWeak) {
-        self.reset_topbar_libraries();
-        let api = self.api.clone();
-        let session = api.snapshot();
-        let generation = api.generation();
-        let weak = self_weak.clone();
-        let (tx, rx) = bounded(1);
-        runtime().spawn(async move {
-            let result = api.views_with(&session).await;
-            if let Ok(ref views) = result {
-                if api.generation() == generation {
-                    if let Some(scope) = crate::ui::cache::CacheScope::from_session(&session) {
-                        let views = views.clone();
-                        let _ = crate::ui::cache::with_store(move |s| {
-                            s.save_bundle(&scope, &[], &[("home:views", &views)])
-                        })
-                        .await;
-                    }
-                }
-            }
-            let _ = tx.send(result).await;
-        });
-        glib::spawn_future_local(async move {
-            if let Ok(Ok(views)) = rx.recv().await {
-                let Some(rc) = weak.upgrade() else {
-                    return;
-                };
-                let mut a = rc.borrow_mut();
-                if a.api.generation() == generation {
-                    a.apply_loaded_libraries(views);
-                }
-            }
-        });
-    }
-
     fn schedule_catalog_sync(&self, library_ids: Vec<String>) {
         if library_ids.is_empty() {
             self.catalog_sync_slot.cancel();
@@ -1756,7 +1900,7 @@ impl App {
         self.catalog_sync_slot.spawn_with(
             &self.api,
             move |api, session, generation| async move {
-                crate::ui::cache::sync_catalog_background(
+                cache::sync_catalog_background(
                     &api,
                     &session,
                     generation,
@@ -1801,7 +1945,11 @@ impl App {
             return;
         }
         match result {
-            Ok(Ok(Some((session, views, origin)))) => {
+            Ok(Ok(Some(ConnectOutcome::Cold {
+                session,
+                views,
+                origin,
+            }))) => {
                 self.install_authenticated_session(
                     session,
                     account.username,
@@ -1810,47 +1958,86 @@ impl App {
                 self.refresh_after_login(weak, Some(views));
                 self.show_main();
             }
+            Ok(Ok(Some(ConnectOutcome::Warm {
+                session,
+                views,
+                origin,
+            }))) => {
+                let username = account.username.clone();
+                self.install_authenticated_session(
+                    session,
+                    username.clone(),
+                    origin == crate::config::TokenOrigin::NeedsPersist,
+                );
+                self.apply_libraries(views);
+                self.show_main();
+                self.home_view.refresh_user_data_shelves();
+                self.fetch_views_and_update(weak, true, Some((automatic, server, username)));
+            }
             Ok(Ok(None)) => {
                 self.show_login("Select an account to sign in.");
                 if !automatic {
                     self.login_page.add_account(server, Some(account.username));
                 }
             }
-            Ok(Err(error)) => {
-                let invalid_token = error
-                    .chain()
-                    .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
-                    .any(|cause| {
-                        matches!(
-                            cause.status(),
-                            Some(
-                                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-                            )
-                        )
-                    });
-                if invalid_token {
-                    self.show_login("This account needs to sign in again.");
-                    if !automatic {
-                        self.login_page.add_account(server, Some(account.username));
-                    }
-                } else {
-                    self.show_login("Could not reconnect. Check the server connection, then select the account to retry.");
-                }
+            Ok(Err(error)) if is_auth_error(&error) => {
+                self.prompt_relogin(automatic, server, account.username);
+            }
+            Ok(Err(_)) => {
+                self.show_login(
+                    "Could not reconnect. Check the server connection, then select the account to retry.",
+                );
             }
             Err(_) => {
                 self.show_login("Connection task ended unexpectedly. Select an account to retry.")
             }
         }
     }
+
+    fn prompt_relogin(&mut self, automatic: bool, server: SavedServer, username: String) {
+        self.show_login("This account needs to sign in again.");
+        if !automatic {
+            self.login_page.add_account(server, Some(username));
+        }
+    }
 }
 
-type ConnectResult = anyhow::Result<
-    Option<(
-        Session,
-        Vec<crate::api::models::BaseItemDto>,
-        crate::config::TokenOrigin,
-    )>,
->;
+enum ConnectOutcome {
+    Cold {
+        session: Session,
+        views: Vec<BaseItemDto>,
+        origin: crate::config::TokenOrigin,
+    },
+    Warm {
+        session: Session,
+        views: Vec<BaseItemDto>,
+        origin: crate::config::TokenOrigin,
+    },
+}
+
+type ConnectResult = anyhow::Result<Option<ConnectOutcome>>;
+
+async fn fetch_and_cache_views(api: &Api, session: &Session) -> anyhow::Result<Vec<BaseItemDto>> {
+    let views = api.views_with(session).await?;
+    if let Some(scope) = CacheScope::from_session(session) {
+        let to_save = views.clone();
+        let _ = cache::with_store(move |s| s.save_bundle(&scope, &[], &[("home:views", &to_save)]))
+            .await;
+    }
+    Ok(views)
+}
+
+fn is_auth_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|c| c.downcast_ref::<reqwest::Error>())
+        .any(|c| {
+            matches!(
+                c.status(),
+                Some(reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN)
+            )
+        })
+}
 
 fn spawn_account_connect(
     api: Api,
@@ -1877,8 +2064,28 @@ fn spawn_account_connect(
                 return Ok(None);
             };
             candidate.token = Some(token);
-            let views = api.views_with(&candidate).await?;
-            Ok(Some((candidate, views, origin)))
+            let cached_views = match CacheScope::from_session(&candidate) {
+                Some(scope) => cache::with_store(move |s| s.get_collection(&scope, "home:views"))
+                    .await
+                    .flatten()
+                    .map(|snap| snap.items)
+                    .filter(|views| !views.is_empty()),
+                None => None,
+            };
+            if let Some(views) = cached_views {
+                Ok(Some(ConnectOutcome::Warm {
+                    session: candidate,
+                    views,
+                    origin,
+                }))
+            } else {
+                let views = fetch_and_cache_views(&api, &candidate).await?;
+                Ok(Some(ConnectOutcome::Cold {
+                    session: candidate,
+                    views,
+                    origin,
+                }))
+            }
         }
         .await;
         let _ = tx.send(result).await;
@@ -2123,7 +2330,7 @@ fn wire_app(app: &AppRef) {
                     return;
                 };
                 if name == "home" {
-                    rc.borrow_mut().select_home();
+                    rc.borrow_mut().select_home(&weak);
                 } else {
                     let target = rc.borrow().nav_targets.get(&name).cloned();
                     if let Some(title) = target {

@@ -307,13 +307,16 @@ pub enum ApiEvent {
     },
     UserDataChanged {
         generation: u64,
-        user_id: Option<String>,
-        updates: Vec<(String, UserDataDto)>,
+        items: Vec<UserDataChangeItem>,
     },
     LibraryChanged {
         generation: u64,
-        removed: Vec<String>,
-        has_delta: bool,
+        delta: LibraryChangeDelta,
+    },
+    LocalUserDataChanged {
+        generation: u64,
+        item_id: String,
+        user_data: UserDataDto,
     },
     LocalContentChanged(u64),
     WebSocketConnected,
@@ -372,32 +375,37 @@ impl Api {
         }
     }
 
-    pub(crate) fn emit_user_data_changed_if_current(
+    pub fn emit_user_data_changed_if_current(
         &self,
         generation: u64,
-        user_id: Option<String>,
-        updates: Vec<(String, UserDataDto)>,
+        items: Vec<UserDataChangeItem>,
     ) {
-        if self.snapshot_with_generation().1 == generation {
-            let _ = self.events.send(ApiEvent::UserDataChanged {
-                generation,
-                user_id,
-                updates,
-            });
+        if self.snapshot_with_generation().1 == generation && !items.is_empty() {
+            let _ = self
+                .events
+                .send(ApiEvent::UserDataChanged { generation, items });
         }
     }
 
-    pub(crate) fn emit_library_changed_if_current(
+    pub fn emit_library_changed_if_current(&self, generation: u64, delta: LibraryChangeDelta) {
+        if self.snapshot_with_generation().1 == generation {
+            let _ = self
+                .events
+                .send(ApiEvent::LibraryChanged { generation, delta });
+        }
+    }
+
+    pub fn emit_local_user_data_changed_if_current(
         &self,
         generation: u64,
-        removed: Vec<String>,
-        has_delta: bool,
+        item_id: String,
+        user_data: UserDataDto,
     ) {
         if self.snapshot_with_generation().1 == generation {
-            let _ = self.events.send(ApiEvent::LibraryChanged {
+            let _ = self.events.send(ApiEvent::LocalUserDataChanged {
                 generation,
-                removed,
-                has_delta,
+                item_id,
+                user_data,
             });
         }
     }
@@ -1488,7 +1496,7 @@ impl Api {
         Ok(())
     }
 
-    pub async fn mark_watched(&self, item_id: &str, watched: bool) -> Result<()> {
+    pub async fn mark_watched(&self, item_id: &str, watched: bool) -> Result<UserDataDto> {
         let (session, generation) = self.snapshot_with_generation();
         let user_id = encode_path_segment(require_user_id(&session)?);
         let raw_item_id = item_id.to_string();
@@ -1499,17 +1507,30 @@ impl Api {
         } else {
             (Method::DELETE, "marking unwatched")
         };
-        self.send_authed(
-            &session,
-            Some(generation),
-            method,
-            &path,
-            |req| req,
-            context_msg,
-        )
-        .await?;
-        self.emit_content_changed_for_items_if_current(generation, vec![raw_item_id]);
-        Ok(())
+        let bytes = self
+            .send_authed(
+                &session,
+                Some(generation),
+                method,
+                &path,
+                |req| req,
+                context_msg,
+            )
+            .await?
+            .bytes()
+            .await
+            .context("reading watched state response")?;
+        let mut user_data =
+            serde_json::from_slice::<UserDataDto>(&bytes).unwrap_or_else(|_| UserDataDto {
+                played: Some(watched),
+                playback_position_ticks: watched.then_some(0),
+                ..Default::default()
+            });
+        if user_data.played.is_none() {
+            user_data.played = Some(watched);
+        }
+        self.emit_local_user_data_changed_if_current(generation, raw_item_id, user_data.clone());
+        Ok(user_data)
     }
 
     // -- Images & raw bytes ---------------------------------------------

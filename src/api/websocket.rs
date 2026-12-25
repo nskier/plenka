@@ -6,7 +6,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
-use super::models::UserDataDto;
+use super::models::{jellyfin_ids_equal, LibraryChangeDelta, UserDataChangeItem};
 use super::{Api, Session};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -25,16 +25,14 @@ enum WsOutcome {
     Disconnected(DisconnectKind),
 }
 
+#[derive(Debug, PartialEq)]
 enum ParsedWsMessage {
-    ContentChanged,
     UserDataChanged {
         user_id: Option<String>,
-        updates: Vec<(String, UserDataDto)>,
+        items: Vec<UserDataChangeItem>,
     },
-    LibraryChanged {
-        removed: Vec<String>,
-        has_delta: bool,
-    },
+    LibraryChanged(LibraryChangeDelta),
+    ContentChanged,
     ForceKeepAlive(Duration),
     KeepAlive,
     Other,
@@ -198,18 +196,25 @@ impl Api {
                 message = socket.next() => match message {
                     Some(Ok(Message::Text(text))) => {
                         match parse_websocket_message(&text) {
+                            ParsedWsMessage::UserDataChanged { user_id, items } => {
+                                let for_active_user = match (
+                                    user_id.as_deref().filter(|id| !id.is_empty()),
+                                    session.user_id.as_deref().filter(|id| !id.is_empty()),
+                                ) {
+                                    (Some(ws_uid), Some(sess_uid)) => {
+                                        jellyfin_ids_equal(ws_uid, sess_uid)
+                                    }
+                                    _ => true,
+                                };
+                                if for_active_user && !items.is_empty() {
+                                    self.emit_user_data_changed_if_current(generation, items);
+                                }
+                            }
+                            ParsedWsMessage::LibraryChanged(delta) => {
+                                self.emit_library_changed_if_current(generation, delta);
+                            }
                             ParsedWsMessage::ContentChanged => {
                                 self.emit_content_changed_if_current(generation);
-                            }
-                            ParsedWsMessage::UserDataChanged { user_id, updates } => {
-                                self.emit_user_data_changed_if_current(
-                                    generation, user_id, updates,
-                                );
-                            }
-                            ParsedWsMessage::LibraryChanged { removed, has_delta } => {
-                                self.emit_library_changed_if_current(
-                                    generation, removed, has_delta,
-                                );
                             }
                             ParsedWsMessage::ForceKeepAlive(interval) => {
                                 keepalive_interval = Some(interval);
@@ -285,83 +290,15 @@ fn build_websocket_request(
     Ok(request)
 }
 
-fn json_string_array(val: Option<&serde_json::Value>) -> Option<Vec<String>> {
-    val?.as_array().map(|arr| {
-        arr.iter()
-            .filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string))
-            .collect()
-    })
-}
-
 fn parse_websocket_message(message: &str) -> ParsedWsMessage {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(message) else {
         return ParsedWsMessage::Other;
     };
-    let data = value.get("Data");
     match value.get("MessageType").and_then(|kind| kind.as_str()) {
-        Some("UserDataChanged") => {
-            let user_id = data
-                .and_then(|d| d.get("UserId"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let updates: Vec<(String, UserDataDto)> = data
-                .and_then(|d| d.get("UserDataList"))
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|entry| {
-                            let id = entry
-                                .get("ItemId")
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.is_empty())?
-                                .to_string();
-                            let ud = serde_json::from_value::<UserDataDto>(entry.clone()).ok()?;
-                            Some((id, ud))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            if updates.is_empty() {
-                ParsedWsMessage::ContentChanged
-            } else {
-                ParsedWsMessage::UserDataChanged { user_id, updates }
-            }
-        }
-        Some("LibraryChanged") => {
-            let added = json_string_array(data.and_then(|d| d.get("ItemsAdded")));
-            let updated = json_string_array(data.and_then(|d| d.get("ItemsUpdated")));
-            let removed = json_string_array(data.and_then(|d| d.get("ItemsRemoved")));
-            if added.is_none() && updated.is_none() && removed.is_none() {
-                ParsedWsMessage::ContentChanged
-            } else {
-                let removed = removed.unwrap_or_default();
-                let has_delta =
-                    added.is_some_and(|v| !v.is_empty()) || updated.is_some_and(|v| !v.is_empty());
-                if removed.is_empty() && !has_delta {
-                    ParsedWsMessage::Other
-                } else {
-                    ParsedWsMessage::LibraryChanged { removed, has_delta }
-                }
-            }
-        }
-        Some("ItemRemoved") => {
-            let id = data
-                .and_then(|d| d.as_str().or_else(|| d.get("Id").and_then(|v| v.as_str())))
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            match id {
-                Some(id) => ParsedWsMessage::LibraryChanged {
-                    removed: vec![id],
-                    has_delta: false,
-                },
-                None => ParsedWsMessage::ContentChanged,
-            }
-        }
-        Some("ItemAdded" | "ItemUpdated") => ParsedWsMessage::LibraryChanged {
-            removed: Vec::new(),
-            has_delta: true,
-        },
+        Some("UserDataChanged") => parse_user_data_changed(value.get("Data")),
+        Some("LibraryChanged") => parse_library_changed(value.get("Data")),
+        Some("ItemRemoved") => parse_single_item_change(value.get("Data"), true),
+        Some("ItemAdded" | "ItemUpdated") => parse_single_item_change(value.get("Data"), false),
         Some("ForceKeepAlive") => {
             let secs = value
                 .get("Data")
@@ -373,6 +310,82 @@ fn parse_websocket_message(message: &str) -> ParsedWsMessage {
         Some("KeepAlive") => ParsedWsMessage::KeepAlive,
         _ => ParsedWsMessage::Other,
     }
+}
+
+fn parse_user_data_changed(data: Option<&serde_json::Value>) -> ParsedWsMessage {
+    let Some(data) = data.and_then(|v| v.as_object()) else {
+        return ParsedWsMessage::ContentChanged;
+    };
+    let user_id = data
+        .get("UserId")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let Some(list) = data.get("UserDataList") else {
+        // Servers/fixtures sending an empty Data object without UserDataList
+        // fall back to a general content-changed signal.
+        return ParsedWsMessage::ContentChanged;
+    };
+    let Ok(items) = serde_json::from_value::<Vec<UserDataChangeItem>>(list.clone()) else {
+        return ParsedWsMessage::ContentChanged;
+    };
+    let items: Vec<UserDataChangeItem> = items
+        .into_iter()
+        .filter(|entry| !entry.item_id.is_empty())
+        .collect();
+    if items.is_empty() {
+        return ParsedWsMessage::Other;
+    }
+    ParsedWsMessage::UserDataChanged { user_id, items }
+}
+
+fn parse_library_changed(data: Option<&serde_json::Value>) -> ParsedWsMessage {
+    let Some(obj) = data.and_then(|v| v.as_object()) else {
+        return ParsedWsMessage::ContentChanged;
+    };
+    let collect = |keys: &[&str]| -> Vec<String> {
+        keys.iter()
+            .filter_map(|k| obj.get(*k)?.as_array())
+            .flatten()
+            .filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string))
+            .collect()
+    };
+    let mut delta = LibraryChangeDelta::default();
+    delta.merge(LibraryChangeDelta {
+        item_ids: collect(&["ItemsAdded", "ItemsUpdated"]),
+        folder_ids: collect(&["CollectionFolders", "FoldersAddedTo", "FoldersRemovedFrom"]),
+        removed_ids: collect(&["ItemsRemoved"]),
+    });
+    if delta.is_empty() {
+        ParsedWsMessage::ContentChanged
+    } else {
+        ParsedWsMessage::LibraryChanged(delta)
+    }
+}
+
+fn parse_single_item_change(data: Option<&serde_json::Value>, removed: bool) -> ParsedWsMessage {
+    let Some(id) = data
+        .and_then(|d| {
+            d.get("Id")
+                .or_else(|| d.get("ItemId"))
+                .and_then(|v| v.as_str())
+                .or_else(|| d.as_str())
+        })
+        .filter(|id| !id.is_empty())
+    else {
+        return ParsedWsMessage::ContentChanged;
+    };
+    let delta = if removed {
+        LibraryChangeDelta {
+            removed_ids: vec![id.to_string()],
+            ..Default::default()
+        }
+    } else {
+        LibraryChangeDelta {
+            item_ids: vec![id.to_string()],
+            ..Default::default()
+        }
+    };
+    ParsedWsMessage::LibraryChanged(delta)
 }
 
 fn jittered_backoff(base: Duration) -> Duration {
@@ -422,8 +435,8 @@ mod websocket_contract_tests {
             parse_websocket_message(
                 r#"{"MessageType":"UserDataChanged","Data":{"UserId":"u1","UserDataList":[{"ItemId":"m1","Played":true}]}}"#
             ),
-            ParsedWsMessage::UserDataChanged { ref user_id, ref updates }
-                if user_id.as_deref() == Some("u1") && updates.len() == 1 && updates[0].0 == "m1" && updates[0].1.played == Some(true)
+            ParsedWsMessage::UserDataChanged { ref user_id, ref items }
+                if user_id.as_deref() == Some("u1") && items.len() == 1 && items[0].item_id == "m1" && items[0].user_data.played == Some(true)
         ));
         assert!(websocket_message_changes_content(
             r#"{"MessageType":"LibraryChanged","Data":{}}"#
@@ -432,8 +445,8 @@ mod websocket_contract_tests {
             parse_websocket_message(
                 r#"{"MessageType":"LibraryChanged","Data":{"ItemsAdded":[],"ItemsUpdated":[],"ItemsRemoved":["m1"]}}"#
             ),
-            ParsedWsMessage::LibraryChanged { ref removed, has_delta: false }
-                if removed == &["m1"]
+            ParsedWsMessage::LibraryChanged(ref delta)
+                if delta.removed_ids == ["m1"] && delta.item_ids.is_empty()
         ));
         assert!(!websocket_message_changes_content(
             r#"{"MessageType":"ForceKeepAlive","Data":30}"#
@@ -442,6 +455,70 @@ mod websocket_contract_tests {
             r#"{"MessageType":"KeepAlive"}"#
         ));
         assert!(!websocket_message_changes_content("not JSON"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::result_large_err)]
+    async fn websocket_parses_deltas_and_filters_other_users() {
+        assert_eq!(
+            parse_websocket_message(
+                r#"{"MessageType":"UserDataChanged","Data":{"UserId":"u1","UserDataList":[]}}"#
+            ),
+            ParsedWsMessage::Other
+        );
+        assert!(matches!(
+            parse_websocket_message(r#"{"MessageType":"ItemUpdated","Data":{"ItemId":"m7"}}"#),
+            ParsedWsMessage::LibraryChanged(d) if d.item_ids == vec!["m7"]
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_hdr_async(stream, |_: &Request, r: Response| Ok(r))
+                .await
+                .unwrap();
+            for msg in [
+                r#"{"MessageType":"UserDataChanged","Data":{"UserId":"other-user","UserDataList":[{"ItemId":"m-other","Played":true}]}}"#,
+                r#"{"MessageType":"UserDataChanged","Data":{"UserId":"AABBCCDD-1122-3344-5566-77889900AABB","UserDataList":[{"ItemId":"ep-1","Played":true,"PlaybackPositionTicks":0,"PlayCount":3}]}}"#,
+                r#"{"MessageType":"LibraryChanged","Data":{"ItemsAdded":["m9"],"ItemsRemoved":["m2"],"CollectionFolders":["lib-1"]}}"#,
+            ] {
+                socket.send(Message::Text(msg.into())).await.unwrap();
+            }
+            socket.close(None).await.unwrap();
+        });
+
+        let (api, mut events) = Api::new(Client::new(&base, "device".into()));
+        let mut session = api.snapshot();
+        session.user_id = Some("aabbccdd11223344556677889900aabb".into());
+        session.token = Some("fixture-token".into());
+        api.set_session(session.clone());
+        let gen = api.generation();
+
+        tokio::time::timeout(Duration::from_secs(5), api.websocket_once(session, gen))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(matches!(
+            events.recv().await,
+            Some(ApiEvent::WebSocketConnected)
+        ));
+        assert!(matches!(
+            events.recv().await,
+            Some(ApiEvent::UserDataChanged { generation, items })
+                if generation == gen && items.len() == 1 && items[0].item_id == "ep-1"
+                    && items[0].user_data.played == Some(true)
+                    && items[0].user_data.play_count == Some(3)
+        ));
+        assert!(matches!(
+            events.recv().await,
+            Some(ApiEvent::LibraryChanged { generation, delta })
+                if generation == gen && delta.touches_item("m9") && delta.touches_item("m2")
+                    && delta.touches_folder("lib-1")
+        ));
+        assert!(events.try_recv().is_err());
+        server.await.unwrap();
     }
 
     #[tokio::test]

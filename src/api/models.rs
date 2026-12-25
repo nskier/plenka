@@ -52,7 +52,7 @@ pub struct UserDto {
     pub has_password: Option<bool>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct BaseItemDto {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -167,7 +167,7 @@ pub struct BaseItemDto {
     pub(crate) trickplay_loaded: bool,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct NameIdDto {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -396,7 +396,7 @@ pub const VIDEO_LIBRARY_ITEM_TYPES: &[&str] = &[
 pub const LIBRARY_BROWSE_ITEM_TYPES: &[&str] =
     &["Movie", "Series", "Video", "MusicVideo", "BoxSet"];
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct UserDataDto {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -409,9 +409,82 @@ pub struct UserDataDto {
     pub played_percentage: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unplayed_item_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_played_date: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+/// Normalize a Jellyfin GUID/ID for comparison across REST (often dashless)
+/// and WebSocket payloads (often hyphenated).
+pub fn normalize_jellyfin_id(id: &str) -> String {
+    id.chars()
+        .filter(|&c| c != '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+pub fn jellyfin_ids_equal(a: &str, b: &str) -> bool {
+    !a.is_empty()
+        && !b.is_empty()
+        && a.bytes()
+            .filter(|&c| c != b'-')
+            .map(|c| c.to_ascii_lowercase())
+            .eq(b
+                .bytes()
+                .filter(|&c| c != b'-')
+                .map(|c| c.to_ascii_lowercase()))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct UserDataChangeItem {
+    #[serde(default)]
+    pub item_id: String,
+    #[serde(flatten)]
+    pub user_data: UserDataDto,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LibraryChangeDelta {
+    pub item_ids: Vec<String>,
+    pub folder_ids: Vec<String>,
+    pub removed_ids: Vec<String>,
+}
+
+impl LibraryChangeDelta {
+    pub fn is_empty(&self) -> bool {
+        self.item_ids.is_empty() && self.folder_ids.is_empty() && self.removed_ids.is_empty()
+    }
+
+    pub fn touches_item(&self, item_id: &str) -> bool {
+        self.item_ids
+            .iter()
+            .chain(self.removed_ids.iter())
+            .any(|id| jellyfin_ids_equal(id, item_id))
+    }
+
+    pub fn touches_folder(&self, folder_id: &str) -> bool {
+        self.folder_ids
+            .iter()
+            .any(|id| jellyfin_ids_equal(id, folder_id))
+            || self.touches_item(folder_id)
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        extend_unique_ids(&mut self.item_ids, other.item_ids);
+        extend_unique_ids(&mut self.folder_ids, other.folder_ids);
+        extend_unique_ids(&mut self.removed_ids, other.removed_ids);
+    }
+}
+
+fn extend_unique_ids(target: &mut Vec<String>, incoming: Vec<String>) {
+    for id in incoming {
+        if !id.is_empty() && !target.iter().any(|e| jellyfin_ids_equal(e, &id)) {
+            target.push(id);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct MediaSourceInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -450,7 +523,7 @@ pub struct MediaSourceInfo {
     pub video_type: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct MediaStream {
     #[serde(rename = "Type", default)]
@@ -520,7 +593,7 @@ impl MediaStream {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct ChapterInfo {
     pub start_position_ticks: Option<i64>,
@@ -528,7 +601,7 @@ pub struct ChapterInfo {
     pub image_tag: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct TrickplayInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -549,7 +622,7 @@ pub struct TrickplayInfo {
     pub bandwidth: Option<i64>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct MediaUrl {
     pub url: Option<String>,

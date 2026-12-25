@@ -3,11 +3,20 @@ use std::collections::HashMap;
 use adw::gtk;
 use tokio::task::AbortHandle;
 
-use crate::api::models::{items_content_eq, BaseItemDto};
+use crate::api::models::{items_content_eq, jellyfin_ids_equal, BaseItemDto, UserDataChangeItem};
 use crate::api::{Api, FIELD_DETAIL};
 use crate::ui::cache::{self, CacheScope};
+use crate::ui::detail::DetailSeed;
 use crate::ui::editorial::media_page::MediaPage;
+use crate::ui::media::fully_watched;
 use crate::ui::{runtime, Navigate, Play};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SeriesDelta {
+    Unchanged,
+    EpisodesUpdated,
+    SeriesRootChanged,
+}
 
 enum SeriesViewInner {
     Clean(crate::ui::clean::series::SeriesView),
@@ -79,6 +88,20 @@ impl SeriesView {
             SeriesViewInner::Editorial(view) => view.refresh(series_id, name),
         }
     }
+
+    pub(crate) fn episode_seed(&self, episode_id: &str) -> Option<DetailSeed> {
+        match &self.inner {
+            SeriesViewInner::Clean(view) => view.episode_seed(episode_id),
+            SeriesViewInner::Editorial(view) => view.episode_seed(episode_id),
+        }
+    }
+
+    pub fn apply_user_data_updates(&self, updates: &[UserDataChangeItem]) -> bool {
+        match &self.inner {
+            SeriesViewInner::Clean(view) => view.apply_user_data_updates(updates),
+            SeriesViewInner::Editorial(view) => view.apply_user_data_updates(updates),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -102,6 +125,131 @@ impl SeriesBundle {
                     .is_some_and(|ov| items_content_eq(v, ov))
             })
     }
+
+    pub fn episode_seed(&self, episode_id: &str) -> Option<DetailSeed> {
+        let item = self
+            .episodes
+            .values()
+            .flatten()
+            .find(|ep| {
+                ep.id
+                    .as_deref()
+                    .is_some_and(|id| jellyfin_ids_equal(id, episode_id))
+            })?
+            .clone();
+        let sid = item
+            .season_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| item.parent_id.as_deref().filter(|s| !s.is_empty()));
+        let season = sid.and_then(|sid| {
+            let eps = self
+                .episodes
+                .iter()
+                .find(|(id, _)| jellyfin_ids_equal(id, sid))
+                .map(|(_, eps)| eps.clone())?;
+            let name = self
+                .seasons
+                .iter()
+                .find(|s| {
+                    s.id.as_deref()
+                        .is_some_and(|id| jellyfin_ids_equal(id, sid))
+                })
+                .and_then(|s| s.name.clone());
+            Some((sid.to_string(), name, eps))
+        });
+        Some(DetailSeed {
+            item: Some(item),
+            season,
+        })
+    }
+
+    pub fn apply_user_data_updates(
+        &mut self,
+        updates: &[UserDataChangeItem],
+        episode_state: &mut [BaseItemDto],
+    ) -> SeriesDelta {
+        let mut matched = false;
+        for ep in self
+            .episodes
+            .values_mut()
+            .flatten()
+            .chain(episode_state.iter_mut())
+        {
+            if let Some(id) = ep.id.as_deref() {
+                if let Some(delta) = updates.iter().find(|u| jellyfin_ids_equal(&u.item_id, id)) {
+                    ep.user_data = Some(delta.user_data.clone());
+                    matched = true;
+                }
+            }
+        }
+        if matched {
+            let all_eps: Vec<BaseItemDto> = self.episodes.values().flatten().cloned().collect();
+            self.next_up = compute_next_up_episode(&all_eps).into_iter().collect();
+            return SeriesDelta::EpisodesUpdated;
+        }
+        if self
+            .series
+            .id
+            .as_deref()
+            .is_some_and(|sid| updates.iter().any(|u| jellyfin_ids_equal(&u.item_id, sid)))
+        {
+            SeriesDelta::SeriesRootChanged
+        } else {
+            SeriesDelta::Unchanged
+        }
+    }
+}
+
+fn played_at(ep: &BaseItemDto) -> &str {
+    ep.user_data
+        .as_ref()
+        .and_then(|u| u.last_played_date.as_deref())
+        .unwrap_or("")
+}
+
+/// Compute Next Up / Resume directly from loaded episodes (avoids global NextUp(100)).
+pub(crate) fn compute_next_up_episode(episodes: &[BaseItemDto]) -> Option<BaseItemDto> {
+    let has_regular = episodes
+        .iter()
+        .any(|ep| ep.parent_index_number.unwrap_or(1) > 0);
+    let mut ordered: Vec<&BaseItemDto> = episodes
+        .iter()
+        .filter(|ep| !has_regular || ep.parent_index_number.unwrap_or(1) > 0)
+        .collect();
+    ordered.sort_by_key(|ep| {
+        (
+            ep.parent_index_number.unwrap_or(0),
+            ep.index_number.unwrap_or(0),
+        )
+    });
+
+    if let Some(ep) = ordered
+        .iter()
+        .copied()
+        .filter(|ep| {
+            !fully_watched(ep)
+                && ep
+                    .user_data
+                    .as_ref()
+                    .and_then(|u| u.playback_position_ticks)
+                    .is_some_and(|t| t > 0)
+        })
+        .max_by(|a, b| played_at(a).cmp(played_at(b)))
+    {
+        return Some(ep.clone());
+    }
+    if let Some((idx, _)) = ordered
+        .iter()
+        .enumerate()
+        .filter(|(_, ep)| fully_watched(ep))
+        .max_by(|(ia, a), (ib, b)| played_at(a).cmp(played_at(b)).then_with(|| ia.cmp(ib)))
+    {
+        if let Some(next) = ordered.iter().skip(idx + 1).find(|ep| !fully_watched(ep)) {
+            return Some((*next).clone());
+        }
+    }
+    ordered.into_iter().find(|ep| !fully_watched(ep)).cloned()
 }
 
 pub(crate) enum SeriesEvent {
@@ -194,35 +342,31 @@ pub(crate) fn spawn_series_load(
         match tokio::try_join!(
             api.item(&id, FIELD_DETAIL),
             api.seasons(&id),
-            api.next_up(100),
             api.episodes(&id, None),
         ) {
-            Ok((series, seasons, next_up, episodes)) => {
+            Ok((series, seasons, episodes)) => {
                 if api.generation() != generation {
                     return;
                 }
+                let next_up: Vec<BaseItemDto> =
+                    compute_next_up_episode(&episodes).into_iter().collect();
                 if let Some(sc) = scope {
-                    let (sid, sr, sn, eps, nu) = (
+                    let (sid, sr, sn, eps) = (
                         id.clone(),
                         series.clone(),
                         seasons.clone(),
                         episodes.clone(),
-                        next_up.clone(),
                     );
                     let _ = cache::with_store(move |s| {
-                        s.save_series_bundle(&sc, &sid, &sr, &sn, &eps, Some(&nu))
+                        s.save_series_bundle(&sc, &sid, &sr, &sn, &eps, None)
                     })
                     .await;
                 }
-                let filtered_next = next_up
-                    .into_iter()
-                    .filter(|ep| ep.series_id.as_deref() == Some(&id))
-                    .collect();
                 let _ = tx
                     .send(SeriesEvent::Bundle(SeriesBundle {
                         series,
                         seasons,
-                        next_up: filtered_next,
+                        next_up,
                         episodes: episodes_by_season(episodes),
                     }))
                     .await;
@@ -285,11 +429,11 @@ pub(crate) async fn mark_watched_with_cache(
     if cur_gen != generation {
         anyhow::bail!("session changed");
     }
-    api.mark_watched(item_id, watched).await?;
+    let user_data = api.mark_watched(item_id, watched).await?;
     if api.generation() == generation {
         if let Some(sc) = CacheScope::from_session(&session) {
-            let id = item_id.to_string();
-            let _ = cache::with_store(move |s| s.update_item_watched(&sc, &id, watched)).await;
+            let (id, ud) = (item_id.to_string(), user_data);
+            let _ = cache::with_store(move |s| s.apply_user_data_updates(&sc, &[(id, ud)])).await;
         }
     }
     Ok(())

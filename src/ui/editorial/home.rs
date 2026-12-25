@@ -43,7 +43,7 @@ struct HeroSpotlight {
     play_button: gtk::Button,
     slots: Rc<RefCell<[SpotlightEntry; 3]>>,
     rendered: Rc<RefCell<SpotlightEntry>>,
-    target: Rc<RefCell<Option<(BaseItemDto, String)>>>,
+    target: Rc<RefCell<Option<(String, String, String)>>>,
 }
 
 impl HeroSpotlight {
@@ -113,9 +113,9 @@ impl HeroSpotlight {
     }
 
     fn render(&self, api: &Api, kicker: &str, item: &BaseItemDto) {
-        if item.id.as_deref().is_none_or(str::is_empty) {
+        let Some(id) = item.id.clone().filter(|id| !id.is_empty()) else {
             return;
-        }
+        };
 
         let item_type = item.item_type().to_string();
         let display_name = if item_type == "Episode" {
@@ -186,7 +186,7 @@ impl HeroSpotlight {
         set_play_button_content(&self.play_button, resume_label.as_deref().unwrap_or("Play"));
 
         let nav_name = item.name.clone().unwrap_or_else(|| display_name.clone());
-        *self.target.borrow_mut() = Some((item.clone(), nav_name));
+        *self.target.borrow_mut() = Some((id, nav_name, item_type));
         self.page.set_backdrop_for_item(api, item);
         self.container.set_visible(true);
     }
@@ -268,8 +268,13 @@ impl HomeView {
             play_button.connect_clicked(move |_| {
                 let t = target.borrow().clone();
                 let cb = play.borrow().clone();
-                if let (Some((item, _)), Some(cb)) = (t, cb) {
-                    cb(item);
+                if let (Some((id, name, kind)), Some(cb)) = (t, cb) {
+                    cb(BaseItemDto {
+                        id: Some(id),
+                        name: Some(name),
+                        type_field: Some(kind),
+                        ..Default::default()
+                    });
                 }
             });
         }
@@ -279,10 +284,8 @@ impl HomeView {
             info_button.connect_clicked(move |_| {
                 let t = target.borrow().clone();
                 let cb = nav.borrow().clone();
-                if let (Some((item, nav_name)), Some(cb)) = (t, cb) {
-                    let id = item.id.clone().unwrap_or_default();
-                    let kind = item.item_type().to_string();
-                    cb(id, nav_name, kind);
+                if let (Some((id, name, kind)), Some(cb)) = (t, cb) {
+                    cb(id, name, kind);
                 }
             });
         }
@@ -340,10 +343,34 @@ impl HomeView {
     }
 
     pub fn refresh(&self) {
+        self.refresh_with_views(None);
+    }
+
+    pub fn refresh_user_data_shelves(&self) {
+        self.refresh_continue_watching();
+        self.refresh_next_up();
+    }
+
+    pub fn refresh_with_views(&self, views: Option<Vec<BaseItemDto>>) {
         self.shelf_tasks.clear();
         self.refresh_continue_watching();
         self.refresh_next_up();
-        self.refresh_libraries();
+        self.refresh_latest_shelves(views);
+    }
+
+    pub fn refresh_latest_shelves(&self, views: Option<Vec<BaseItemDto>>) {
+        let spotlight = self.spotlight.clone();
+        refresh_latest_shelves(
+            &self.libraries_slot,
+            &self.shelf_tasks.downgrade(),
+            &self.api,
+            &self.layout,
+            (POSTER_WIDTH, 326),
+            Some(Rc::new(move |api, first| {
+                spotlight.set_slot(api, 2, "RECENTLY ADDED", Some(first));
+            })),
+            views,
+        );
     }
 
     fn refresh_continue_watching(&self) {
@@ -411,21 +438,6 @@ impl HomeView {
                     " · ",
                 );
             },
-        );
-    }
-
-    fn refresh_libraries(&self) {
-        let spotlight = self.spotlight.clone();
-        refresh_latest_shelves(
-            &self.libraries_slot,
-            &self.shelf_tasks.downgrade(),
-            &self.api,
-            &self.layout,
-            POSTER_WIDTH,
-            326,
-            Some(Rc::new(move |api, first| {
-                spotlight.set_slot(api, 2, "RECENTLY ADDED", Some(first));
-            })),
         );
     }
 }

@@ -619,6 +619,8 @@ impl LogoFrame {
     }
 }
 
+type LogoSourceKey = (u64, String, Option<String>);
+
 /// Editorial hero headline that displays a bounded Jellyfin Clear Logo when
 /// available and falls back seamlessly to bold display typography.
 #[derive(Clone)]
@@ -627,6 +629,7 @@ pub struct HeroTitle {
     logo: AsyncImage,
     logo_frame: LogoFrame,
     label: gtk::Label,
+    source: Rc<RefCell<Option<LogoSourceKey>>>,
 }
 
 impl HeroTitle {
@@ -669,6 +672,7 @@ impl HeroTitle {
             logo,
             logo_frame,
             label,
+            source: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -729,15 +733,23 @@ impl HeroTitle {
     }
 
     pub fn clear_logo(&self) {
+        *self.source.borrow_mut() = None;
         self.logo.clear();
         self.widget.set_visible_child_name("text");
     }
 
     pub fn load_logo_for_item(&self, api: &Api, item: &BaseItemDto) {
-        self.clear_logo();
-        if let Some((id, tag)) = item.logo_source() {
-            self.logo.load_item_image(api, &id, "Logo", Some(tag), 640);
+        let next = item
+            .logo_source()
+            .map(|(id, tag)| (api.generation(), id, Some(tag)));
+        if *self.source.borrow() == next {
+            return;
         }
+        self.clear_logo();
+        if let Some((_, id, tag)) = &next {
+            self.logo.load_item_image(api, id, "Logo", tag.clone(), 640);
+        }
+        *self.source.borrow_mut() = next;
     }
 
     pub fn label(&self) -> &gtk::Label {

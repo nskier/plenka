@@ -1,11 +1,47 @@
+use std::collections::HashMap;
+
 use adw::{glib, gtk};
 
-use crate::api::models::{items_content_eq, BaseItemDto};
+use crate::api::models::{
+    items_content_eq, jellyfin_ids_equal, BaseItemDto, UserDataChangeItem, UserDataDto,
+};
 use crate::api::{Api, FIELD_DETAIL};
 use crate::playback::PlaybackManager;
 use crate::ui::cache::{self, CacheScope};
 use crate::ui::editorial::media_page::MediaPage;
+use crate::ui::media::WatchedIndicator;
 use crate::ui::{runtime, Navigate, Play};
+
+#[derive(Clone, Default)]
+pub(crate) struct DetailSeed {
+    pub item: Option<BaseItemDto>,
+    pub season: Option<(String, Option<String>, Vec<BaseItemDto>)>,
+}
+
+pub(crate) fn find_user_data_update<'a>(
+    updates: &'a [UserDataChangeItem],
+    item_id: &str,
+) -> Option<&'a UserDataDto> {
+    (!item_id.is_empty())
+        .then(|| {
+            updates
+                .iter()
+                .find(|u| jellyfin_ids_equal(&u.item_id, item_id))
+                .map(|u| &u.user_data)
+        })
+        .flatten()
+}
+
+pub(crate) fn sync_season_indicators(
+    indicators: &HashMap<String, WatchedIndicator>,
+    updates: &[UserDataChangeItem],
+) {
+    for (id, indicator) in indicators {
+        if let Some(ud) = find_user_data_update(updates, id) {
+            indicator.set_watched(ud.played.unwrap_or(false));
+        }
+    }
+}
 
 enum DetailViewInner {
     Clean(crate::ui::clean::detail::DetailView),
@@ -85,6 +121,26 @@ impl DetailView {
         }
     }
 
+    pub(crate) fn load_with_seed(
+        &self,
+        item_id: &str,
+        name: &str,
+        autoplay: bool,
+        seed: DetailSeed,
+    ) {
+        match &self.inner {
+            DetailViewInner::Clean(view) => view.load_with_seed(item_id, name, autoplay, seed),
+            DetailViewInner::Editorial(view) => view.load_with_seed(item_id, name, autoplay, seed),
+        }
+    }
+
+    pub fn apply_user_data_updates(&self, updates: &[UserDataChangeItem]) {
+        match &self.inner {
+            DetailViewInner::Clean(view) => view.apply_user_data_updates(updates),
+            DetailViewInner::Editorial(view) => view.apply_user_data_updates(updates),
+        }
+    }
+
     pub fn refresh(&self, item_id: &str, name: &str) {
         match &self.inner {
             DetailViewInner::Clean(view) => view.refresh(item_id, name),
@@ -145,6 +201,7 @@ pub(crate) fn run_detail_load(
     api: &Api,
     item_id: &str,
     force_refresh: bool,
+    skip_season_fetch: bool,
     is_current: impl Fn(&Api) -> bool + 'static,
     mut on_event: impl FnMut(DetailEvent) + 'static,
 ) {
@@ -166,7 +223,7 @@ pub(crate) fn run_detail_load(
                         allow_autoplay: cached.is_detail,
                     })
                     .await;
-                if cached.item.item_type() == "Episode" {
+                if !skip_season_fetch && cached.item.item_type() == "Episode" {
                     if let Some(sid) = cached
                         .item
                         .season_id
@@ -194,7 +251,10 @@ pub(crate) fn run_detail_load(
                     }
                 }
                 if !force_refresh && cached.is_detail && cache::is_fresh(cached.updated_at_ms) {
-                    if cached.item.item_type() == "Episode" && fresh_season.is_none() {
+                    if !skip_season_fetch
+                        && cached.item.item_type() == "Episode"
+                        && fresh_season.is_none()
+                    {
                         fetch_season_episodes(
                             &api_bg,
                             generation,
@@ -227,7 +287,7 @@ pub(crate) fn run_detail_load(
                         allow_autoplay: true,
                     })
                     .await;
-                if item.item_type() == "Episode" {
+                if !skip_season_fetch && item.item_type() == "Episode" {
                     let sid = item.season_id.as_deref().or(item.parent_id.as_deref());
                     if sid.is_some() && fresh_season.as_deref() != sid {
                         fetch_season_episodes(&api_bg, generation, scope.as_ref(), &item, &tx)
@@ -285,34 +345,25 @@ async fn fetch_season_episodes(
     }
 }
 
-pub(crate) async fn toggle_watched_and_fetch_detail(
+pub(crate) async fn toggle_watched_user_data(
     api: &Api,
     generation: u64,
     item_id: &str,
     watched: bool,
-) -> anyhow::Result<BaseItemDto> {
+) -> anyhow::Result<UserDataDto> {
     let (session, cur_gen) = api.snapshot_with_generation();
     if cur_gen != generation {
         anyhow::bail!("session changed");
     }
-    api.mark_watched(item_id, watched).await?;
+    let user_data = api.mark_watched(item_id, watched).await?;
     if api.generation() != generation {
         anyhow::bail!("session changed");
     }
-    let scope = CacheScope::from_session(&session);
-    if let Some(sc) = scope.clone() {
-        let id = item_id.to_string();
-        let _ = cache::with_store(move |s| s.update_item_watched(&sc, &id, watched)).await;
+    if let Some(sc) = CacheScope::from_session(&session) {
+        let (id, ud) = (item_id.to_string(), user_data.clone());
+        let _ = cache::with_store(move |s| s.apply_user_data_updates(&sc, &[(id, ud)])).await;
     }
-    let item = api.item(item_id, FIELD_DETAIL).await?;
-    if api.generation() != generation {
-        anyhow::bail!("session changed");
-    }
-    if let Some(sc) = scope {
-        let to_save = item.clone();
-        let _ = cache::with_store(move |s| s.upsert_items(&sc, &[to_save], true)).await;
-    }
-    Ok(item)
+    Ok(user_data)
 }
 
 pub(crate) fn sort_shelf(shelf: &mut SeasonShelfUpdate) {
@@ -331,6 +382,22 @@ mod tests {
     use adw::glib;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn user_data_lookup_normalizes_guid_hyphens() {
+        let updates = [UserDataChangeItem {
+            item_id: "AABBCCDD-1122-3344-5566-77889900AABB".into(),
+            user_data: UserDataDto {
+                played: Some(true),
+                ..Default::default()
+            },
+        }];
+        assert_eq!(
+            find_user_data_update(&updates, "aabbccdd11223344556677889900aabb")
+                .and_then(|u| u.played),
+            Some(true)
+        );
+    }
 
     #[test]
     #[ignore = "requires a GTK display"]
