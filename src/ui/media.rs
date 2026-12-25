@@ -151,6 +151,19 @@ mod watched_contract_tests {
             !season_fully_watched(&season, &[]),
             "an unknown/empty season must not count as watched"
         );
+        let mut metadata_season = season;
+        metadata_season.user_data = Some(UserDataDto {
+            played: Some(true),
+            unplayed_item_count: Some(0),
+            ..Default::default()
+        });
+        assert!(season_fully_watched(&metadata_season, &[]));
+        metadata_season
+            .user_data
+            .as_mut()
+            .unwrap()
+            .unplayed_item_count = Some(2);
+        assert!(!season_fully_watched(&metadata_season, &[]));
     }
 
     #[test]

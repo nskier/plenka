@@ -95,6 +95,7 @@ pub struct BaseItemDto {
     pub chapters: Option<Vec<ChapterInfo>>,
     pub trickplay: Option<HashMap<String, HashMap<String, TrickplayInfo>>>,
     pub child_count: Option<i64>,
+    pub recursive_item_count: Option<i64>,
     pub season_id: Option<String>,
     pub series_id: Option<String>,
     pub is_folder: Option<bool>,

@@ -18,6 +18,53 @@ use crate::config::{CLIENT_NAME, CLIENT_VERSION, DEVICE_NAME};
 
 pub const FIELD_INFO: &str = "Path,Genres,SortName,Studios,Writer,Taglines,LocalTrailerCount,OfficialRating,CumulativeRunTimeTicks,ItemCounts,Metascore,AirTime,DateCreated,People,Overview,CriticRating,CriticRatingSummary,Etag,ShortOverview,ProductionLocations,Tags,ProviderIds,ParentId,RemoteTrailers,SpecialEpisodeNumbers,MediaSources,VoteCount,RecursiveItemCount,PrimaryImageAspectRatio";
 pub const FIELD_DETAIL: &str = "Path,MediaSources,MediaStreams,Overview,Chapters,Trickplay,People,Studios,Genres,Taglines,ProviderIds,CriticRating,CommunityRating,OfficialRating,ProductionLocations,RunTimeTicks,DateCreated,PremiereDate,ParentId,ParentBackdropItemId,SeriesId,SeasonId,SeriesName,SeasonName,IndexNumber,ParentIndexNumber,Container,ImageTags,RecursiveItemCount";
+pub const FIELD_SEASON: &str = "ChildCount,RecursiveItemCount,ParentId,PrimaryImageAspectRatio";
+pub const FIELD_EPISODE: &str = "Overview,ParentId,PrimaryImageAspectRatio";
+pub const MAX_DIRECT_PLAY_BITRATE: i32 = 1_000_000_000;
+
+const SUBTITLE_EMBED_AND_EXTERNAL: &str = "srt subrip ass ssa vtt webvtt sub idx vobsub smi sami tx3g mov_text pgs pgssub dvdsub dvbsub dvb_teletext xsub ttml lrc microdvd mpl2 jacosub realtext vplayer";
+const SUBTITLE_EMBED_ONLY: &str = "eia_608 eia_708";
+
+fn hls_profile(container: &str, video: &str, audio: &str) -> serde_json::Value {
+    json!({
+        "Type": "Video", "Container": container, "Protocol": "hls",
+        "VideoCodec": video, "AudioCodec": audio, "Context": "Streaming",
+        "EnableMpegtsM2TsMode": false, "TranscodeSeekInfo": "Auto",
+        "CopyTimestamps": false, "EnableSubtitlesInManifest": false,
+        "MinSegments": 1, "SegmentLength": 0, "BreakOnNonKeyFrames": false
+    })
+}
+
+pub fn device_profile() -> serde_json::Value {
+    let mut subs: Vec<serde_json::Value> = SUBTITLE_EMBED_AND_EXTERNAL
+        .split_whitespace()
+        .flat_map(|f| {
+            [
+                json!({"Format": f, "Method": "Embed"}),
+                json!({"Format": f, "Method": "External"}),
+            ]
+        })
+        .collect();
+    subs.extend(
+        SUBTITLE_EMBED_ONLY
+            .split_whitespace()
+            .map(|f| json!({"Format": f, "Method": "Embed"})),
+    );
+    json!({
+        "MaxStreamingBitrate": MAX_DIRECT_PLAY_BITRATE,
+        "MaxStaticBitrate": MAX_DIRECT_PLAY_BITRATE,
+        "MusicStreamingTranscodingBitrate": 192000,
+        "DirectPlayProfiles": [{"Type": "Video"}],
+        "TranscodingProfiles": [
+            hls_profile("mp4", "hevc,av1,h264", "aac,opus,ac3,eac3,flac"),
+            hls_profile("ts", "hevc,h264", "aac,ac3,eac3,mp3")
+        ],
+        "ContainerProfiles": [],
+        "CodecProfiles": [],
+        "ResponseProfiles": [],
+        "SubtitleProfiles": subs
+    })
+}
 
 /// Query options for listing items under the active user's library.
 #[derive(Clone, Debug, Default)]
@@ -619,10 +666,20 @@ impl Api {
 
     pub async fn item(&self, item_id: &str, fields: &str) -> Result<BaseItemDto> {
         let (session, generation) = self.snapshot_with_generation();
-        let user_id = encode_path_segment(require_user_id(&session)?);
+        self.item_with(&session, generation, item_id, fields).await
+    }
+
+    pub async fn item_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        item_id: &str,
+        fields: &str,
+    ) -> Result<BaseItemDto> {
+        let user_id = encode_path_segment(require_user_id(session)?);
         let item_id = encode_path_segment(item_id);
         self.send_authed(
-            &session,
+            session,
             Some(generation),
             Method::GET,
             &format!("/Users/{user_id}/Items/{item_id}"),
@@ -702,11 +759,66 @@ impl Api {
         Ok(result.items.unwrap_or_default())
     }
 
+    pub async fn next_up_for_series(&self, series_id: &str) -> Result<Option<BaseItemDto>> {
+        let (session, generation) = self.snapshot_with_generation();
+        self.next_up_for_series_with(&session, generation, series_id)
+            .await
+    }
+
+    pub async fn next_up_for_series_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        series_id: &str,
+    ) -> Result<Option<BaseItemDto>> {
+        let user_id = require_user_id(session)?;
+        let query = [
+            ("UserId", user_id.to_string()),
+            ("SeriesId", series_id.to_string()),
+            ("Limit", "1".to_string()),
+            ("Fields", FIELD_EPISODE.to_string()),
+            ("EnableUserData", "true".to_string()),
+            ("ImageTypeLimit", "1".to_string()),
+        ];
+        let result = self
+            .send_authed(
+                session,
+                Some(generation),
+                Method::GET,
+                "/Shows/NextUp",
+                |req| req.query(&query),
+                "fetching series next up",
+            )
+            .await?
+            .json::<QueryResult<BaseItemDto>>()
+            .await
+            .context("parsing series next up")?;
+        Ok(result
+            .items
+            .unwrap_or_default()
+            .into_iter()
+            .find(|episode| {
+                episode
+                    .series_id
+                    .as_deref()
+                    .is_none_or(|id| id == series_id)
+            }))
+    }
+
     pub async fn seasons(&self, series_id: &str) -> Result<Vec<BaseItemDto>> {
         let (session, generation) = self.snapshot_with_generation();
+        self.seasons_with(&session, generation, series_id).await
+    }
+
+    pub async fn seasons_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        series_id: &str,
+    ) -> Result<Vec<BaseItemDto>> {
         let series_id = encode_path_segment(series_id);
         let mut query = vec![
-            ("fields", FIELD_INFO.to_string()),
+            ("fields", FIELD_SEASON.to_string()),
             ("EnableUserData", "true".to_string()),
         ];
         if let Some(id) = session.user_id.as_ref().filter(|id| !id.is_empty()) {
@@ -714,7 +826,7 @@ impl Api {
         }
         let r = self
             .send_authed(
-                &session,
+                session,
                 Some(generation),
                 Method::GET,
                 &format!("/Shows/{series_id}/Seasons"),
@@ -733,7 +845,19 @@ impl Api {
         series_id: &str,
         season_id: Option<&str>,
     ) -> Result<Vec<BaseItemDto>> {
-        self.episodes_with_fields(series_id, season_id, FIELD_INFO)
+        let (session, generation) = self.snapshot_with_generation();
+        self.episodes_with(&session, generation, series_id, season_id)
+            .await
+    }
+
+    pub async fn episodes_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        series_id: &str,
+        season_id: Option<&str>,
+    ) -> Result<Vec<BaseItemDto>> {
+        self.episodes_with_fields(session, generation, series_id, season_id, FIELD_EPISODE)
             .await
     }
 
@@ -742,8 +866,8 @@ impl Api {
         series_id: &str,
         season_id: Option<&str>,
     ) -> Result<Vec<BaseItemDto>> {
+        let (session, generation) = self.snapshot_with_generation();
         if season_id.is_none() {
-            let (session, generation) = self.snapshot_with_generation();
             let user_id = encode_path_segment(require_user_id(&session)?);
             let result = self
                 .send_authed(
@@ -769,17 +893,18 @@ impl Api {
                 .context("parsing series episodes")?;
             return Ok(result.items.unwrap_or_default());
         }
-        self.episodes_with_fields(series_id, season_id, FIELD_DETAIL)
+        self.episodes_with_fields(&session, generation, series_id, season_id, FIELD_DETAIL)
             .await
     }
 
     async fn episodes_with_fields(
         &self,
+        session: &Session,
+        generation: u64,
         series_id: &str,
         season_id: Option<&str>,
         fields: &str,
     ) -> Result<Vec<BaseItemDto>> {
-        let (session, generation) = self.snapshot_with_generation();
         let series_id = encode_path_segment(series_id);
         let mut query: Vec<(&str, String)> = vec![
             ("fields", fields.to_string()),
@@ -793,7 +918,7 @@ impl Api {
         }
         let r = self
             .send_authed(
-                &session,
+                session,
                 Some(generation),
                 Method::GET,
                 &format!("/Shows/{series_id}/Episodes"),
@@ -846,38 +971,7 @@ impl Api {
             "UserId": session.user_id.as_deref().unwrap_or_default(),
             "IsPlayback": true,
             "AutoOpenLiveStream": true,
-            "DeviceProfile": {
-                "MaxStreamingBitrate": 120000000,
-                "MaxStaticBitrate": 120000000,
-                "MusicStreamingTranscodingBitrate": 192000,
-                "DirectPlayProfiles": [{"Type": "Video"}],
-                "TranscodingProfiles": [
-                    {"Type": "Video", "Container": "mkv", "VideoCodec": "h264"},
-                    {"Type": "Video", "Container": "ts", "VideoCodec": "h264", "AudioCodec": "aac,mp3,ac3"}
-                ],
-                "ContainerProfiles": [],
-                "CodecProfiles": [],
-                "ResponseProfiles": [],
-                "SubtitleProfiles": [
-                    {"Format": "srt", "Method": "Embed"},
-                    {"Format": "srt", "Method": "External"},
-                    {"Format": "ass", "Method": "Embed"},
-                    {"Format": "ass", "Method": "External"},
-                    {"Format": "ssa", "Method": "Embed"},
-                    {"Format": "ssa", "Method": "External"},
-                    {"Format": "sub", "Method": "Embed"},
-                    {"Format": "sub", "Method": "External"},
-                    {"Format": "smi", "Method": "Embed"},
-                    {"Format": "smi", "Method": "External"},
-                    {"Format": "vtt", "Method": "Embed"},
-                    {"Format": "vtt", "Method": "External"},
-                    {"Format": "mov_text", "Method": "Embed"},
-                    {"Format": "pgssub", "Method": "Embed"},
-                    {"Format": "pgs", "Method": "Embed"},
-                    {"Format": "dvdsub", "Method": "Embed"},
-                    {"Format": "dvbsub", "Method": "Embed"}
-                ]
-            }
+            "DeviceProfile": device_profile(),
         });
         if let Some(src) = media_source_id {
             body["MediaSourceId"] = json!(src);
@@ -1092,7 +1186,7 @@ fn sanitize_header_param(value: &str) -> String {
         .collect()
 }
 
-fn encode_path_segment(segment: &str) -> String {
+pub(crate) fn encode_path_segment(segment: &str) -> String {
     if segment == "." || segment == ".." {
         return segment.replace('.', "%2E");
     }

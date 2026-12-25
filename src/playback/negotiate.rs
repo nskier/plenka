@@ -194,7 +194,14 @@ pub async fn negotiate_with(
     } else {
         PLAY_DIRECT_STREAM
     };
-    let mut decision = stream_decision_for(session, item, src, method, is_direct_play);
+    let mut decision = stream_decision_with_session(
+        session,
+        item,
+        src,
+        method,
+        is_direct_play,
+        play_session_id.as_deref(),
+    );
     if !can_direct {
         let transcode_url = src
             .transcoding_url
@@ -226,21 +233,41 @@ pub fn stream_decision_for(
     play_method: &str,
     static_stream: bool,
 ) -> StreamDecision {
-    let item_id = item.id.as_deref().unwrap_or_default();
+    stream_decision_with_session(session, item, src, play_method, static_stream, None)
+}
+
+fn stream_decision_with_session(
+    session: &Session,
+    item: &BaseItemDto,
+    src: &MediaSourceInfo,
+    play_method: &str,
+    static_stream: bool,
+    play_session_id: Option<&str>,
+) -> StreamDecision {
+    let item_id = crate::api::encode_path_segment(item.id.as_deref().unwrap_or_default());
     let src_id = src.id.as_deref().unwrap_or_default();
-    let mut query = vec![format!("MediaSourceId={src_id}")];
-    if let Some(live) = &src.live_stream_id {
-        query.push(format!("LiveStreamId={live}"));
-    }
-    let url = session.url(&format!(
-        "/Videos/{item_id}/stream?static={static_stream}&{}",
-        query.join("&")
-    ));
+    let base = session.url(&format!("/Videos/{item_id}/stream"));
+    let url = reqwest::Url::parse(&base)
+        .map(|mut parsed| {
+            {
+                let mut pairs = parsed.query_pairs_mut();
+                pairs.append_pair("static", if static_stream { "true" } else { "false" });
+                pairs.append_pair("MediaSourceId", src_id);
+                if let Some(live) = src.live_stream_id.as_deref().filter(|id| !id.is_empty()) {
+                    pairs.append_pair("LiveStreamId", live);
+                }
+                if let Some(psid) = play_session_id.filter(|id| !id.is_empty()) {
+                    pairs.append_pair("PlaySessionId", psid);
+                }
+            }
+            parsed.to_string()
+        })
+        .unwrap_or_else(|_| format!("{base}?static={static_stream}&MediaSourceId={src_id}"));
     StreamDecision {
         url,
         media_source: src.clone(),
         play_method: play_method.to_string(),
-        play_session_id: None,
+        play_session_id: play_session_id.map(str::to_string),
         resumable_ticks: None,
     }
 }
@@ -282,17 +309,17 @@ pub fn audio_selection(
 }
 
 pub(crate) fn build_ipc_config(entry: &PlaylistEntry, use_ipc_resume: bool) -> ipc::PlaylistConfig {
-    let allow_client_tracks = entry.decision.play_method != PLAY_TRANSCODE;
-    let external_subtitles = if allow_client_tracks {
-        entry.options.external_subtitles.clone()
-    } else {
-        Vec::new()
-    };
+    let allow_embedded_tracks = entry.decision.play_method != PLAY_TRANSCODE;
+    // External subtitles are delivered separately from the video stream (even
+    // during HLS transcodes when Jellyfin chooses DeliveryMethod=External
+    // instead of burning them in). Burned-in subtitles (DeliveryMethod=Encode)
+    // are excluded during resolution in `resolve_external_subtitles_for`.
+    let external_subtitles = entry.options.external_subtitles.clone();
     let selected_external = external_subtitles.iter().any(|subtitle| subtitle.selected);
-    let audio = allow_client_tracks
+    let audio = allow_embedded_tracks
         .then(|| audio_selection(&entry.decision.media_source, entry.options.aid))
         .flatten();
-    let subtitle = (allow_client_tracks && !selected_external)
+    let subtitle = (allow_embedded_tracks && !entry.options.subtitle_off && !selected_external)
         .then(|| subtitle_selection(&entry.decision.media_source, entry.options.sid))
         .flatten();
     ipc::PlaylistConfig {
@@ -351,27 +378,35 @@ pub fn resolve_external_subtitles_for(
     selected_index: Option<i64>,
     fallback: Option<&str>,
 ) -> Result<Vec<ExternalSubtitle>> {
-    let mut subtitles = source
-        .media_streams
-        .as_deref()
-        .unwrap_or_default()
+    let streams = source.media_streams.as_deref().unwrap_or_default();
+    let mut subtitles = streams
         .iter()
-        .filter(|stream| {
-            stream.stream_type == "Subtitle"
-                && (stream.delivery_method.as_deref() == Some("External")
-                    || stream.is_external == Some(true))
+        .filter(|s| {
+            s.stream_type == "Subtitle"
+                && (s.delivery_method.as_deref() == Some("External")
+                    || (s.delivery_method.is_none() && s.is_external == Some(true)))
         })
-        .filter_map(|stream| {
-            stream.delivery_url.as_ref().map(|url| {
+        .filter_map(|s| {
+            s.delivery_url.as_ref().map(|url| {
                 Ok(ExternalSubtitle {
                     url: Api::sanitize_server_url_for(session, url)?,
-                    title: stream.display_label(),
-                    selected: stream.index == selected_index,
+                    title: s.display_label(),
+                    selected: s.index == selected_index,
                 })
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    if !subtitles.iter().any(|subtitle| subtitle.selected) {
+    let handled_non_external = selected_index.is_some_and(|idx| {
+        streams.iter().any(|s| {
+            s.stream_type == "Subtitle"
+                && s.index == Some(idx)
+                && matches!(
+                    s.delivery_method.as_deref(),
+                    Some("Encode" | "Embed" | "Hls" | "Drop")
+                )
+        })
+    });
+    if !subtitles.iter().any(|s| s.selected) && !handled_non_external {
         if let Some(url) = fallback {
             subtitles.push(ExternalSubtitle {
                 url: Api::sanitize_server_url_for(session, url)?,
@@ -452,8 +487,10 @@ pub async fn prepare_playlist_entry_with(
     let external_subtitles = resolve_external_subtitles_for(
         session,
         &decision.media_source,
-        tracks.sid,
-        tracks.external_subtitle_url.as_deref(),
+        (!tracks.subtitle_off).then_some(tracks.sid).flatten(),
+        (!tracks.subtitle_off)
+            .then_some(tracks.external_subtitle_url.as_deref())
+            .flatten(),
     )?;
     let effective_resume_ticks = if use_negotiated_resume {
         resume_ticks.or(decision.resumable_ticks)
@@ -869,7 +906,9 @@ mod tests {
     #[tokio::test]
     async fn subtitle_capabilities_preserve_direct_play_for_movies_and_episodes() {
         for item_type in ["Movie", "Episode"] {
-            for codec in ["srt", "ass", "pgssub"] {
+            for codec in [
+                "srt", "subrip", "webvtt", "tx3g", "mov_text", "ass", "pgssub", "vobsub",
+            ] {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let base = format!("http://{}", listener.local_addr().unwrap());
                 let server = tokio::spawn(async move {
@@ -879,11 +918,15 @@ mod tests {
                         serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
                     assert_eq!(body["SubtitleStreamIndex"], 7);
                     assert_eq!(body["MediaSourceId"], "source");
-                    assert!(body["DeviceProfile"]["SubtitleProfiles"]
+                    let subs = body["DeviceProfile"]["SubtitleProfiles"]
                         .as_array()
-                        .unwrap()
+                        .unwrap();
+                    assert!(subs
                         .iter()
                         .any(|profile| profile["Format"] == codec && profile["Method"] == "Embed"));
+                    assert!(subs.iter().any(|profile| {
+                        profile["Format"] == codec && profile["Method"] == "External"
+                    }));
                     respond_json(
                         &mut socket,
                         r#"{"PlaySessionId":"selected-sub","MediaSources":[{"Id":"source","SupportsDirectPlay":true,"MediaStreams":[{"Type":"Subtitle","Index":7}]}]}"#,
@@ -905,10 +948,111 @@ mod tests {
                 .unwrap();
                 assert_eq!(decision.play_method, PLAY_DIRECT);
                 assert!(decision.url.contains("static=true"));
+                assert!(decision.url.contains("PlaySessionId=selected-sub"));
                 assert_eq!(decision.play_session_id.as_deref(), Some("selected-sub"));
                 server.await.unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn negotiation_and_ipc_config_handle_direct_play_direct_stream_and_hls_transcode() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for resp in [
+                json!({"PlaySessionId":"ps-direct","MediaSources":[{"Id":"src-1","SupportsDirectPlay":true,"MediaStreams":[
+                    {"Type":"Audio","Index":1},{"Type":"Audio","Index":4},
+                    {"Type":"Subtitle","Index":6,"IsExternal":true,"DeliveryMethod":"External","DeliveryUrl":"/Videos/item/Subtitles/6/Stream.srt?ApiKey=leak","DisplayTitle":"English"}
+                ]}]}),
+                json!({"PlaySessionId":"ps-remux","MediaSources":[{"Id":"src-2","SupportsDirectPlay":false,"SupportsDirectStream":true,"MediaStreams":[
+                    {"Type":"Audio","Index":2},{"Type":"Subtitle","Index":5}
+                ]}]}),
+                json!({"PlaySessionId":"ps-hls","MediaSources":[{"Id":"src-3","SupportsDirectPlay":false,"SupportsDirectStream":false,"TranscodingUrl":"/Videos/item/master.m3u8?PlaySessionId=ps-hls&ApiKey=secret","MediaStreams":[
+                    {"Type":"Audio","Index":2},
+                    {"Type":"Subtitle","Index":5,"DeliveryMethod":"External","DeliveryUrl":"/Videos/item/Subtitles/5/Stream.ass?ApiKey=secret","DisplayTitle":"Japanese"},
+                    {"Type":"Subtitle","Index":8,"IsExternal":true,"DeliveryMethod":"Encode","DeliveryUrl":"/Videos/item/Subtitles/8/Stream.srt"}
+                ]}]}),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = read_http_request(&mut socket).await;
+                respond_json(&mut socket, &resp.to_string()).await;
+            }
+        });
+
+        let (api, _) = Api::new(Client::new(&base, "device".into()));
+        let mut s = api.snapshot();
+        (s.user_id, s.token) = (Some("user-a".into()), Some("tok".into()));
+        api.set_session(s.clone());
+        let g = api.generation();
+
+        let p1 = TrackPreferences {
+            aid: Some(4),
+            sid: Some(6),
+            ..Default::default()
+        };
+        let d = prepare_playlist_entry_with(&api, &s, g, item(), &p1, None, false)
+            .await
+            .unwrap();
+        let d_ipc = build_ipc_config(&d, false);
+        assert_eq!(d.decision.play_method, PLAY_DIRECT);
+        assert_eq!(
+            d_ipc.audio,
+            Some(ipc::TrackSelection {
+                stream_index: 4,
+                position: 1
+            })
+        );
+        assert!(
+            d.decision.url.contains("static=true")
+                && d.decision.url.contains("PlaySessionId=ps-direct")
+        );
+        assert!(
+            d_ipc.subtitle.is_none()
+                && d_ipc.external_subtitles.len() == 1
+                && !d_ipc.external_subtitles[0].url.contains("ApiKey")
+        );
+
+        let p2 = TrackPreferences {
+            aid: Some(2),
+            sid: Some(5),
+            subtitle_off: true,
+            external_subtitle_url: Some("/ignored.srt".into()),
+        };
+        let r = prepare_playlist_entry_with(&api, &s, g, item(), &p2, None, false)
+            .await
+            .unwrap();
+        let r_ipc = build_ipc_config(&r, false);
+        assert_eq!(r.decision.play_method, PLAY_DIRECT_STREAM);
+        assert!(
+            r.decision.url.contains("static=false")
+                && r.decision.url.contains("PlaySessionId=ps-remux")
+        );
+        assert!(
+            r_ipc.subtitle_off && r_ipc.subtitle.is_none() && r_ipc.external_subtitles.is_empty()
+        );
+
+        let p3 = TrackPreferences {
+            aid: Some(2),
+            sid: Some(5),
+            ..Default::default()
+        };
+        let t = prepare_playlist_entry_with(&api, &s, g, item(), &p3, None, false)
+            .await
+            .unwrap();
+        let t_ipc = build_ipc_config(&t, false);
+        assert_eq!(t.decision.play_method, PLAY_TRANSCODE);
+        assert!(t.decision.url.contains("/master.m3u8") && !t.decision.url.contains("ApiKey"));
+        assert!(
+            t_ipc.audio.is_none()
+                && t_ipc.subtitle.is_none()
+                && t_ipc.external_subtitles.len() == 1
+        );
+        assert!(
+            t_ipc.external_subtitles[0].selected
+                && !t_ipc.external_subtitles[0].url.contains("ApiKey")
+        );
+        server.await.unwrap();
     }
 
     #[tokio::test]

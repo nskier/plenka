@@ -250,15 +250,15 @@ fn spawn_eviction_worker(coord: &'static EvictionCoordinator) {
 }
 
 #[cfg(test)]
+pub(crate) static CACHE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn scoped_cache_isolates_accounts_and_servers() {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = CACHE_ENV_LOCK.lock().unwrap();
         let root =
             std::env::temp_dir().join(format!("jellyfin-ui-cache-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
