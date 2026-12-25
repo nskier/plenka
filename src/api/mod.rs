@@ -22,6 +22,7 @@ use crate::config::{CLIENT_NAME, CLIENT_VERSION, DEVICE_NAME};
 pub const FIELD_INFO: &str = "Overview,ParentId,PrimaryImageAspectRatio";
 pub const FIELD_DETAIL: &str =
     "MediaSources,MediaStreams,Overview,Trickplay,Studios,Genres,ParentId,PrimaryImageAspectRatio";
+pub const FIELD_PLAYBACK: &str = "MediaSources,MediaStreams,Trickplay,SeriesId,SeasonId,SeriesName,IndexNumber,ParentIndexNumber";
 
 const IMAGE_TYPES_LIST: &str = "Primary,Thumb";
 const IMAGE_TYPES_HOME: &str = "Primary,Thumb,Backdrop,Logo";
@@ -813,18 +814,23 @@ impl Api {
         let (session, generation) = self.snapshot_with_generation();
         let user_id = encode_path_segment(require_user_id(&session)?);
         let item_id = encode_path_segment(item_id);
-        self.send_authed(
-            &session,
-            Some(generation),
-            Method::GET,
-            &format!("/Users/{user_id}/Items/{item_id}"),
-            |req| req.query(&[("Fields", fields)]),
-            "fetching item",
-        )
-        .await?
-        .json::<BaseItemDto>()
-        .await
-        .context("parsing item")
+        let mut item = self
+            .send_authed(
+                &session,
+                Some(generation),
+                Method::GET,
+                &format!("/Users/{user_id}/Items/{item_id}"),
+                |req| req.query(&[("Fields", fields)]),
+                "fetching item",
+            )
+            .await?
+            .json::<BaseItemDto>()
+            .await
+            .context("parsing item")?;
+        item.trickplay_loaded = fields
+            .split(',')
+            .any(|field| field.trim().eq_ignore_ascii_case("Trickplay"));
+        Ok(item)
     }
 
     pub async fn latest(
@@ -969,7 +975,8 @@ impl Api {
         series_id: &str,
         season_id: Option<&str>,
     ) -> Result<Vec<BaseItemDto>> {
-        self.episodes_with_fields(series_id, season_id, FIELD_INFO, true)
+        let (session, generation) = self.snapshot_with_generation();
+        self.episodes_with_fields(&session, generation, series_id, season_id, FIELD_INFO, true)
             .await
     }
 
@@ -978,12 +985,23 @@ impl Api {
         series_id: &str,
         season_id: Option<&str>,
     ) -> Result<Vec<BaseItemDto>> {
+        let (session, generation) = self.snapshot_with_generation();
+        self.episodes_for_playback_with(&session, generation, series_id, season_id)
+            .await
+    }
+
+    pub async fn episodes_for_playback_with(
+        &self,
+        session: &Session,
+        generation: u64,
+        series_id: &str,
+        season_id: Option<&str>,
+    ) -> Result<Vec<BaseItemDto>> {
         if season_id.is_none() {
-            let (session, generation) = self.snapshot_with_generation();
-            let user_id = encode_path_segment(require_user_id(&session)?);
+            let user_id = encode_path_segment(require_user_id(session)?);
             let result = self
                 .send_authed(
-                    &session,
+                    session,
                     Some(generation),
                     Method::GET,
                     &format!("/Users/{user_id}/Items"),
@@ -994,7 +1012,7 @@ impl Api {
                             ("Recursive", "true"),
                             ("SortBy", "ParentIndexNumber,IndexNumber"),
                             ("SortOrder", "Ascending"),
-                            ("Fields", FIELD_DETAIL),
+                            ("Fields", FIELD_PLAYBACK),
                             ("EnableTotalRecordCount", "false"),
                             ("EnableImages", "false"),
                         ])
@@ -1007,18 +1025,26 @@ impl Api {
                 .context("parsing series episodes")?;
             return Ok(result.items.unwrap_or_default());
         }
-        self.episodes_with_fields(series_id, season_id, FIELD_DETAIL, false)
-            .await
+        self.episodes_with_fields(
+            session,
+            generation,
+            series_id,
+            season_id,
+            FIELD_PLAYBACK,
+            false,
+        )
+        .await
     }
 
     async fn episodes_with_fields(
         &self,
+        session: &Session,
+        generation: u64,
         series_id: &str,
         season_id: Option<&str>,
         fields: &str,
         include_images: bool,
     ) -> Result<Vec<BaseItemDto>> {
-        let (session, generation) = self.snapshot_with_generation();
         let series_id = encode_path_segment(series_id);
         let mut query: Vec<(&str, String)> = vec![
             ("fields", fields.to_string()),
@@ -1038,7 +1064,7 @@ impl Api {
         }
         let r = self
             .send_authed(
-                &session,
+                session,
                 Some(generation),
                 Method::GET,
                 &format!("/Shows/{series_id}/Episodes"),

@@ -161,6 +161,8 @@ pub struct BaseItemDto {
     pub series_count: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub movie_count: Option<i64>,
+    #[serde(skip)]
+    pub(crate) trickplay_loaded: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

@@ -492,7 +492,7 @@ async fn season_playlist_requests_playback_details_for_the_selected_season() {
         let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
         assert_eq!(url.path(), "/Shows/series-a/Episodes");
         assert_eq!(query.get("seasonId"), Some(&"season-a".to_string()));
-        assert_eq!(query["fields"], FIELD_DETAIL);
+        assert_eq!(query["fields"], FIELD_PLAYBACK);
         assert_eq!(query["EnableImages"], "false");
         assert!(request
             .header("authorization")

@@ -1,13 +1,42 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::UnixStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use super::ExternalSubtitle;
+
+const INITIAL_POSITION_REQUEST_ID: i64 = 1;
+const MAX_POSITION_EXTRAPOLATION_SECS: f64 = 15.0;
+
+/// Lock-free latest playback position in seconds (`f64::to_bits()`), shared
+/// between the IPC reader and `report_loop` without queueing `mpsc` events.
+#[derive(Clone, Debug, Default)]
+pub struct SharedPosition(Arc<AtomicU64>);
+
+impl SharedPosition {
+    pub fn new(seconds: f64) -> Self {
+        let pos = Self::default();
+        pos.store(seconds);
+        pos
+    }
+
+    pub fn store(&self, seconds: f64) {
+        if seconds.is_finite() && seconds >= 0.0 {
+            self.0.store(seconds.to_bits(), Ordering::Release);
+        }
+    }
+
+    pub fn load(&self) -> f64 {
+        f64::from_bits(self.0.load(Ordering::Acquire))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackSelection {
@@ -19,11 +48,10 @@ pub type SubtitleSelection = TrackSelection;
 
 #[derive(Debug, Clone)]
 pub enum MpvEvent {
-    Position(f64),
     Pause(bool),
     Loaded(usize),
     Error(String),
-    Ended,
+    Ended(Option<f64>),
     Closed,
     TrickplayNeed(f64),
     TrickplayReady(i32),
@@ -40,7 +68,7 @@ pub struct PlaylistConfig {
     pub resume_seconds: Option<f64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum MpvCommand {
     ScriptMessageTo {
         target: String,
@@ -53,6 +81,9 @@ pub enum MpvCommand {
     PrependPlaylist {
         entries: Vec<(usize, PlaylistConfig)>,
         playlist_file: String,
+    },
+    QueryPosition {
+        reply: oneshot::Sender<Option<f64>>,
     },
     Quit,
 }
@@ -71,6 +102,7 @@ impl MpvCommand {
             Self::PrependPlaylist { playlist_file, .. } => {
                 json!({ "command": ["loadlist", playlist_file, "insert-at", 0] }).to_string()
             }
+            Self::QueryPosition { .. } => String::new(),
             Self::Quit => json!({ "command": ["quit"] }).to_string(),
         }
     }
@@ -81,12 +113,18 @@ struct IpcState {
     mpv_order: Vec<usize>,
     loaded: bool,
     ever_loaded: bool,
+    paused: bool,
+    core_idle: bool,
+    speed: f64,
     playlist_pos: usize,
     path: Option<String>,
+    last_position: Option<f64>,
+    pos_anchor: Option<(f64, Instant)>,
     active_audio: Option<TrackSelection>,
     active_subtitle: Option<SubtitleSelection>,
     next_request_id: i64,
     pending_track_request_id: Option<i64>,
+    pending_pos_reply: Option<(i64, oneshot::Sender<Option<f64>>)>,
 }
 
 impl IpcState {
@@ -102,12 +140,36 @@ impl IpcState {
             mpv_order,
             loaded: false,
             ever_loaded: false,
+            paused: false,
+            core_idle: false,
+            speed: 1.0,
             playlist_pos: start_pos,
             path: None,
+            last_position: None,
+            pos_anchor: None,
             active_audio: None,
             active_subtitle: None,
             next_request_id: 10,
             pending_track_request_id: None,
+            pending_pos_reply: None,
+        }
+    }
+
+    fn reanchor(&mut self) {
+        self.pos_anchor = (self.loaded && !self.paused && !self.core_idle)
+            .then(|| self.last_position.map(|secs| (secs, Instant::now())))
+            .flatten();
+    }
+
+    fn freeze_position(&mut self, position: &SharedPosition) {
+        if let Some((base, at)) = self.pos_anchor.take() {
+            let est = base
+                + at.elapsed()
+                    .as_secs_f64()
+                    .min(MAX_POSITION_EXTRAPOLATION_SECS)
+                    * self.speed;
+            self.last_position = Some(est);
+            position.store(est);
         }
     }
 
@@ -132,6 +194,24 @@ impl IpcState {
         }
         self.mpv_order.splice(0..0, ids);
         self.playlist_pos += added;
+    }
+
+    async fn request_position(
+        &mut self,
+        write: &mut OwnedWriteHalf,
+        reply: Option<oneshot::Sender<Option<f64>>>,
+    ) -> Result<()> {
+        let request_id = self.allocate_request_id();
+        if let Some(tx) = reply {
+            self.pending_pos_reply = Some((request_id, tx));
+        }
+        write_json_line(
+            write,
+            &json!({ "command": ["get_property", "time-pos"], "request_id": request_id }),
+        )
+        .await?;
+        write.flush().await?;
+        Ok(())
     }
 }
 
@@ -173,12 +253,22 @@ pub async fn playlist_reader(
     commands: mpsc::Receiver<MpvCommand>,
 ) {
     let initial = playlist.into_iter().enumerate().collect();
-    playlist_reader_with_ids(stream, tx, initial, playlist_files, start_index, commands).await;
+    playlist_reader_with_ids(
+        stream,
+        tx,
+        SharedPosition::default(),
+        initial,
+        playlist_files,
+        start_index,
+        commands,
+    )
+    .await;
 }
 
 pub async fn playlist_reader_with_ids(
     stream: UnixStream,
     tx: mpsc::Sender<MpvEvent>,
+    position: SharedPosition,
     initial: Vec<(usize, PlaylistConfig)>,
     playlist_files: Vec<(String, bool)>,
     start_pos: usize,
@@ -210,12 +300,19 @@ pub async fn playlist_reader_with_ids(
                     continue;
                 };
 
-                if v.get("request_id").is_some() {
-                    if handle_track_list_response(&mut write, &mut state, &v)
-                        .await
-                        .is_err()
+                if let Some(request_id) = v.get("request_id").and_then(Value::as_i64) {
+                    match handle_request_response(
+                        &mut write,
+                        &mut state,
+                        &tx,
+                        &position,
+                        request_id,
+                        &v,
+                    )
+                    .await
                     {
-                        break;
+                        Ok(EventControl::Continue) => {}
+                        Ok(EventControl::Break) | Err(_) => break,
                     }
                     continue;
                 }
@@ -226,21 +323,32 @@ pub async fn playlist_reader_with_ids(
                     continue;
                 }
 
+                if let Some(secs) = extract_time_property_change(event, &v) {
+                    state.last_position = Some(secs);
+                    state.pos_anchor = None;
+                    position.store(secs);
+                }
+
                 if is_initial_or_file_loaded(&v, event, &state)
-                    && !handle_file_loaded(&mut write, &mut state, &tx)
+                    && !handle_file_loaded(&mut write, &mut state, &tx, &position)
                         .await
                         .unwrap_or(false)
                 {
                     break;
                 }
 
-                match handle_mpv_event(event, &v, &mut state, &tx).await {
+                match handle_mpv_event(event, &v, &mut write, &mut state, &tx, &position).await {
                     EventControl::Continue => {}
                     EventControl::Break => break,
                 }
             }
             command = commands.recv(), if commands_open => {
                 match command {
+                    Some(MpvCommand::QueryPosition { reply }) => {
+                        if state.request_position(&mut write, Some(reply)).await.is_err() {
+                            break;
+                        }
+                    }
                     Some(command) => {
                         let json_line = command.to_json();
                         match command {
@@ -250,7 +358,9 @@ pub async fn playlist_reader_with_ids(
                             MpvCommand::PrependPlaylist { entries, .. } => {
                                 state.prepend_entries(entries);
                             }
-                            MpvCommand::ScriptMessageTo { .. } | MpvCommand::Quit => {}
+                            MpvCommand::ScriptMessageTo { .. }
+                            | MpvCommand::Quit
+                            | MpvCommand::QueryPosition { .. } => {}
                         }
                         if write_raw_line(&mut write, &json_line).await.is_err() {
                             break;
@@ -263,6 +373,7 @@ pub async fn playlist_reader_with_ids(
         }
     }
 
+    state.freeze_position(&position);
     let _ = tx.send(MpvEvent::Closed).await;
 }
 
@@ -284,13 +395,17 @@ async fn send_initial_commands(
         write_json_line(write, &command).await?;
     }
 
-    let observes = [
-        json!({ "command": ["observe_property", 0, "time-pos"] }),
+    // Observe only low-frequency state properties (never 60 Hz `time-pos`); one-shot
+    // `get_property time-pos` handles late IPC attachment if already loaded.
+    let initial = [
         json!({ "command": ["observe_property", 1, "pause"] }),
         json!({ "command": ["observe_property", 2, "path"] }),
         json!({ "command": ["observe_property", 3, "playlist-pos"] }),
+        json!({ "command": ["observe_property", 4, "core-idle"] }),
+        json!({ "command": ["observe_property", 5, "speed"] }),
+        json!({ "command": ["get_property", "time-pos"], "request_id": INITIAL_POSITION_REQUEST_ID }),
     ];
-    for cmd in observes {
+    for cmd in initial {
         write_json_line(write, &cmd).await?;
     }
     write.flush().await.context("flushing initial mpv IPC")?;
@@ -302,8 +417,10 @@ async fn write_json_line(write: &mut OwnedWriteHalf, payload: &Value) -> Result<
 }
 
 async fn write_raw_line(write: &mut OwnedWriteHalf, line: &str) -> Result<()> {
-    write.write_all(line.as_bytes()).await?;
-    write.write_all(b"\n").await?;
+    let mut buf = Vec::with_capacity(line.len() + 1);
+    buf.extend_from_slice(line.as_bytes());
+    buf.push(b'\n');
+    write.write_all(&buf).await?;
     Ok(())
 }
 
@@ -319,23 +436,75 @@ fn handle_client_message(v: &Value, tx: &mpsc::Sender<MpvEvent>) {
     }
 }
 
+fn extract_time_property_change(event: Option<&str>, v: &Value) -> Option<f64> {
+    (event == Some("property-change") && v.get("name").and_then(Value::as_str) == Some("time-pos"))
+        .then(|| v.get("data").and_then(Value::as_f64))
+        .flatten()
+        .filter(|s| s.is_finite() && *s >= 0.0)
+}
+
 fn is_initial_or_file_loaded(v: &Value, event: Option<&str>, state: &IpcState) -> bool {
     if state.loaded {
         return false;
     }
-    let has_position = event == Some("property-change")
-        && v.get("name").and_then(Value::as_str) == Some("time-pos")
-        && v.get("data").and_then(Value::as_f64).is_some();
-    event == Some("file-loaded") || (!state.ever_loaded && has_position)
+    event == Some("file-loaded")
+        || (!state.ever_loaded && extract_time_property_change(event, v).is_some())
+}
+
+async fn handle_request_response(
+    write: &mut OwnedWriteHalf,
+    state: &mut IpcState,
+    tx: &mpsc::Sender<MpvEvent>,
+    position: &SharedPosition,
+    request_id: i64,
+    response: &Value,
+) -> Result<EventControl> {
+    if state.pending_track_request_id == Some(request_id) {
+        handle_track_list_response(write, state, response).await?;
+        return Ok(EventControl::Continue);
+    }
+    if request_id == 0 {
+        return Ok(EventControl::Continue);
+    }
+
+    let pos = (response.get("error").and_then(Value::as_str) == Some("success"))
+        .then(|| response.get("data").and_then(Value::as_f64))
+        .flatten()
+        .filter(|s| s.is_finite() && *s >= 0.0);
+    let reply = state
+        .pending_pos_reply
+        .take_if(|(id, _)| *id == request_id)
+        .map(|(_, tx)| tx);
+
+    if let Some(secs) = pos {
+        let late_load = !state.loaded && !state.ever_loaded;
+        if late_load || state.loaded {
+            state.last_position = Some(secs);
+            position.store(secs);
+            if late_load && !handle_file_loaded(write, state, tx, position).await? {
+                if let Some(reply_tx) = reply {
+                    let _ = reply_tx.send(pos);
+                }
+                return Ok(EventControl::Break);
+            }
+            state.reanchor();
+        }
+    }
+    if let Some(reply_tx) = reply {
+        let _ = reply_tx.send(pos);
+    }
+    Ok(EventControl::Continue)
 }
 
 async fn handle_file_loaded(
     write: &mut OwnedWriteHalf,
     state: &mut IpcState,
     tx: &mpsc::Sender<MpvEvent>,
+    position: &SharedPosition,
 ) -> Result<bool> {
     state.loaded = true;
     state.ever_loaded = true;
+    state.pos_anchor = None;
     let entry_id = state
         .path
         .as_deref()
@@ -388,6 +557,13 @@ async fn handle_file_loaded(
         .resume_seconds
         .take()
         .filter(|seconds| *seconds > 0.0);
+
+    if let Some(seconds) = resume_seconds {
+        state.last_position = Some(seconds);
+        position.store(seconds);
+    } else if state.last_position.is_none() {
+        position.store(0.0);
+    }
 
     if needs_track_list {
         let request_id = state.allocate_request_id();
@@ -457,25 +633,59 @@ async fn handle_track_list_response(
 async fn handle_mpv_event(
     event: Option<&str>,
     v: &Value,
+    write: &mut OwnedWriteHalf,
     state: &mut IpcState,
     tx: &mpsc::Sender<MpvEvent>,
+    position: &SharedPosition,
 ) -> EventControl {
     match event {
         Some("property-change") => {
             let name = v.get("name").and_then(Value::as_str).unwrap_or("");
             match name {
-                "time-pos" => {
-                    if let Some(secs) = v.get("data").and_then(Value::as_f64) {
-                        if tx.send(MpvEvent::Position(secs)).await.is_err() {
-                            return EventControl::Break;
-                        }
-                    }
-                }
+                "time-pos" => {}
                 "pause" => {
                     if let Some(paused) = v.get("data").and_then(Value::as_bool) {
+                        if paused {
+                            state.freeze_position(position);
+                        }
+                        state.paused = paused;
                         if tx.send(MpvEvent::Pause(paused)).await.is_err() {
                             return EventControl::Break;
                         }
+                        if state.loaded {
+                            if !paused {
+                                state.reanchor();
+                            }
+                            if state.request_position(write, None).await.is_err() {
+                                return EventControl::Break;
+                            }
+                        }
+                    }
+                }
+                "core-idle" => {
+                    if let Some(idle) = v.get("data").and_then(Value::as_bool) {
+                        if idle {
+                            state.freeze_position(position);
+                        }
+                        let was_idle = state.core_idle;
+                        state.core_idle = idle;
+                        if was_idle && !idle && state.loaded && !state.paused {
+                            state.reanchor();
+                            if state.request_position(write, None).await.is_err() {
+                                return EventControl::Break;
+                            }
+                        }
+                    }
+                }
+                "speed" => {
+                    if let Some(speed) = v
+                        .get("data")
+                        .and_then(Value::as_f64)
+                        .filter(|s| s.is_finite() && *s > 0.0)
+                    {
+                        state.freeze_position(position);
+                        state.speed = speed;
+                        state.reanchor();
                     }
                 }
                 "path" => {
@@ -489,10 +699,17 @@ async fn handle_mpv_event(
                 _ => {}
             }
         }
+        Some("playback-restart") => {
+            if state.loaded && state.request_position(write, None).await.is_err() {
+                return EventControl::Break;
+            }
+        }
         Some("end-file") => {
+            state.freeze_position(position);
             state.loaded = false;
             state.pending_track_request_id = None;
-            let event = parse_end_file_event(v);
+            state.pending_pos_reply = None;
+            let event = parse_end_file_event(v, state.last_position.take());
             if tx.send(event).await.is_err() {
                 return EventControl::Break;
             }
@@ -503,7 +720,7 @@ async fn handle_mpv_event(
     EventControl::Continue
 }
 
-fn parse_end_file_event(v: &Value) -> MpvEvent {
+fn parse_end_file_event(v: &Value, position: Option<f64>) -> MpvEvent {
     let reason = v.get("reason").and_then(Value::as_str).unwrap_or("");
     if reason == "error" {
         let detail = v
@@ -513,7 +730,7 @@ fn parse_end_file_event(v: &Value) -> MpvEvent {
             .unwrap_or(reason);
         MpvEvent::Error(detail.to_string())
     } else {
-        MpvEvent::Ended
+        MpvEvent::Ended(position)
     }
 }
 
@@ -558,11 +775,36 @@ mod tests {
     async fn drain_initial_observes(
         lines: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
     ) {
-        for _ in 0..4 {
+        let mut observed = Vec::new();
+        for _ in 0..5 {
             let line = lines.next_line().await.unwrap().unwrap();
             let v: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(v["command"][0], "observe_property");
+            observed.push(v["command"][2].as_str().unwrap().to_string());
         }
+        assert_eq!(
+            observed,
+            vec!["pause", "path", "playlist-pos", "core-idle", "speed"]
+        );
+        let probe: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(probe["command"], json!(["get_property", "time-pos"]));
+        assert_eq!(probe["request_id"], INITIAL_POSITION_REQUEST_ID);
+    }
+
+    fn single_config(subtitle: Option<SubtitleSelection>) -> Vec<(usize, PlaylistConfig)> {
+        vec![(
+            0,
+            PlaylistConfig {
+                url: String::new(),
+                title: String::new(),
+                audio: None,
+                subtitle,
+                external_subtitles: Vec::new(),
+                subtitle_off: false,
+                resume_seconds: None,
+            },
+        )]
     }
 
     #[tokio::test]
@@ -570,23 +812,33 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), async {
             let (server, client) = UnixStream::pair().unwrap();
             let (tx, mut rx) = mpsc::channel(8);
-            let task = tokio::spawn(reader(
+            let pos = SharedPosition::default();
+            let task = tokio::spawn(playlist_reader_with_ids(
                 server,
                 tx,
-                Some(SubtitleSelection {
+                pos.clone(),
+                single_config(Some(SubtitleSelection {
                     stream_index: 7,
                     position: 1,
-                }),
+                })),
                 Vec::new(),
-                false,
+                0,
                 no_commands(),
             ));
             let (read, mut write) = client.into_split();
             let mut lines = BufReader::new(read).lines();
             drain_initial_observes(&mut lines).await;
-            write.write_all(b"{\"event\":\"property-change\",\"name\":\"time-pos\",\"data\":null}\n{\"event\":\"property-change\",\"name\":\"time-pos\",\"data\":0.0}\n").await.unwrap();
+            write
+                .write_all(
+                    format!(
+                        "{{\"request_id\":{INITIAL_POSITION_REQUEST_ID},\"error\":\"success\",\"data\":0.0}}\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
             assert!(matches!(rx.recv().await, Some(MpvEvent::Loaded(0))));
-            assert!(matches!(rx.recv().await, Some(MpvEvent::Position(0.0))));
+            assert_eq!(pos.load(), 0.0);
             let request: Value =
                 serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(
@@ -610,8 +862,8 @@ mod tests {
                 serde_json::json!(["set_property", "sid", 2])
             );
             write.write_all(b"{\"event\":\"file-loaded\"}\n{\"event\":\"property-change\",\"name\":\"time-pos\",\"data\":1.0}\n{\"event\":\"shutdown\"}\n").await.unwrap();
-            assert!(matches!(rx.recv().await, Some(MpvEvent::Position(1.0))));
             assert!(matches!(rx.recv().await, Some(MpvEvent::Closed)));
+            assert_eq!(pos.load(), 1.0);
             task.await.unwrap();
         })
         .await
@@ -733,7 +985,7 @@ mod tests {
             .write_all(b"{\"event\":\"end-file\",\"reason\":\"eof\"}\n")
             .await
             .unwrap();
-        assert!(matches!(rx.recv().await, Some(MpvEvent::Ended)));
+        assert!(matches!(rx.recv().await, Some(MpvEvent::Ended(_))));
         write.write_all(b"{\"event\":\"property-change\",\"name\":\"playlist-pos\",\"data\":2}\n{\"event\":\"property-change\",\"name\":\"path\",\"data\":\"https://server.test/episode-3\"}\n{\"event\":\"file-loaded\"}\n").await.unwrap();
         assert!(matches!(rx.recv().await, Some(MpvEvent::Loaded(2))));
         write
@@ -833,7 +1085,16 @@ mod tests {
     async fn ipc_reader_reports_position_pause_and_end_of_file() {
         let (server, client) = UnixStream::pair().unwrap();
         let (tx, mut rx) = mpsc::channel(8);
-        tokio::spawn(reader(server, tx, None, Vec::new(), false, no_commands()));
+        let pos = SharedPosition::default();
+        tokio::spawn(playlist_reader_with_ids(
+            server,
+            tx,
+            pos.clone(),
+            single_config(None),
+            Vec::new(),
+            0,
+            no_commands(),
+        ));
         let (read_half, mut write_half) = client.into_split();
         let mut lines = BufReader::new(read_half).lines();
         drain_initial_observes(&mut lines).await;
@@ -849,12 +1110,7 @@ mod tests {
                 .expect("loaded event timed out"),
             Some(MpvEvent::Loaded(0))
         ));
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(2), rx.recv())
-                .await
-                .expect("position event timed out"),
-            Some(MpvEvent::Position(position)) if position == 12.5
-        ));
+        assert_eq!(pos.load(), 12.5);
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(2), rx.recv())
                 .await
@@ -865,8 +1121,85 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(2), rx.recv())
                 .await
                 .expect("end event timed out"),
-            Some(MpvEvent::Ended)
+            Some(MpvEvent::Ended(Some(p))) if p == 12.5
         ));
+    }
+
+    #[tokio::test]
+    async fn high_rate_time_pos_updates_never_fill_channel_or_block_ipc_reader() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (server, client) = UnixStream::pair().unwrap();
+            let (tx, mut rx) = mpsc::channel(8);
+            let (cmd_tx, cmd_rx) = mpsc::channel(8);
+            let pos = SharedPosition::default();
+            let task = tokio::spawn(playlist_reader_with_ids(
+                server,
+                tx,
+                pos.clone(),
+                single_config(None),
+                Vec::new(),
+                0,
+                cmd_rx,
+            ));
+            let (read, mut write) = client.into_split();
+            let mut lines = BufReader::new(read).lines();
+            drain_initial_observes(&mut lines).await;
+
+            // Flood 500 time-pos frames into a tiny channel(8) without draining rx.
+            let mut flood = String::from("{\"event\":\"file-loaded\"}\n");
+            for frame in 1..=500 {
+                flood.push_str(&format!(
+                    "{{\"event\":\"property-change\",\"name\":\"time-pos\",\"data\":{frame}.0}}\n"
+                ));
+            }
+            flood.push_str(
+                "{\"event\":\"client-message\",\"args\":[\"jellyfin-trickplay-need\",\"123.0\"]}\n{\"event\":\"playback-restart\"}\n",
+            );
+            write.write_all(flood.as_bytes()).await.unwrap();
+
+            // playback-restart + explicit QueryPosition both resolve while rx is unread.
+            let q1: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(q1["command"], json!(["get_property", "time-pos"]));
+            write
+                .write_all(format!("{{\"request_id\":{},\"error\":\"success\",\"data\":321.5}}\n", q1["request_id"]).as_bytes())
+                .await
+                .unwrap();
+
+            let (reply_tx, reply_rx) = oneshot::channel();
+            cmd_tx.send(MpvCommand::QueryPosition { reply: reply_tx }).await.unwrap();
+            let q2: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            write
+                .write_all(format!("{{\"request_id\":{},\"error\":\"success\",\"data\":501.25}}\n", q2["request_id"]).as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(reply_rx.await.unwrap(), Some(501.25));
+            assert_eq!(pos.load(), 501.25);
+
+            // rx holds only Loaded + TrickplayNeed (zero queued position events).
+            assert!(matches!(rx.recv().await, Some(MpvEvent::Loaded(0))));
+            assert!(matches!(rx.recv().await, Some(MpvEvent::TrickplayNeed(s)) if s == 123.0));
+            assert!(rx.try_recv().is_err());
+
+            // User-initiated quit freezes the anchored playback clock into Ended.
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            write
+                .write_all(
+                    b"{\"event\":\"property-change\",\"name\":\"core-idle\",\"data\":true}\n{\"event\":\"end-file\",\"reason\":\"quit\"}\n",
+                )
+                .await
+                .unwrap();
+            assert!(matches!(rx.recv().await, Some(MpvEvent::Ended(Some(p))) if p >= 501.28));
+            assert!(pos.load() >= 501.28);
+
+            cmd_tx.send(MpvCommand::Quit).await.unwrap();
+            let quit: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(quit["command"], json!(["quit"]));
+            write.write_all(b"{\"event\":\"shutdown\"}\n").await.unwrap();
+            assert!(matches!(rx.recv().await, Some(MpvEvent::Closed)));
+            task.await.unwrap();
+        })
+        .await
+        .expect("high-rate time-pos test stalled");
     }
 
     #[tokio::test]
@@ -932,7 +1265,7 @@ mod tests {
                 .write_all(b"{\"event\":\"end-file\",\"reason\":\"eof\"}\n{\"event\":\"property-change\",\"name\":\"playlist-pos\",\"data\":1}\n{\"event\":\"property-change\",\"name\":\"path\",\"data\":\"https://server.test/ep2\"}\n{\"event\":\"file-loaded\"}\n")
                 .await
                 .unwrap();
-            assert!(matches!(rx.recv().await, Some(MpvEvent::Ended)));
+            assert!(matches!(rx.recv().await, Some(MpvEvent::Ended(_))));
             assert!(matches!(rx.recv().await, Some(MpvEvent::Loaded(1))));
             let _ = lines.next_line().await.unwrap().unwrap(); // force-media-title
             let req2: Value =
@@ -1029,9 +1362,9 @@ mod tests {
                 .write_all(b"{\"event\":\"end-file\",\"reason\":\"eof\"}\n{\"event\":\"property-change\",\"name\":\"path\",\"data\":\"https://server.test/ep2\"}\n{\"event\":\"file-loaded\"}\n{\"event\":\"end-file\",\"reason\":\"eof\"}\n{\"event\":\"property-change\",\"name\":\"path\",\"data\":\"https://server.test/ep1\"}\n{\"event\":\"file-loaded\"}\n")
                 .await
                 .unwrap();
-            assert!(matches!(rx.recv().await, Some(MpvEvent::Ended)));
+            assert!(matches!(rx.recv().await, Some(MpvEvent::Ended(_))));
             assert!(matches!(rx.recv().await, Some(MpvEvent::Loaded(1))));
-            assert!(matches!(rx.recv().await, Some(MpvEvent::Ended)));
+            assert!(matches!(rx.recv().await, Some(MpvEvent::Ended(_))));
             assert!(matches!(rx.recv().await, Some(MpvEvent::Loaded(0))));
 
             write.write_all(b"{\"event\":\"shutdown\"}\n").await.unwrap();
@@ -1117,6 +1450,7 @@ mod tests {
             let task = tokio::spawn(playlist_reader_with_ids(
                 server,
                 tx,
+                SharedPosition::default(),
                 vec![(1, config(2))],
                 Vec::new(),
                 0,
@@ -1178,7 +1512,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert!(matches!(rx.recv().await, Some(MpvEvent::Ended)));
+            assert!(matches!(rx.recv().await, Some(MpvEvent::Ended(_))));
             assert!(matches!(rx.recv().await, Some(MpvEvent::Loaded(2))));
 
             // Skip back to prepended episode 1 -> resolves stable entry_id = 0.
@@ -1188,7 +1522,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert!(matches!(rx.recv().await, Some(MpvEvent::Ended)));
+            assert!(matches!(rx.recv().await, Some(MpvEvent::Ended(_))));
             assert!(matches!(rx.recv().await, Some(MpvEvent::Loaded(0))));
 
             write
