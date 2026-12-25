@@ -18,7 +18,7 @@ Agent reference for the browse and detail layouts (`Clean Canvas` default and op
 
 ### Adaptive Palette (`CanvasPalette`)
 
-- `CanvasPalette::extract_from_texture` unpacks `gdk::Texture::download` native-endian premultiplied `CAIRO_FORMAT_ARGB32` pixels (`u32::from_ne_bytes`) into straight RGBA, samples the backdrop's dissolve perimeter (left 28% + bottom 32%), and runs deterministic OKLab k-means++ (`K = 4`).
+- `AsyncImage::load_item_image_with_palette` extracts `CanvasPalette` off the GLib main thread in `spawn_blocking` directly from decoded RGB/RGBA buffers (avoiding GPU→CPU readbacks) and stages it on `EditorialCanvas` before `set_paintable`. Direct texture assignments fall back to `CanvasPalette::extract_from_texture`, which unpacks only the ~640 sampled pixels from `gdk::Texture::download` native-endian premultiplied `CAIRO_FORMAT_ARGB32` (`u32::from_ne_bytes`) across the backdrop's dissolve perimeter (left 28% + bottom 32%) and runs deterministic OKLab k-means++ (`K = 4`).
 - Dark canvases stay deep (`OKLab L ∈ 0.17..0.29`, yellow-green/olive chroma restrained) and calibrated for WCAG AAA (`>= 7.0:1`) white text; light polarity (`is_light = true`) activates only on genuinely high-key neutral snowy/white scenes (`avg_lum > 0.64`, `avg_chroma < 0.032`, `l_in > 0.74`).
 - Polarity toggles `.canvas-dark` / `.canvas-light` on `.editorial-page` and notifies `App` to tint the bottom `ViewSwitcherBar` and top-bar ink via `style::set_chrome_palette` (deferred with `glib::idle_add_local_once` to avoid `RefCell` reentrancy).
 

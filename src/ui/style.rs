@@ -173,7 +173,7 @@ const APP_CSS: &str = "\
 }
 
 /* Clean borderless episode rows with hairline dividers and soft hover */
-.episode-list { background: transparent; }
+.episode-list { background: transparent; transition: opacity 120ms ease; }
 .episode-list > child { padding: 0; background: transparent; border-radius: 0; outline: none; }
 .episode-list > child:hover, .episode-list > child:focus, .episode-list > child:active, .episode-list > child:selected { background: transparent; }
 .episode-list .episode-row { padding: 4px 0; border-radius: 12px; background: transparent; border-bottom: 1px solid color-mix(in srgb, var(--window-fg-color) 7%, transparent); transition: background 140ms ease; }

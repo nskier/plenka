@@ -51,7 +51,7 @@ struct PageState {
     last_viewport_width: Rc<Cell<i32>>,
     epoch: Arc<AtomicU64>,
     identity: RefCell<Option<(u64, String)>>,
-    source: RefCell<Option<(String, Option<String>)>>,
+    source: RefCell<Option<(String, String)>>,
     palette: Rc<Cell<Option<CanvasPalette>>>,
     palette_listeners: PaletteListeners,
     short_viewport: Rc<Cell<bool>>,
@@ -506,16 +506,26 @@ impl MediaPage {
     /// Directly load a backdrop + adaptive dominant palette for an item without
     /// requiring a prior `begin()` identity (used by HomeView's hero spotlight).
     pub fn set_backdrop_for_item(&self, api: &Api, item: &BaseItemDto) {
-        let source = backdrop_source(item);
+        let source = item.backdrop_source();
         if *self.state.source.borrow() == source {
             return;
         }
         self.state.image.clear();
         self.state.background.clear_palette();
         if let Some((id, tag)) = &source {
-            self.state
-                .image
-                .load_item_image(api, id, "Backdrop", tag.clone(), 1600);
+            let bg_weak = self.state.background.downgrade();
+            self.state.image.load_item_image_with_palette(
+                api,
+                id,
+                "Backdrop",
+                Some(tag.clone()),
+                1600,
+                move |pal| {
+                    if let Some(bg) = bg_weak.upgrade() {
+                        bg.stage_palette(pal);
+                    }
+                },
+            );
         }
         *self.state.source.borrow_mut() = source;
     }
@@ -525,54 +535,6 @@ impl MediaPage {
     pub fn set_test_backdrop(&self, texture: &gtk::gdk::Texture) {
         self.state.image.picture.set_paintable(Some(texture));
     }
-}
-
-pub fn backdrop_source(item: &BaseItemDto) -> Option<(String, Option<String>)> {
-    let first_tag = |tags: &Option<Vec<String>>| {
-        tags.as_ref()
-            .and_then(|tags| tags.iter().find(|tag| !tag.is_empty()).cloned())
-    };
-    let own_tag = first_tag(&item.backdrop_image_tags).or_else(|| item.image_tag("Backdrop"));
-    if own_tag.is_some() {
-        return item
-            .id
-            .as_ref()
-            .filter(|id| !id.is_empty())
-            .map(|id| (id.clone(), own_tag));
-    }
-    if let Some(id) = item
-        .parent_backdrop_item_id
-        .as_ref()
-        .filter(|id| !id.is_empty())
-    {
-        return Some((id.clone(), first_tag(&item.parent_backdrop_image_tags)));
-    }
-    if let Some(id) = item.series_id.as_ref().filter(|id| !id.is_empty()) {
-        return Some((id.clone(), None));
-    }
-    let id = item.id.as_ref()?.clone();
-    (!id.is_empty()).then_some((id, None))
-}
-
-pub fn logo_source(item: &BaseItemDto) -> Option<(String, Option<String>)> {
-    if let Some(tag) = item.image_tag("Logo").filter(|t| !t.is_empty()) {
-        if let Some(id) = item.id.as_ref().filter(|id| !id.is_empty()) {
-            return Some((id.clone(), Some(tag)));
-        }
-    }
-    if let Some(id) = item
-        .parent_logo_item_id
-        .as_ref()
-        .filter(|id| !id.is_empty())
-    {
-        let tag = item
-            .parent_logo_image_tag
-            .as_ref()
-            .filter(|t| !t.is_empty())
-            .cloned();
-        return Some((id.clone(), tag));
-    }
-    None
 }
 
 /// Strictly height-and-width-bounded logo container so square/tall Clear Logos
@@ -699,6 +661,8 @@ impl LogoFrame {
     }
 }
 
+type LogoSourceKey = (u64, String, Option<String>);
+
 /// Editorial hero headline that displays a bounded Jellyfin Clear Logo when
 /// available and falls back seamlessly to bold display typography.
 #[derive(Clone)]
@@ -707,6 +671,7 @@ pub struct HeroTitle {
     logo: AsyncImage,
     logo_frame: LogoFrame,
     label: gtk::Label,
+    source: Rc<RefCell<Option<LogoSourceKey>>>,
 }
 
 impl HeroTitle {
@@ -749,6 +714,7 @@ impl HeroTitle {
             logo,
             logo_frame,
             label,
+            source: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -809,15 +775,23 @@ impl HeroTitle {
     }
 
     pub fn clear_logo(&self) {
+        *self.source.borrow_mut() = None;
         self.logo.clear();
         self.widget.set_visible_child_name("text");
     }
 
     pub fn load_logo_for_item(&self, api: &Api, item: &BaseItemDto) {
-        self.clear_logo();
-        if let Some((id, tag)) = logo_source(item) {
-            self.logo.load_item_image(api, &id, "Logo", tag, 640);
+        let next = item
+            .logo_source()
+            .map(|(id, tag)| (api.generation(), id, Some(tag)));
+        if *self.source.borrow() == next {
+            return;
         }
+        self.clear_logo();
+        if let Some((_, id, tag)) = &next {
+            self.logo.load_item_image(api, id, "Logo", tag.clone(), 640);
+        }
+        *self.source.borrow_mut() = next;
     }
 
     pub fn label(&self) -> &gtk::Label {
@@ -992,6 +966,7 @@ mod canvas_imp {
     pub struct EditorialCanvas {
         pub picture: OnceCell<gtk::Picture>,
         pub palette: Cell<Option<CanvasPalette>>,
+        pub pending_palette: Cell<Option<Option<CanvasPalette>>>,
         pub reveal: Cell<f64>,
         pub scroll_offset: Cell<f64>,
         pub tall_hero: Cell<bool>,
@@ -1251,10 +1226,17 @@ impl EditorialCanvas {
             let Some(widget) = weak.upgrade() else {
                 return;
             };
-            let extracted = picture
-                .paintable()
-                .and_then(|p| p.downcast::<gtk::gdk::Texture>().ok())
-                .and_then(|tex| CanvasPalette::extract_from_texture(&tex));
+            let extracted = if picture.paintable().is_none() {
+                widget.imp().pending_palette.set(None);
+                None
+            } else if let Some(precomputed) = widget.imp().pending_palette.take() {
+                precomputed
+            } else {
+                picture
+                    .paintable()
+                    .and_then(|p| p.downcast::<gtk::gdk::Texture>().ok())
+                    .and_then(|tex| CanvasPalette::extract_from_texture(&tex))
+            };
             widget.imp().palette.set(extracted);
             if let Some(cb) = widget.imp().on_palette_change.borrow().as_ref() {
                 cb(extracted);
@@ -1308,7 +1290,12 @@ impl EditorialCanvas {
         self.imp().scroll_redraw_count.get()
     }
 
+    pub fn stage_palette(&self, palette: Option<CanvasPalette>) {
+        self.imp().pending_palette.set(Some(palette));
+    }
+
     pub fn clear_palette(&self) {
+        self.imp().pending_palette.set(None);
         self.imp().palette.set(None);
         self.imp().reveal.set(0.0);
         if let Some(cb) = self.imp().on_palette_change.borrow().as_ref() {

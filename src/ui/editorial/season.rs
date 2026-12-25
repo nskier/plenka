@@ -2,10 +2,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use adw::glib;
 use adw::gtk;
 use adw::gtk::prelude::*;
-use async_channel::bounded;
 
 use super::media_page::{
     make_spec_strip, populate_spec_strip, wrap_details_column, HeroTitle, MediaPage,
@@ -13,7 +11,7 @@ use super::media_page::{
 use crate::api::models::BaseItemDto;
 use crate::api::Api;
 use crate::ui::media::fully_watched;
-use crate::ui::runtime;
+use crate::ui::season::{run_season_load, RenderedSeason};
 use crate::ui::virtual_list::{EpisodeListStyle, EpisodeListView};
 use crate::ui::Navigate;
 
@@ -30,6 +28,7 @@ pub struct SeasonView {
     episodes: EpisodeListView,
     spinner: gtk::Spinner,
     navigate: Rc<RefCell<Option<Navigate>>>,
+    rendered: RenderedSeason,
 }
 
 impl SeasonView {
@@ -148,6 +147,7 @@ impl SeasonView {
             episodes,
             spinner,
             navigate,
+            rendered: Default::default(),
         }
     }
 
@@ -161,37 +161,32 @@ impl SeasonView {
     }
 
     pub fn load(&self, season_id: &str, name: &str) {
-        let load = self.page.begin(&self.api, season_id);
-        self.hero_title.clear_logo();
-        self.hero_title.set_text(name);
-        self.breadcrumb.set_visible(false);
-        *self.series_target.borrow_mut() = None;
-        populate_spec_strip(&self.spec_strip, &[]);
-        self.episodes_summary.set_text("");
-        self.episodes_summary.set_visible(false);
-        self.spinner.start();
-        self.episodes.clear();
+        self.load_internal(season_id, name, false);
+    }
 
-        let api = self.api.clone();
-        let season_id = season_id.to_string();
-        let (tx, rx) = bounded(1);
-        runtime().spawn(async move {
-            let result = async {
-                let season = api.item(&season_id, crate::api::FIELD_DETAIL).await?;
-                let series_id = season
-                    .series_id
-                    .clone()
-                    .or_else(|| season.parent_id.clone())
-                    .ok_or_else(|| anyhow::anyhow!("season is missing its series ID"))?;
-                let (series, episodes) = tokio::try_join!(
-                    api.item(&series_id, crate::api::FIELD_DETAIL),
-                    api.episodes(&series_id, Some(&season_id)),
-                )?;
-                Ok::<_, anyhow::Error>((season, series, episodes))
-            }
-            .await;
-            let _ = tx.send(result).await;
-        });
+    pub fn refresh(&self, season_id: &str, name: &str) {
+        self.load_internal(season_id, name, true);
+    }
+
+    fn load_internal(&self, season_id: &str, name: &str, force_refresh: bool) {
+        let load = self.page.begin(&self.api, season_id);
+        let same_season = self
+            .rendered
+            .borrow()
+            .as_ref()
+            .is_some_and(|(sid, _)| sid == season_id);
+        if !force_refresh || !same_season {
+            *self.rendered.borrow_mut() = None;
+            self.hero_title.clear_logo();
+            self.hero_title.set_text(name);
+            self.breadcrumb.set_visible(false);
+            *self.series_target.borrow_mut() = None;
+            populate_spec_strip(&self.spec_strip, &[]);
+            self.episodes_summary.set_text("");
+            self.episodes_summary.set_visible(false);
+            self.episodes.clear();
+        }
+        self.spinner.start();
 
         let api = self.api.clone();
         let hero_title = self.hero_title.clone();
@@ -201,56 +196,55 @@ impl SeasonView {
         let spec_strip = self.spec_strip.clone();
         let episodes_summary = self.episodes_summary.clone();
         let episodes_list = self.episodes.clone();
-        let spinner = self.spinner.clone();
         let page = self.page.clone();
-        glib::spawn_future_local(async move {
-            let Ok(result) = rx.recv().await else {
-                return;
-            };
-            if !load.is_current(&api) {
-                return;
-            }
-            spinner.stop();
-            let Ok((season, series, mut episodes)) = result else {
-                return;
-            };
-            page.set_item(&api, &series);
-            let series_name = series.name.as_deref().unwrap_or_default();
-            if let Some(series_id) = series.id.as_deref().filter(|id| !id.is_empty()) {
-                if !series_name.is_empty() {
-                    breadcrumb_label.set_text(series_name);
-                    breadcrumb.set_visible(true);
-                    *series_target.borrow_mut() =
-                        Some((series_id.to_string(), series_name.to_string()));
+        run_season_load(
+            &self.api,
+            season_id,
+            force_refresh,
+            self.spinner.clone(),
+            self.rendered.clone(),
+            move |api| load.is_current(api),
+            move |bundle| {
+                let (season, series, mut episodes) =
+                    (bundle.season, bundle.series, bundle.episodes);
+                page.set_item(&api, &series);
+                let series_name = series.name.as_deref().unwrap_or_default();
+                if let Some(series_id) = series.id.as_deref().filter(|id| !id.is_empty()) {
+                    if !series_name.is_empty() {
+                        breadcrumb_label.set_text(series_name);
+                        breadcrumb.set_visible(true);
+                        *series_target.borrow_mut() =
+                            Some((series_id.to_string(), series_name.to_string()));
+                    }
                 }
-            }
-            let season_name = season
-                .name
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(series_name);
-            hero_title.set_text(season_name);
+                let season_name = season
+                    .name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(series_name);
+                hero_title.set_text(season_name);
 
-            episodes.sort_by_key(|episode| episode.index_number.unwrap_or(0));
-            let watched_count = episodes.iter().filter(|ep| fully_watched(ep)).count();
-            let total = episodes.len();
-            let mut specs: Vec<(String, String)> = Vec::new();
-            if !series_name.is_empty() {
-                specs.push(("SERIES".into(), series_name.to_string()));
-            }
-            if let Some(year) = season.production_year.or(series.production_year) {
-                specs.push(("RELEASED".into(), year.to_string()));
-            }
-            specs.push(("EPISODES".into(), total.to_string()));
-            if total > 0 {
-                specs.push(("WATCHED".into(), format!("{watched_count} / {total}")));
-                episodes_summary.set_text(&format!("{watched_count} of {total} watched"));
-                episodes_summary.set_visible(true);
-            }
-            populate_spec_strip(&spec_strip, &specs);
+                episodes.sort_by_key(|episode| episode.index_number.unwrap_or(0));
+                let watched_count = episodes.iter().filter(|ep| fully_watched(ep)).count();
+                let total = episodes.len();
+                let mut specs: Vec<(String, String)> = Vec::new();
+                if !series_name.is_empty() {
+                    specs.push(("SERIES".into(), series_name.to_string()));
+                }
+                if let Some(year) = season.production_year.or(series.production_year) {
+                    specs.push(("RELEASED".into(), year.to_string()));
+                }
+                specs.push(("EPISODES".into(), total.to_string()));
+                if total > 0 {
+                    specs.push(("WATCHED".into(), format!("{watched_count} / {total}")));
+                    episodes_summary.set_text(&format!("{watched_count} of {total} watched"));
+                    episodes_summary.set_visible(true);
+                }
+                populate_spec_strip(&spec_strip, &specs);
 
-            let arcs: Vec<Arc<BaseItemDto>> = episodes.into_iter().map(Arc::new).collect();
-            episodes_list.set_episodes(&arcs, fully_watched);
-        });
+                let arcs: Vec<Arc<BaseItemDto>> = episodes.into_iter().map(Arc::new).collect();
+                episodes_list.set_episodes(&arcs, fully_watched);
+            },
+        );
     }
 }

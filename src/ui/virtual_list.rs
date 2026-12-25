@@ -9,7 +9,7 @@ use gtk::subclass::prelude::*;
 
 use crate::api::{models::BaseItemDto, Api};
 use crate::ui::async_image::AsyncImage;
-use crate::ui::media::{fully_watched, rounded_image_frame, WatchedIndicator};
+use crate::ui::media::{rounded_image_frame, WatchedIndicator};
 use crate::ui::style::set_css_class;
 use crate::ui::{card, runtime, Navigate};
 
@@ -429,7 +429,7 @@ impl EpisodeItem {
         })
     }
 
-    fn id(&self) -> Option<&str> {
+    pub(crate) fn id(&self) -> Option<&str> {
         self.episode.id.as_deref().filter(|id| !id.is_empty())
     }
 
@@ -454,7 +454,6 @@ impl EpisodeItem {
         if let Some(cb) = &on_watch_change {
             cb(id.clone(), next);
         }
-        api.emit_local_content_changed();
 
         let (tx, rx) = bounded(1);
         let (api_task, id_task) = (api.clone(), id.clone());
@@ -888,6 +887,7 @@ impl EpisodeListView {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn watched_summary(&self) -> (usize, usize) {
         store_watched_summary(&self.store)
     }
@@ -927,177 +927,11 @@ fn thumb_sizes(full_width: i32, ratio: f32) -> (i32, i32, i32, i32) {
     )
 }
 
-#[derive(Clone, Debug)]
-struct SeasonStats {
-    total: usize,
-    watched: usize,
-    child_count: Option<i64>,
-    fallback_watched: bool,
-}
-
-impl SeasonStats {
-    fn is_fully_watched(&self) -> bool {
-        let complete = self.watched == self.total;
-        if self.total == 0 || self.child_count.is_some_and(|c| c > self.total as i64) {
-            self.fallback_watched && complete
-        } else {
-            complete
-        }
-    }
-}
-
-/// Pre-sorted, O(1)-indexed episode/season watched state for SeriesView.
-#[derive(Default)]
-pub(crate) struct SeriesEpisodeIndex {
-    episodes: Vec<Arc<BaseItemDto>>,
-    watched: Vec<bool>,
-    index_by_id: HashMap<String, usize>,
-    by_season: HashMap<String, Vec<Arc<BaseItemDto>>>,
-    season_stats: HashMap<String, SeasonStats>,
-    total_watched: usize,
-}
-
-impl SeriesEpisodeIndex {
-    pub(crate) fn from_loaded(
-        seasons: &[BaseItemDto],
-        episodes_by_season: HashMap<String, Vec<BaseItemDto>>,
-    ) -> Self {
-        let mut by_season = HashMap::with_capacity(episodes_by_season.len().max(seasons.len()));
-        let mut episodes = Vec::with_capacity(episodes_by_season.values().map(Vec::len).sum());
-        for (season_id, eps) in episodes_by_season {
-            let mut arcs: Vec<_> = eps.into_iter().map(Arc::new).collect();
-            arcs.sort_by_key(|ep| ep.index_number.unwrap_or(0));
-            episodes.extend(arcs.iter().cloned());
-            by_season.insert(season_id, arcs);
-        }
-        let mut season_stats = HashMap::with_capacity(seasons.len());
-        for s in seasons {
-            let Some(id) = s.id.as_ref().filter(|id| !id.is_empty()).cloned() else {
-                continue;
-            };
-            by_season.entry(id.clone()).or_default();
-            season_stats.insert(
-                id,
-                SeasonStats {
-                    total: 0,
-                    watched: 0,
-                    child_count: s.child_count,
-                    fallback_watched: fully_watched(s),
-                },
-            );
-        }
-
-        episodes.sort_by_key(|e| {
-            (
-                e.parent_index_number.unwrap_or(0),
-                e.index_number.unwrap_or(0),
-            )
-        });
-        let mut watched = Vec::with_capacity(episodes.len());
-        let mut index_by_id = HashMap::with_capacity(episodes.len());
-        let mut total_watched = 0;
-        for (idx, ep) in episodes.iter().enumerate() {
-            let w = fully_watched(ep);
-            watched.push(w);
-            total_watched += usize::from(w);
-            if let Some(id) = ep.id.as_deref().filter(|id| !id.is_empty()) {
-                index_by_id.insert(id.to_string(), idx);
-            }
-            if let Some(s) = ep
-                .season_id
-                .as_deref()
-                .or(ep.parent_id.as_deref())
-                .and_then(|k| season_stats.get_mut(k))
-            {
-                s.total += 1;
-                s.watched += usize::from(w);
-            }
-        }
-        Self {
-            episodes,
-            watched,
-            index_by_id,
-            by_season,
-            season_stats,
-            total_watched,
-        }
-    }
-
-    pub(crate) fn clear(&mut self) {
-        *self = Self::default();
-    }
-    pub(crate) fn len(&self) -> usize {
-        self.episodes.len()
-    }
-    pub(crate) fn total_watched(&self) -> usize {
-        self.total_watched
-    }
-    pub(crate) fn all_watched(&self) -> bool {
-        !self.episodes.is_empty() && self.total_watched == self.episodes.len()
-    }
-    pub(crate) fn season_episodes(&self, id: &str) -> &[Arc<BaseItemDto>] {
-        self.by_season.get(id).map_or(&[], Vec::as_slice)
-    }
-    pub(crate) fn is_episode_watched(&self, id: &str) -> Option<bool> {
-        self.index_by_id.get(id).map(|&i| self.watched[i])
-    }
-    pub(crate) fn is_watched(&self, ep: &BaseItemDto) -> bool {
-        ep.id
-            .as_deref()
-            .and_then(|id| self.is_episode_watched(id))
-            .unwrap_or_else(|| fully_watched(ep))
-    }
-    pub(crate) fn season_is_fully_watched(&self, id: &str) -> Option<bool> {
-        self.season_stats.get(id).map(SeasonStats::is_fully_watched)
-    }
-    pub(crate) fn all_season_watched_states(&self) -> Vec<(String, bool)> {
-        self.season_stats
-            .iter()
-            .map(|(id, s)| (id.clone(), s.is_fully_watched()))
-            .collect()
-    }
-    pub(crate) fn season_watched_summary(&self, id: &str) -> Option<(usize, usize)> {
-        self.season_stats
-            .get(id)
-            .filter(|s| s.total > 0)
-            .map(|s| (s.total, s.watched))
-    }
-
-    pub(crate) fn set_watched(
-        &mut self,
-        episode_id: &str,
-        watched: bool,
-    ) -> Option<(String, bool)> {
-        let &idx = self.index_by_id.get(episode_id)?;
-        if self.watched[idx] == watched {
-            return None;
-        }
-        let delta = if watched { 1isize } else { -1 };
-        self.watched[idx] = watched;
-        self.total_watched = self.total_watched.saturating_add_signed(delta);
-        let key = self.episodes[idx]
-            .season_id
-            .as_deref()
-            .or(self.episodes[idx].parent_id.as_deref())?
-            .to_string();
-        let s = self.season_stats.get_mut(&key)?;
-        s.watched = s.watched.saturating_add_signed(delta);
-        Some((key, s.is_fully_watched()))
-    }
-
-    pub(crate) fn next_unwatched_or_first(&self) -> Option<(&BaseItemDto, bool)> {
-        self.watched
-            .iter()
-            .position(|&w| !w)
-            .map(|i| (self.episodes[i].as_ref(), false))
-            .or_else(|| self.episodes.first().map(|ep| (ep.as_ref(), true)))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::models::UserDataDto;
+    use crate::ui::media::fully_watched;
 
     fn ep(id: &str, s: &str, sn: i64, en: i64, played: bool) -> BaseItemDto {
         BaseItemDto {
@@ -1114,51 +948,6 @@ mod tests {
             }),
             ..Default::default()
         }
-    }
-
-    #[test]
-    fn series_episode_index_tracks_watched_counts_and_next_unwatched() {
-        let seasons: Vec<_> = ["s1", "s2"]
-            .into_iter()
-            .map(|id| BaseItemDto {
-                id: Some(id.into()),
-                type_field: Some("Season".into()),
-                child_count: Some(2),
-                ..Default::default()
-            })
-            .collect();
-        let mut idx = SeriesEpisodeIndex::from_loaded(
-            &seasons,
-            HashMap::from([
-                (
-                    "s2".into(),
-                    vec![ep("s2e2", "s2", 2, 2, false), ep("s2e1", "s2", 2, 1, false)],
-                ),
-                (
-                    "s1".into(),
-                    vec![ep("s1e2", "s1", 1, 2, false), ep("s1e1", "s1", 1, 1, true)],
-                ),
-            ]),
-        );
-        assert_eq!(
-            (idx.len(), idx.total_watched(), idx.all_watched()),
-            (4, 1, false)
-        );
-        assert_eq!(
-            idx.next_unwatched_or_first()
-                .map(|(e, r)| (e.id.as_deref(), r)),
-            Some((Some("s1e2"), false))
-        );
-        assert_eq!(idx.set_watched("s1e2", true), Some(("s1".into(), true)));
-        assert_eq!(idx.season_watched_summary("s1"), Some((2, 2)));
-        assert_eq!(idx.set_watched("s2e1", true), Some(("s2".into(), false)));
-        assert_eq!(idx.set_watched("s2e2", true), Some(("s2".into(), true)));
-        assert!(idx.all_watched());
-        assert_eq!(
-            idx.next_unwatched_or_first()
-                .map(|(e, r)| (e.id.as_deref(), r)),
-            Some((Some("s1e1"), true))
-        );
     }
 
     fn count_widgets(w: &impl IsA<gtk::Widget>) -> usize {

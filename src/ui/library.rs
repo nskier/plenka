@@ -154,6 +154,27 @@ impl LazyCardGrid {
             .store
             .splice(0, self.inner.store.n_items(), &objects);
     }
+    pub fn set_items_if_changed(&self, items: Vec<BaseItemDto>) {
+        let incoming_ids: Vec<_> = items.iter().map(|i| i.id.as_deref()).collect();
+        let existing_count = self.inner.store.n_items();
+        if existing_count as usize == incoming_ids.len() {
+            let mut same = true;
+            for (idx, exp) in incoming_ids.iter().enumerate() {
+                let obj = self.inner.store.item(idx as u32);
+                let id_match = obj
+                    .and_downcast_ref::<glib::BoxedAnyObject>()
+                    .is_some_and(|b| b.borrow::<BaseItemDto>().id.as_deref() == *exp);
+                if !id_match {
+                    same = false;
+                    break;
+                }
+            }
+            if same {
+                return;
+            }
+        }
+        self.set_items(items);
+    }
     pub fn append_items(&self, items: Vec<BaseItemDto>) {
         let objects = wrap_card_items(items);
         if !objects.is_empty() {
@@ -438,8 +459,11 @@ impl LibraryView {
             &self.api,
             move |_, session, _| async move {
                 let scope = CacheScope::from_session(&session)?;
-                cache::read_json::<Vec<BaseItemDto>>(&scope, "libraries", &[&parent_for_cache])
+                let key = format!("library:{parent_for_cache}");
+                cache::with_store(move |s| s.get_collection(&scope, &key))
                     .await
+                    .flatten()
+                    .map(|snap| snap.items)
             },
             move |_, cached| {
                 let Some(items) = cached else { return };
@@ -451,14 +475,22 @@ impl LibraryView {
                 }
             },
         );
-        self.load_items(parent_id, title, true);
+        self.load_items(parent_id, title, true, cache::SyncMode::Incremental);
     }
 
     pub fn refresh(&self, parent_id: &str, title: &str) {
+        self.refresh_with_mode(parent_id, title, cache::SyncMode::Incremental);
+    }
+
+    pub fn refresh_full(&self, parent_id: &str, title: &str) {
+        self.refresh_with_mode(parent_id, title, cache::SyncMode::FullReconcile);
+    }
+
+    fn refresh_with_mode(&self, parent_id: &str, title: &str, mode: cache::SyncMode) {
         *self.loaded_target.borrow_mut() = None;
         let same_parent = self.active_parent.borrow().as_deref() == Some(parent_id);
         *self.active_parent.borrow_mut() = Some(parent_id.to_string());
-        self.load_items(parent_id, title, same_parent);
+        self.load_items(parent_id, title, same_parent, mode);
     }
 
     pub fn invalidate(&self) {
@@ -471,7 +503,7 @@ impl LibraryView {
         self.spinner.stop();
     }
 
-    fn load_items(&self, parent_id: &str, title: &str, keep_existing: bool) {
+    fn load_items(&self, parent_id: &str, title: &str, keep_existing: bool, mode: cache::SyncMode) {
         self.title.set_text(title);
         self.page_slot.cancel();
         *self.pagination.borrow_mut() = PaginationState::default();
@@ -493,7 +525,25 @@ impl LibraryView {
 
         self.load_slot.spawn_with(
             &self.api,
-            move |api, _, _| async move { fetch_library_page(&api, &fetch_id, 0).await },
+            move |api, session, gen| async move {
+                if let Some(scope) = CacheScope::from_session(&session) {
+                    let pid = fetch_id.clone();
+                    let sc = scope.clone();
+                    let use_sync = matches!(mode, cache::SyncMode::FullReconcile)
+                        || cache::with_store(move |s| s.has_fresh_library_high_water(&sc, &pid))
+                            .await
+                            .unwrap_or(false);
+                    if use_sync {
+                        if let Ok(outcome) =
+                            cache::sync_library(&api, &session, gen, &scope, &fetch_id, mode).await
+                        {
+                            return Ok((outcome.items, outcome.total, true));
+                        }
+                    }
+                }
+                let (items, total) = fetch_library_page(&api, &fetch_id, 0).await?;
+                Ok::<_, anyhow::Error>((items, total, false))
+            },
             move |guard, result| {
                 if let Some(slot) = in_flight_w.upgrade() {
                     *slot.borrow_mut() = None;
@@ -501,15 +551,23 @@ impl LibraryView {
                 if let Some(spinner) = spinner_w.upgrade() {
                     spinner.stop();
                 }
-                let Ok((items, total)) = result else { return };
+                let Ok((items, total, used_delta_sync)) = result else {
+                    return;
+                };
                 if let Some(slot) = cache_slot_w.upgrade() {
                     slot.cancel();
                 }
-                if let Some(scope) = CacheScope::from_session(guard.session()) {
-                    let (cached, cache_id) = (items.clone(), parent_id.clone());
-                    runtime().spawn(async move {
-                        cache::write_json(&scope, "libraries", &[&cache_id], cached).await;
-                    });
+                if !used_delta_sync {
+                    if let Some(scope) = CacheScope::from_session(guard.session()) {
+                        let (cached, cache_id) = (items.clone(), parent_id.clone());
+                        runtime().spawn(async move {
+                            let key = format!("library:{cache_id}");
+                            let _ = cache::with_store(move |s| {
+                                s.save_bundle(&scope, &cached, &[(&key, &cached)])
+                            })
+                            .await;
+                        });
+                    }
                 }
                 pager.apply_page(true, &parent_id, guard.session_generation(), items, total);
                 if let Some(loaded) = loaded_w.upgrade() {
