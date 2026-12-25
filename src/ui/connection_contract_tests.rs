@@ -239,7 +239,12 @@ fn server_account_navigation_password_and_quick_connect() {
     button(&dialog, "Quick Connect").emit_clicked();
     wait_until(|| controller.borrow().api.snapshot().user_id.as_deref() == Some("quick-c"));
     assert_eq!(polls.load(Ordering::Relaxed), 1);
-    assert_eq!(StoredConfig::load().servers[2].accounts.len(), 2);
+    wait_until(|| {
+        StoredConfig::load()
+            .servers
+            .get(2)
+            .is_some_and(|server| server.accounts.len() == 2)
+    });
     assert_eq!(
         alice_config.load_token(true).as_deref(),
         Some("alice-token")

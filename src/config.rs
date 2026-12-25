@@ -270,7 +270,7 @@ pub fn enforce_cache_limit(limit_mb: u32) {
     *guard = Some((dir, limit_mb, Instant::now()));
 }
 
-fn enforce_cache_limit_in(dir: &Path, limit_mb: u32) {
+pub(crate) fn enforce_cache_limit_in(dir: &Path, limit_mb: u32) {
     let limit = u64::from(limit_mb) * 1024 * 1024;
     let mut files = Vec::new();
     collect_cache_files(dir, &mut files);
@@ -405,8 +405,18 @@ fn store_fallback_token(config_dir: &Path, identity: String, token: &str) -> Res
     atomic_write_file(&destination, "token", &contents, Some(0o600))
 }
 
+#[cfg(test)]
+static CONFIG_LOAD_CALL_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn config_load_call_count() -> u64 {
+    CONFIG_LOAD_CALL_COUNT.load(Ordering::Relaxed)
+}
+
 impl StoredConfig {
     pub fn load() -> Self {
+        #[cfg(test)]
+        CONFIG_LOAD_CALL_COUNT.fetch_add(1, Ordering::Relaxed);
         let Some(dir) = resolve_config_dir() else {
             return Self::default();
         };
